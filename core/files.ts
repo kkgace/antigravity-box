@@ -1,11 +1,9 @@
-// Ported from Enzoo404/gravitybox (MIT License) v1.1.2 — https://github.com/Enzoo404/gravitybox
-// Windows adaptation: AntigravityBox project.
-import { open, lstat, unlink, mkdir, readFile } from 'node:fs/promises';
+import { open, lstat, mkdir, readFile } from 'node:fs/promises';
 import { renameSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { bt } from './i18n.js';
-import { isRegularUserFile } from '../windows/paths.js';
+import { atomicRenameWithRetry, isOwnedByCurrentUser, isWindows, pathsEqual, unlinkWithRetry } from './platform/index.js';
 
 export interface AtomicWriteOptions {
   durability?: 'strict' | 'relaxed';
@@ -17,7 +15,7 @@ export async function atomicText(path: string, text: string, signal?: AbortSigna
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
   try {
     const info = await lstat(path);
-    if (!isRegularUserFile(info)) throw new Error(bt('files.refuse_non_user_file'));
+    if (!info.isFile() || info.isSymbolicLink() || !isOwnedByCurrentUser(info)) throw new Error(bt('files.refuse_non_user_file'));
   } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
   const temp = `${path}.${randomUUID()}.tmp`;
   try {
@@ -29,13 +27,17 @@ export async function atomicText(path: string, text: string, signal?: AbortSigna
       if (strict) await handle.sync();
     } finally { await handle.close(); }
     signal?.throwIfAborted();
-    renameSync(temp, path);
+    if (isWindows()) {
+      await atomicRenameWithRetry(temp, path, { signal });
+    } else {
+      renameSync(temp, path);
+    }
     if (strict) {
       // Persist the directory entry as well, otherwise a power loss can roll the rename back.
       const dir = await open(dirname(path), 'r').catch(() => null);
       if (dir) { try { await dir.sync(); } catch { /* filesystems without directory fsync */ } finally { await dir.close(); } }
     }
-  } finally { await unlink(temp).catch(() => {}); }
+  } finally { await unlinkWithRetry(temp).catch(() => {}); }
 }
 
 export async function atomicJson(path: string, value: unknown, signal?: AbortSignal, options?: AtomicWriteOptions): Promise<void> {
@@ -60,42 +62,88 @@ export async function readOptionalJson<T = Record<string, unknown>>(path: string
 }
 
 function basenameForLog(filePath: string): string {
-  const idx = filePath.lastIndexOf('/');
+  const idx = Math.max(filePath.lastIndexOf('/'), filePath.lastIndexOf('\\'));
   return idx >= 0 ? filePath.slice(idx + 1) : filePath;
 }
 
 type FileChange = { path: string; before: string | null; after: string | null };
+type FileSetPhase = 'committing' | 'rolling-back';
+type FileSetJournal = { schema: 1; phase?: FileSetPhase; changes: FileChange[] };
+
 /** A recoverable file-set transaction. Caller holds the accounts write lease. */
 export async function recoverFileSet(journalPath: string, allowedPaths: string[]): Promise<void> {
   const raw = await readOptional(journalPath);
   if (raw === null) return;
-  const changes = JSON.parse(raw).changes as FileChange[];
-  if (!Array.isArray(changes) || !changes.length || changes.some(change =>
-    !allowedPaths.includes(change.path) || ![change.before, change.after].every(value => value === null || typeof value === 'string')))
+  const parsed = JSON.parse(raw) as Partial<FileSetJournal>;
+  const changes = parsed.changes as FileChange[];
+  const phase: FileSetPhase = parsed.phase === 'rolling-back' ? 'rolling-back' : 'committing';
+  const hasDuplicatePath = Array.isArray(changes) && changes.some((change, idx) =>
+    typeof change?.path === 'string' && changes.slice(0, idx).some(prev => typeof prev?.path === 'string' && pathsEqual(prev.path, change.path))
+  );
+  if (
+    (parsed.schema !== undefined && parsed.schema !== 1) ||
+    (parsed.phase !== undefined && parsed.phase !== 'committing' && parsed.phase !== 'rolling-back') ||
+    !Array.isArray(changes) || !changes.length || hasDuplicatePath || changes.some(change =>
+      typeof change?.path !== 'string' ||
+      !allowedPaths.some(allowed => pathsEqual(allowed, change.path)) ||
+      ![change.before, change.after].every(value => value === null || typeof value === 'string'))
+  ) {
     throw new Error(bt('files.delete_journal_invalid'));
+  }
   for (const change of changes) {
     const current = await readOptional(change.path);
     if (current !== change.before && current !== change.after) throw new Error(bt('files.delete_file_modified'));
   }
-  for (const change of changes) {
-    if (await readOptional(change.path) === change.after) continue;
-    if (change.after === null) await unlink(change.path);
-    else await atomicText(change.path, change.after);
+  const ordered = phase === 'rolling-back' ? [...changes].reverse() : changes;
+  for (const change of ordered) {
+    const targetValue = phase === 'rolling-back' ? change.before : change.after;
+    if (await readOptional(change.path) === targetValue) continue;
+    if (targetValue === null) await unlinkWithRetry(change.path);
+    else await atomicText(change.path, targetValue);
   }
-  await unlink(journalPath);
+  await unlinkWithRetry(journalPath);
 }
 
-export async function commitFileSet(journalPath: string, values: { path: string; after: string | null }[]): Promise<void> {
+export async function commitFileSet(
+  journalPath: string,
+  values: { path: string; after: string | null }[],
+  options?: { rollbackOnFailure?: boolean }
+): Promise<void> {
   const changes: FileChange[] = [];
   for (const value of values) {
     const info = await lstat(value.path).catch(error => { if (error.code !== 'ENOENT') throw error; return null; });
-    if (info && !isRegularUserFile(info)) throw new Error(bt('files.delete_identity_mismatch'));
+    if (info && (!info.isFile() || info.isSymbolicLink() || !isOwnedByCurrentUser(info))) throw new Error(bt('files.delete_identity_mismatch'));
     changes.push({ ...value, before: await readOptional(value.path) });
   }
-  await atomicJson(journalPath, { schema: 1, changes });
-  // A crash is completed forward by init; errors retain the journal rather than claiming failure rolled back.
-  try { await recoverFileSet(journalPath, changes.map(change => change.path)); }
-  catch { throw new Error(bt('files.delete_incomplete')); }
+  await atomicJson(journalPath, { schema: 1, phase: 'committing', changes } satisfies FileSetJournal);
+  // A crash during committing completes forward by init; rollbackOnFailure persists phase='rolling-back'
+  // before compensating so any crash or unlink failure during compensation also converges cleanly to before.
+  const allowedPaths = changes.map(change => change.path);
+  try {
+    await recoverFileSet(journalPath, allowedPaths);
+  } catch (commitErr) {
+    if (options?.rollbackOnFailure) {
+      // R3-P1-01: Persist rollback direction BEFORE reverting any target file.
+      // If persisting `phase: 'rolling-back'` fails, do NOT mutate business files in memory;
+      // leave the durable `committing` journal consistent so restart recovery converges cleanly.
+      try {
+        await atomicJson(journalPath, { schema: 1, phase: 'rolling-back', changes } satisfies FileSetJournal);
+      } catch (persistErr) {
+        const baseMsg = commitErr instanceof Error ? commitErr.message : bt('files.delete_incomplete');
+        const pMsg = persistErr instanceof Error ? persistErr.message : String(persistErr);
+        throw new Error(`${baseMsg} (forward recovery pending: ${pMsg})`);
+      }
+      try {
+        await recoverFileSet(journalPath, allowedPaths);
+      } catch (rollbackErr) {
+        const baseMsg = commitErr instanceof Error ? commitErr.message : bt('files.delete_incomplete');
+        const rbMsg = rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr);
+        throw new Error(`${baseMsg} (rollback pending recovery: ${rbMsg})`);
+      }
+      throw commitErr instanceof Error ? commitErr : new Error(bt('files.delete_incomplete'));
+    }
+    throw new Error(bt('files.delete_incomplete'));
+  }
 }
 
 type AccountCommit = { accountPath:string; indexPath:string; beforeAccount:string|null; beforeIndex:string|null; afterAccount:string; afterIndex:string };
@@ -107,31 +155,38 @@ async function restoreCommit(record:AccountCommit, forward:boolean) {
   }
   for(const [path,value] of [[record.accountPath,forward?record.afterAccount:record.beforeAccount],[record.indexPath,forward?record.afterIndex:record.beforeIndex]] as const) {
     if(await readOptional(path)===value)continue;
-    if(value===null)await unlink(path);else await atomicText(path,value);
+    if(value===null)await unlinkWithRetry(path);else await atomicText(path,value);
   }
 }
 /** Called under the account write lease before reading the index. */
 export async function recoverAccountCommit(indexPath:string):Promise<void> {
   const journalPath=indexPath+'.commit.json',raw=await readOptional(journalPath);if(raw===null)return;
   const record=JSON.parse(raw) as AccountCommit;
-  if(record.indexPath!==indexPath||dirname(record.accountPath)!==join(dirname(indexPath),'accounts')||!record.accountPath.endsWith('.json'))throw Error(bt('files.commit_journal_invalid'));
-  await restoreCommit(record,true);await unlink(journalPath);
+  if(
+    !record ||
+    typeof record.indexPath !== 'string' ||
+    typeof record.accountPath !== 'string' ||
+    !pathsEqual(record.indexPath, indexPath) ||
+    !pathsEqual(dirname(record.accountPath), join(dirname(indexPath), 'accounts')) ||
+    !record.accountPath.toLowerCase().endsWith('.json')
+  )throw Error(bt('files.commit_journal_invalid'));
+  await restoreCommit(record,true);await unlinkWithRetry(journalPath);
 }
 /** Journal before either replacement; errors roll back, crashes are reconciled before reads. */
 export async function commitAccountAndIndex(accountPath:string,accountData:unknown,indexPath:string,indexData:unknown,signal?:AbortSignal):Promise<void> {
   await mkdir(dirname(accountPath),{recursive:true,mode:0o700});
   await mkdir(dirname(indexPath),{recursive:true,mode:0o700});
   for(const target of [accountPath,indexPath]) {
-    try {const info=await lstat(target);if(!isRegularUserFile(info))throw Error(bt('files.refuse_non_user_file'));}
+    try {const info=await lstat(target);if(!info.isFile()||info.isSymbolicLink()||!isOwnedByCurrentUser(info))throw Error(bt('files.refuse_non_user_file'));}
     catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
   }
   const journalPath=indexPath+'.commit.json';
   const record:AccountCommit={accountPath,indexPath,beforeAccount:await readOptional(accountPath),beforeIndex:await readOptional(indexPath),afterAccount:JSON.stringify(accountData,null,2)+'\n',afterIndex:JSON.stringify(indexData,null,2)+'\n'};
   signal?.throwIfAborted();await atomicJson(journalPath,record,signal);
   try {
-    signal?.throwIfAborted();await atomicText(accountPath,record.afterAccount);await atomicText(indexPath,record.afterIndex);await unlink(journalPath);
+    signal?.throwIfAborted();await atomicText(accountPath,record.afterAccount);await atomicText(indexPath,record.afterIndex);await unlinkWithRetry(journalPath);
   } catch(error) {
-    try {await restoreCommit(record,false);await unlink(journalPath);}catch{throw Error(bt('files.commit_incomplete'));}
+    try {await restoreCommit(record,false);await unlinkWithRetry(journalPath);}catch{throw Error(bt('files.commit_incomplete'));}
     throw error;
   }
 }
@@ -148,7 +203,7 @@ export function sanitizeError(msg: string, secrets: (string | undefined | null)[
   unique.forEach((secret, index) => { cleaned = cleaned.split(secret).join(SECRET_SENTINEL(index)); });
   cleaned = cleaned.replace(/\b((?:proxy-)?authorization\s*[:=]\s*)(?:bearer|basic|digest|token)\s+[^\s,;]+/gi, `$1${REDACTED_TOKEN}`);
   cleaned = cleaned.replace(/\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{4,}/gi, `$1 ${REDACTED_TOKEN}`);
-  cleaned = cleaned.replace(/(\bhttps?:\/\/[^/\s:@]+:)([^@\s/]+)(@)/gi, `$1${REDACTED_KEY}$3`);
+  cleaned = cleaned.replace(/(\b(?:https?|socks4a?|socks5h?|socks):\/\/[^/\s:@]*:)([^@\s/]+)(@)/gi, `$1${REDACTED_KEY}$3`);
   cleaned = cleaned.replace(/\b(?:sk-[A-Za-z0-9_-]{4,}|AIza[A-Za-z0-9_-]{4,}|ya29\.[A-Za-z0-9._-]+|gh[pousr]_[A-Za-z0-9]{4,}|xox[baprs]-[A-Za-z0-9-]{4,}|AKIA[0-9A-Z]{8,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})\b/g, REDACTED_KEY);
   cleaned = cleaned.replace(/\u0000(\d+)\u0000/g, REDACTED_KEY);
   return cleaned.length > 300 ? `${cleaned.slice(0, 300)}...` : cleaned;

@@ -1,5 +1,3 @@
-// Ported from Enzoo404/gravitybox (MIT License) v1.1.2 — https://github.com/Enzoo404/gravitybox
-// Windows adaptation: AntigravityBox project.
 import { execFileSync } from 'node:child_process';
 import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -140,25 +138,10 @@ export function detectSystemLocales(): string[] {
     if (trimmed && !candidates.includes(trimmed)) candidates.push(trimmed);
   };
 
-  const envOverride = process.env.ANTIGRAVITYBOX_SYSTEM_LOCALES || process.env.GRAVITYBOX_SYSTEM_LOCALES;
+  const envOverride = process.env.GRAVITYBOX_SYSTEM_LOCALES;
   if (typeof envOverride === 'string' && envOverride.trim()) {
     for (const part of envOverride.split(',')) {
       pushUnique(part);
-    }
-  }
-
-  if (process.platform === 'win32') {
-    try {
-      // Fast single-key registry read; ~tens of milliseconds, run once at startup.
-      const output = execFileSync(
-        'reg.exe',
-        ['query', 'HKCU\\Control Panel\\International', '/v', 'LocaleName'],
-        { encoding: 'utf8', timeout: 2000, stdio: ['ignore', 'pipe', 'ignore'] },
-      );
-      const match = output.match(/LocaleName\s+REG_SZ\s+([A-Za-z0-9_-]+)/);
-      if (match?.[1]) pushUnique(match[1]);
-    } catch {
-      // ignore and fall through to Intl
     }
   }
 
@@ -174,6 +157,15 @@ export function detectSystemLocales(): string[] {
       }
     } catch {
       // ignore defaults read failure and fall back to POSIX / Intl
+    }
+  }
+
+  if (process.platform === 'win32') {
+    try {
+      const intlLocale = Intl.DateTimeFormat().resolvedOptions().locale;
+      if (intlLocale) pushUnique(intlLocale);
+    } catch {
+      // ignore
     }
   }
 
@@ -270,10 +262,12 @@ export function translate(
     namespace?: I18nNamespace;
     fallback?: string;
     packs?: Map<string, LocalePack>;
+    platform?: NodeJS.Platform;
   } = {}
 ): string {
   const packs = options.packs ?? builtinPacks;
   const ns: I18nNamespace = options.namespace ?? 'backend';
+  const winKey = (options.platform ?? process.platform) === 'win32' ? `${key}.win` : null;
   const visited = new Set<string>();
   let cursor: string | undefined = resolveLocale(locale ?? activeLocale, undefined, packs);
   let template: string | undefined;
@@ -281,6 +275,10 @@ export function translate(
   while (cursor && !visited.has(cursor)) {
     visited.add(cursor);
     const pack = packs.get(cursor);
+    if (pack && winKey && typeof pack[ns]?.[winKey] === 'string') {
+      template = pack[ns][winKey];
+      break;
+    }
     if (pack && typeof pack[ns]?.[key] === 'string') {
       template = pack[ns][key];
       break;
@@ -290,7 +288,12 @@ export function translate(
   }
 
   if (template === undefined && packs.has(DEFAULT_FALLBACK_LOCALE)) {
-    template = packs.get(DEFAULT_FALLBACK_LOCALE)?.[ns]?.[key];
+    const fallbackPack = packs.get(DEFAULT_FALLBACK_LOCALE);
+    if (winKey && typeof fallbackPack?.[ns]?.[winKey] === 'string') {
+      template = fallbackPack[ns][winKey];
+    } else {
+      template = fallbackPack?.[ns]?.[key];
+    }
   }
   if (template === undefined) {
     template = options.fallback ?? key;

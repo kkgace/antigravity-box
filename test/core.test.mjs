@@ -30,6 +30,11 @@ test('未知网页、OAuth 页面与非应用标签不允许注入', () => {
   for (const path of ['/history','/sidecars','/sidecars/123','/customizations','/customizations/installed','/c/00000000-0000-0000-0000-000000000000','/customizations/plugins/gdrive','/customizations/marketplaces/official/plugins/gdocs']) assert.equal(allowedTarget({ type: 'page', url: 'https://127.0.0.1:4321'+path }), true);
   for (const url of ['https://accounts.google.com/', 'https://evil.example/', 'https://127.0.0.1.evil:4321/', 'https://127.0.0.1:4321/login', 'https://127.0.0.1/', 'file:///tmp/index.html']) assert.equal(allowedTarget({ type: 'page', url }), false);
   assert.equal(allowedTarget({ type: 'iframe', url: 'https://127.0.0.1:4321/' }), false);
+  // Antigravity 2.40:本地工作台为 http 环回;http 仍限 127.0.0.1 且受路径/端口属主校验约束
+  assert.equal(allowedTarget({ type: 'page', url: 'http://127.0.0.1:49773/c/00000000-0000-0000-0000-000000000000' }), true);
+  assert.equal(allowedTarget({ type: 'page', url: 'http://127.0.0.1:49773/' }), true);
+  assert.equal(allowedTarget({ type: 'page', url: 'http://192.168.1.5:49773/' }), false);
+  assert.equal(allowedTarget({ type: 'page', url: 'http://127.0.0.1:49773/login' }), false);
   for (const path of ['/c/not-a-conversation','/api/stream','/browser','/preview','/oauth/callback']) assert.equal(allowedTarget({ type: 'page', url: 'https://127.0.0.1:4321'+path }), false);
 });
 test('其他本机服务不能冒充 Antigravity 页面服务', async () => {
@@ -240,12 +245,14 @@ test('Controller 重启恢复：sync 清理无法恢复的未就绪会话，resu
 
     targetsPayload = [];
     controller['reconnectionDelay'] = 30000;
-    controller['unverifiedWindowRetries'] = 12;
+    controller['unverifiedLocalRetries'].set('page-1', 12);
+    controller['pendingRemoteTargets'].set('ssh-1', { url: 'https://127.0.0.1:44139/', tries: 30, exhausted: true });
     controller['paused'] = true;
     await controller.resume();
 
     assert.equal(controller['reconnectionDelay'], 1000);
-    assert.equal(controller['unverifiedWindowRetries'], 0);
+    assert.equal(controller['unverifiedLocalRetries'].size, 0);
+    assert.equal(controller['pendingRemoteTargets'].size, 0);
   } finally {
     await controller.stop();
     server.closeAllConnections?.();

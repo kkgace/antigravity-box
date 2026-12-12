@@ -1,5 +1,3 @@
-// Ported from Enzoo404/gravitybox (MIT License) v1.1.2 — https://github.com/Enzoo404/gravitybox
-// Windows adaptation: AntigravityBox project.
 import { readFileSync } from 'node:fs';
 
 // The packaged backend keeps this metadata in core/package.json, next to dist/.

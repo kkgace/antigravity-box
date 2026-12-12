@@ -276,19 +276,19 @@ test('版本登记幂等且术语校验共用同一策略源', async () => {
   assert.strictEqual(mergeGlossary, coverageGlossary);
   assert.ok(coverageNouns.includes('Aoede') && coverageNouns.includes('Project 4K'));
 
-  // 2. 验证 registerSupportedBundle 能自动登记 2.29.0 等新版本指纹并保持版本升序且幂等
+  // 2. 验证 registerSupportedBundle 能自动登记新版本指纹并保持版本升序且幂等
   const dir = await mkdtemp(join(tmpdir(), 'gb-reg-bundle-'));
   try {
-    await mkdir(join(dir, 'src'), { recursive: true });
-    const mockBundleTs = join(dir, 'src', 'bundle.ts');
+    await mkdir(join(dir, 'core'), { recursive: true });
+    const mockBundleTs = join(dir, 'core', 'bundle.ts');
     await writeFile(mockBundleTs, "export const SUPPORTED_BUNDLES = new Map([\n  ['2.28.0', '" + "a".repeat(64) + "'],\n]);\n", 'utf8');
-    const sha229 = "b".repeat(64);
-    const added = await registerSupportedBundle('2.29.0', sha229, dir);
-    assert.equal(added, true, '首次登记 2.29.0 应返回 true');
-    const duplicate = await registerSupportedBundle('2.29.0', sha229, dir);
+    const shaNew = "b".repeat(64);
+    const added = await registerSupportedBundle('9.99.0', shaNew, dir);
+    assert.equal(added, true, '首次登记 9.99.0 应返回 true');
+    const duplicate = await registerSupportedBundle('9.99.0', shaNew, dir);
     assert.equal(duplicate, false, '重复登记相同指纹应幂等返回 false');
     const updatedContent = await readFile(mockBundleTs, 'utf8');
-    assert.ok(updatedContent.includes("['2.29.0', '" + sha229 + "']"));
+    assert.ok(updatedContent.includes("['9.99.0', '" + shaNew + "']"));
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -339,7 +339,7 @@ test('P1-37/P1-39：dict/base.json 无首尾空格，HUD 与 engine.js 术语和
   const [baseRaw, zhPackRaw, engineSrc, hudMod] = await Promise.all([
     readFile(join(rootDir, 'dict', 'base.json'), 'utf8'),
     readFile(join(rootDir, 'assets', 'i18n', 'zh-Hans.json'), 'utf8'),
-    readFile(join(rootDir, 'runtime', 'engine.js'), 'utf8'),
+    readFile(join(rootDir, 'dist', 'core', 'engine.js'), 'utf8'),
     import('../runtime/hud-i18n.js'),
   ]);
   const baseDict = JSON.parse(baseRaw);
@@ -357,7 +357,7 @@ test('P1-37/P1-39：dict/base.json 无首尾空格，HUD 与 engine.js 术语和
     assert.equal(String(v).includes('会话'), false, `HUD_I18N["zh-Hans"].${k} 不应出现旧术语“会话”`);
     assert.equal(zhPack.hud[k], v);
   }
-  assert.equal(hudMod.HUD_I18N['zh-Hans'].tpsMeasuring, '计算中...');
+  assert.equal(hudMod.HUD_I18N['zh-Hans'].tpsMeasuring, '计算中…');
   assert.equal(hudMod.HUD_I18N.en.tpsMeasuring, 'Measuring…');
 
   assert.match(engineSrc, /'sessions':\s*'会话'/);

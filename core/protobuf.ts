@@ -1,5 +1,3 @@
-// Ported from Enzoo404/gravitybox (MIT License) v1.1.2 — https://github.com/Enzoo404/gravitybox
-// Windows adaptation: AntigravityBox project.
 /**
  * Shared TypeScript Protobuf wire-level decoding and encoding helpers.
  */
@@ -9,6 +7,10 @@ function readVarint64Checked(buf: Uint8Array, cursor: { pos: number }): { value:
   let shift = 0n;
   while (cursor.pos < buf.length && shift <= 63n) {
     const b = BigInt(buf[cursor.pos++]!);
+    if (shift === 63n && (b & 0x7fn) > 1n) {
+      cursor.pos = buf.length;
+      return { value: 0n, ok: false };
+    }
     result |= (b & 0x7fn) << shift;
     shift += 7n;
     if ((b & 0x80n) === 0n) {
@@ -56,7 +58,7 @@ export class ProtobufReader {
     const valid = (n: number) => Number.isSafeInteger(n) && n >= 0 && n <= 0xffffffff;
     while (offset < buf.length) {
       const tag = this.readVarint(buf, offset);
-      if (!tag || !valid(tag[0]) || !tag[0]) return [];
+      if (!tag || !Number.isSafeInteger(tag[0]) || tag[0] < 8 || tag[0] > 0xffffffff) return [];
       const field = tag[0] >>> 3;
       const wire = tag[0] & 7;
       offset = tag[1];
@@ -104,11 +106,10 @@ export class ProtobufReader {
 
     while (pos < buf.length) {
       const byte = buf[pos++]!;
-      if (shift <= 63n) {
-        result |= BigInt(byte & 0x7f) << shift;
-      } else {
+      if (shift > 63n || (shift === 63n && (byte & 0x7f) > 1)) {
         return null;
       }
+      result |= BigInt(byte & 0x7f) << shift;
       shift += 7n;
       if ((byte & 0x80) === 0) {
         const asInt = BigInt.asIntN(64, result);
@@ -130,6 +131,7 @@ export class ProtobufReader {
       const v = this.readVarint(buf, offset);
       if (!v) break;
       const [tag, newOffset] = v;
+      if (!Number.isSafeInteger(tag) || tag < 8 || tag > 0xffffffff) break;
       const wireType = tag & 0x07;
       const fieldNum = tag >>> 3;
 
@@ -165,6 +167,7 @@ export class ProtobufReader {
       const v = this.readVarint(buf, offset);
       if (!v) break;
       const [tag, newOffset] = v;
+      if (!Number.isSafeInteger(tag) || tag < 8 || tag > 0xffffffff) break;
       const wireType = tag & 0x07;
       const fieldNum = tag >>> 3;
 
@@ -201,7 +204,7 @@ export class ProtobufReader {
 
 export class ProtobufWriter {
   static encodeVarint(value: number | bigint): Buffer {
-    let v = typeof value === 'bigint' ? value : BigInt(Math.floor(value));
+    let v = BigInt.asUintN(64, typeof value === 'bigint' ? value : BigInt(Math.trunc(value)));
     const bytes: number[] = [];
     while (v >= 0x80n) {
       bytes.push(Number(v & 0x7fn) | 0x80);
@@ -212,7 +215,7 @@ export class ProtobufWriter {
   }
 
   static encodeField(fieldNumber: number, wireType: number, payload: Buffer): Buffer {
-    const tag = (fieldNumber << 3) | wireType;
+    const tag = (BigInt(fieldNumber) << 3n) | BigInt(wireType & 0x07);
     const tagBuf = this.encodeVarint(tag);
     if (wireType === 0) {
       return Buffer.concat([tagBuf, payload]);

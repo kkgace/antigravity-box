@@ -1,13 +1,29 @@
-// Ported from Enzoo404/gravitybox (MIT License) v1.1.2 — https://github.com/Enzoo404/gravitybox
-// Windows adaptation: AntigravityBox project.
 import { Worker } from 'node:worker_threads';
 import { randomUUID } from 'node:crypto';
 import type { HudWorkerScanRequest, HudWorkerScanResult, SummariesLookupRequest, SummariesLookupResult, UsageWorkerScanRequest, UsageWorkerScanResult } from './sqlite-worker.js';
+export type { HudWorkerScanRequest, HudWorkerScanResult, SummariesLookupRequest, SummariesLookupResult, UsageWorkerScanRequest, UsageWorkerScanResult };
 import { bt, getActiveLocale } from './i18n.js';
 
 const MAX_IDLE_WORKERS = 8;
 const IDLE_WORKER_TTL_MS = 35_000;
 const idleWorkers: Array<{ worker: Worker; timer: NodeJS.Timeout; cleanup: () => void }> = [];
+const noopWorkerErrorHandler = () => {};
+
+function terminateWorkerSafely(worker: Worker): Promise<number | undefined> {
+  if (!worker.listeners('error').includes(noopWorkerErrorHandler)) {
+    worker.on('error', noopWorkerErrorHandler);
+  }
+  return worker.terminate().catch(() => undefined);
+}
+
+/** Terminate all idle pooled SQLite read workers and clear their keepalive timers. */
+export async function closeSqliteReadPool(): Promise<void> {
+  const entries = idleWorkers.splice(0, idleWorkers.length);
+  for (const entry of entries) {
+    entry.cleanup();
+  }
+  await Promise.allSettled(entries.map((entry) => terminateWorkerSafely(entry.worker)));
+}
 
 function acquirePooledWorker(path: string): Worker {
   while (idleWorkers.length > 0) {
@@ -29,7 +45,7 @@ function acquirePooledWorker(path: string): Worker {
 
 function releasePooledWorker(worker: Worker) {
   if (idleWorkers.length >= MAX_IDLE_WORKERS || worker.threadId < 0) {
-    void worker.terminate();
+    void terminateWorkerSafely(worker);
     return;
   }
   worker.unref();
@@ -43,12 +59,12 @@ function releasePooledWorker(worker: Worker) {
     worker.removeListener('error', onIdleError);
   };
   const onIdleExit = () => removeIdle();
-  const onIdleError = () => { removeIdle(); void worker.terminate(); };
+  const onIdleError = () => { removeIdle(); void terminateWorkerSafely(worker); };
   worker.once('exit', onIdleExit);
   worker.once('error', onIdleError);
   const timer = setTimeout(() => {
     removeIdle();
-    void worker.terminate();
+    void terminateWorkerSafely(worker);
   }, IDLE_WORKER_TTL_MS);
   timer.unref();
   idleWorkers.push({ worker, timer, cleanup: removeIdle });
@@ -56,7 +72,7 @@ function releasePooledWorker(worker: Worker) {
 
 /** Bounded read-only statements; no transaction is retained while the caller parses batches. */
 export class SqliteReadSnapshot {
-  private worker: Worker;
+  private worker?: Worker;
   private failure?: string;
   private ended = false;
   private tainted = false;
@@ -67,7 +83,6 @@ export class SqliteReadSnapshot {
   private onMessage: (result: any) => void;
 
   constructor(path: string, private signal?: AbortSignal) {
-    this.worker = acquirePooledWorker(path);
     this.onExit = () => {
       this.ended = true;
       this.tainted = true;
@@ -92,6 +107,13 @@ export class SqliteReadSnapshot {
       clearTimeout(pending.timer);
       pending.resolve(result);
     };
+    if (signal?.aborted) {
+      this.ended = true;
+      this.tainted = true;
+      this.failure = String((signal.reason as Error | undefined)?.message ?? bt('sqlite.err.read_cancelled'));
+      return;
+    }
+    this.worker = acquirePooledWorker(path);
     this.worker.once('exit', this.onExit);
     this.worker.on('error', this.onError);
     this.worker.on('message', this.onMessage);
@@ -100,7 +122,7 @@ export class SqliteReadSnapshot {
   private abort = () => {
     this.tainted = true;
     this.fail(String(this.signal?.reason?.message ?? bt('sqlite.err.read_cancelled')));
-    void this.worker.terminate();
+    if (this.worker) void terminateWorkerSafely(this.worker);
   };
   private fail(message: string) {
     this.failure = message;
@@ -120,40 +142,46 @@ export class SqliteReadSnapshot {
   }
   private async request(payload: object): Promise<{ok:boolean;rows:any[];error?:string}> {
     if(this.signal?.aborted)return{ok:false,rows:[],error:String(this.signal.reason?.message??bt('sqlite.err.read_cancelled'))};
-    if(this.ended||this.failure)return{ok:false,rows:[],error:this.failure||bt('sqlite.err.connection_closed')};
+    if(this.ended||this.failure||!this.worker)return{ok:false,rows:[],error:this.failure||bt('sqlite.err.connection_closed')};
     if(this.pending)return{ok:false,rows:[],error:bt('sqlite.err.concurrent_query')};
+    const worker=this.worker;
     const id=randomUUID();
     return new Promise(resolve=>{
-      const timer=setTimeout(()=>{this.tainted=true;this.fail(bt('sqlite.err.batch_budget'));void this.worker.terminate();},8000);
-      this.pending={id,resolve,timer};this.worker.postMessage({id,locale:getActiveLocale(),...payload});
+      const timer=setTimeout(()=>{this.tainted=true;this.fail(bt('sqlite.err.batch_budget'));void terminateWorkerSafely(worker);},8000);
+      this.pending={id,resolve,timer};worker.postMessage({id,locale:getActiveLocale(),...payload});
     });
   }
   async close() {
+    if (this.ended) return;
+    this.ended = true;
     this.signal?.removeEventListener('abort', this.abort);
     if (this.pending) {
       this.tainted = true;
       this.fail(bt('sqlite.err.connection_closed'));
     }
-    if (!this.ended && !this.tainted) {
+    const worker = this.worker;
+    if (!worker) return;
+    if (!this.tainted) {
       const closeId = `close-${randomUUID()}`;
       let timer: NodeJS.Timeout | undefined;
       const closedPromise = new Promise<boolean>(resolve => {
         this.closeWaiter = { id: closeId, resolve: () => resolve(true) };
         timer = setTimeout(() => { this.closeWaiter = undefined; resolve(false); }, 1000);
       });
-      this.worker.postMessage({ id: closeId, close: true, reusable: true });
+      worker.postMessage({ id: closeId, close: true, reusable: true });
       const reusableOk = await closedPromise;
       clearTimeout(timer);
       this.detachListeners();
-      if (reusableOk && !this.ended && !this.tainted) {
-        releasePooledWorker(this.worker);
+      if (reusableOk && !this.tainted) {
+        releasePooledWorker(worker);
         return;
       }
     }
     this.detachListeners();
-    await this.worker.terminate().catch(() => {});
+    await terminateWorkerSafely(worker);
   }
   private detachListeners() {
+    if (!this.worker) return;
     this.worker.removeListener('exit', this.onExit);
     this.worker.removeListener('error', this.onError);
     this.worker.removeListener('message', this.onMessage);
@@ -193,7 +221,7 @@ export async function runHudDbScanInWorker(
       if (settled) return;
       settled = true;
       cleanup();
-      void worker.terminate();
+      void terminateWorkerSafely(worker);
       reject(err);
     };
     const onExit = () => {
@@ -206,7 +234,7 @@ export async function runHudDbScanInWorker(
       if (settled) return;
       settled = true;
       cleanup();
-      void worker.terminate();
+      void terminateWorkerSafely(worker);
       reject(new Error(bt('sqlite.err.hud_timeout_budget')));
     }, timeoutMs);
 
@@ -246,7 +274,7 @@ export async function runUsageDbScanInWorker(
       if (settled) return;
       settled = true;
       cleanup();
-      void worker.terminate();
+      void terminateWorkerSafely(worker);
       resolve({
         ok: false,
         error: String((signal?.reason as Error | undefined)?.message ?? bt('sqlite.err.read_cancelled')),
@@ -276,7 +304,7 @@ export async function runUsageDbScanInWorker(
       if (settled) return;
       settled = true;
       cleanup();
-      void worker.terminate();
+      void terminateWorkerSafely(worker);
       resolve({ ok: false, error: err.message, genRows: [], stepSchemaOk: true, stepRows: [] });
     };
     const onExit = () => {
@@ -289,7 +317,7 @@ export async function runUsageDbScanInWorker(
       if (settled) return;
       settled = true;
       cleanup();
-      void worker.terminate();
+      void terminateWorkerSafely(worker);
       resolve({ ok: false, error: bt('sqlite.err.batch_budget'), genRows: [], stepSchemaOk: true, stepRows: [] });
     }, timeoutMs);
 
@@ -330,7 +358,7 @@ export async function runSummariesLookupInWorker(
       if (settled) return;
       settled = true;
       cleanup();
-      void worker.terminate();
+      void terminateWorkerSafely(worker);
       resolve(null);
     };
     const onExit = () => {
@@ -343,7 +371,7 @@ export async function runSummariesLookupInWorker(
       if (settled) return;
       settled = true;
       cleanup();
-      void worker.terminate();
+      void terminateWorkerSafely(worker);
       resolve(null);
     }, timeoutMs);
     worker.on('message', onMessage);

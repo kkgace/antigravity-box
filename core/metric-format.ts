@@ -1,5 +1,3 @@
-// Ported from Enzoo404/gravitybox (MIT License) v1.1.2 — https://github.com/Enzoo404/gravitybox
-// Windows adaptation: AntigravityBox project.
 const COMPACT_NUMBER_TIERS: ReadonlyArray<readonly [string, number]> = [
   ['K', 1e3],
   ['M', 1e6],

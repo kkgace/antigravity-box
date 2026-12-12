@@ -1,5 +1,3 @@
-// Ported from Enzoo404/gravitybox (MIT License) v1.1.2 — https://github.com/Enzoo404/gravitybox
-// Windows adaptation: AntigravityBox project.
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { bt } from './i18n.js';
 

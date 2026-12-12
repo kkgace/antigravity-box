@@ -1,8 +1,5 @@
-// Ported from Enzoo404/gravitybox (MIT License) v1.1.2 — https://github.com/Enzoo404/gravitybox
-// Windows adaptation: AntigravityBox project.
 import { lstat, readdir, mkdir, readFile } from 'node:fs/promises';
-import { basename, dirname, join, relative, resolve, sep } from 'node:path';
-import { homedir } from 'node:os';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { ReentrantMutex } from './mutex.js';
 import { executeMoves, reconcileMoves, readMaintenanceManifest, type JournalMove } from './maintenance-journal.js';
@@ -13,22 +10,32 @@ import {
   HISTORY_SLIMMING_NAMES,
   STATEFUL_CACHE_NAMES,
   antigravityRunning,
-  browserProfileRunning,
   getCacheMetadata,
   hasAntigravityCommand,
   hasBrowserProfileCommand,
   isStrictSubpath,
   namesForMaintenanceScopes,
   normalizeMaintenanceScopes,
+  normalizeProcessProbeState,
   normalizeRetentionDays,
+  probeAntigravityRunning,
+  probeBrowserProfileRunning,
   readProcessCommands,
   type CacheCategory,
   type CacheMaintenanceOptions,
   type InspectedCacheEntry,
   type MaintenanceScope,
+  type ProcessProbeState,
   type SubTargetSpec,
 } from './maintenance-catalog.js';
 import { bt } from './i18n.js';
+import {
+  defaultGravityBoxCacheDir,
+  defaultTrashDir,
+  isWindows,
+  moveToSystemTrash,
+  pathsEqual,
+} from './platform/index.js';
 import {
   checkRunningConversation,
   collectAgentConversationTargets,
@@ -45,10 +52,27 @@ import {
 
 export * from './maintenance-catalog.js';
 
+const FORBIDDEN_MAINTENANCE_SEGMENTS_LOWER = new Set([
+  'user',
+  'cookies',
+  'local storage',
+  'session storage',
+  'webstorage',
+  'network persistent state',
+  'conversation_summaries.db',
+  'state.vscdb',
+]);
+
+function hasForbiddenRelativeSegment(ownerRoot: string, candidatePath: string): boolean {
+  const rel = relative(resolve(ownerRoot), resolve(candidatePath));
+  if (!rel || rel === '..' || rel.startsWith('..' + sep) || rel.startsWith('../') || isAbsolute(rel)) {
+    return true;
+  }
+  return rel.split(/[\\/]+/).some(seg => FORBIDDEN_MAINTENANCE_SEGMENTS_LOWER.has(seg.toLowerCase()));
+}
+
 function isTrashPermissionError(error: unknown): boolean {
   const code = (error as NodeJS.ErrnoException | undefined)?.code;
-  // Windows 适配:ENOTDIR 表示回收仓路径被普通文件占用(NTFS 上 chmod 无法模拟 TCC 拒访,
-  // 测试以文件占位触发),语义上同样是"主回收仓不可用",应回退本地安全回收仓而非中断。
   return code === 'EPERM' || code === 'EACCES' || code === 'ENOTDIR';
 }
 
@@ -80,24 +104,37 @@ export class CacheMaintenance {
     fingerprints: string[];
   };
 
+  private useDefaultRunningProbe = false;
+  private readonly trash: string;
+  private readonly useSystemTrash: boolean;
+
   constructor(
     private profile: string,
-    private trash = process.env.RECYCLE_BIN_OVERRIDE || join(process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local'), 'AntigravityBox', 'maintenance-trash'),
-    private running = antigravityRunning,
+    trash?: string,
+    private running: () => Promise<boolean | ProcessProbeState> = antigravityRunning,
     private options: CacheMaintenanceOptions = {},
   ) {
-    if (running === antigravityRunning) this.running = () => antigravityRunning(this.options.appPath);
+    this.useSystemTrash = trash === undefined && isWindows();
+    this.trash = trash ?? defaultTrashDir();
+    this.useDefaultRunningProbe = running === antigravityRunning;
   }
 
   setTarget(profile: string, options: CacheMaintenanceOptions = {}) {
     this.profile = profile;
-    this.options = options;
+    this.options = {
+      archiveDatabases: this.options.archiveDatabases,
+      onMutated: this.options.onMutated,
+      browserRunning: this.options.browserRunning,
+      processProbe: this.options.processProbe,
+      ...options,
+    };
     this.prepared = undefined;
     this.cachedProtectedSummary = undefined;
-    this.running = () => antigravityRunning(this.options.appPath);
+    this.useDefaultRunningProbe = true;
+    this.running = antigravityRunning;
   }
 
-  setHooks(hooks: Pick<CacheMaintenanceOptions, 'archiveDatabases' | 'onMutated' | 'browserRunning'>) {
+  setHooks(hooks: Pick<CacheMaintenanceOptions, 'archiveDatabases' | 'onMutated' | 'browserRunning' | 'processProbe'>) {
     this.options = { ...this.options, ...hooks };
   }
 
@@ -108,14 +145,18 @@ export class CacheMaintenance {
     if (this.options.stateDir) {
       return join(resolve(this.options.stateDir), 'maintenance-trash');
     }
-    return join(process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local'), 'AntigravityBox', 'maintenance-trash');
+    return join(defaultGravityBoxCacheDir(), 'maintenance-trash');
   }
 
   private candidateTrashDirs(): string[] {
+    if (this.useSystemTrash) {
+      return [this.fallbackTrashDir()];
+    }
     return Array.from(new Set([resolve(this.trash), this.fallbackTrashDir()]));
   }
 
   private async isPrimaryTrashAccessible(): Promise<boolean> {
+    if (this.useSystemTrash) return true;
     try {
       await readdir(resolve(this.trash));
       return true;
@@ -191,34 +232,85 @@ export class CacheMaintenance {
     return roots;
   }
 
-  private isAllowedTargetPath(candidatePath: string): boolean {
-    return this.allowedRootDirs().some(root => isStrictSubpath(root, candidatePath));
+  private resolveAllowedOwnerRoot(candidatePath: string): string | undefined {
+    return this.allowedRootDirs().find(root => isStrictSubpath(root, candidatePath));
   }
 
-  private async isBrowserProfileBusy(): Promise<boolean> {
+  private async probeHostState(): Promise<ProcessProbeState> {
+    if (this.useDefaultRunningProbe) {
+      return await probeAntigravityRunning(this.options.appPath, this.options.processProbe ?? readProcessCommands);
+    }
+    try {
+      return normalizeProcessProbeState(await this.running());
+    } catch {
+      return 'unknown';
+    }
+  }
+
+  private async probeBrowserState(): Promise<ProcessProbeState> {
     if (this.options.browserRunning) {
-      return await this.options.browserRunning();
+      try {
+        return normalizeProcessProbeState(await this.options.browserRunning());
+      } catch {
+        return 'unknown';
+      }
     }
     const agentDir = this.officialAgentDir();
-    if (!agentDir) return false;
-    return await browserProfileRunning(join(agentDir, 'browser_profile'));
+    if (!agentDir) return 'stopped';
+    return await probeBrowserProfileRunning(join(agentDir, 'browser_profile'), this.options.processProbe ?? readProcessCommands);
   }
 
-  private async inspectProcessState(): Promise<{ running: boolean; browserBusy: boolean }> {
+  private async guardHostStoppedForMutation(runningErrorKey: 'maintenance.err.quit_before_clear' | 'maintenance.err.quit_before_restore' | 'maintenance.err.quit_before_recovery'): Promise<void> {
+    const state = await this.probeHostState();
+    if (state === 'running') throw Error(bt(runningErrorKey));
+    if (state === 'unknown') throw Error(bt('maintenance.err.process_probe_unknown'));
+  }
+
+  private async inspectProcessState(): Promise<{
+    hostState: ProcessProbeState;
+    browserState: ProcessProbeState;
+    running: boolean;
+    browserBusy: boolean;
+    processProbeUnknown: boolean;
+  }> {
     const agentDir = this.officialAgentDir();
     const browserProfileDir = agentDir ? join(agentDir, 'browser_profile') : '';
-    if (this.options.browserRunning) {
-      const [running, browserBusy] = await Promise.all([
-        this.running(),
-        this.options.browserRunning(),
+    if (!this.useDefaultRunningProbe || this.options.browserRunning) {
+      const [hostState, browserState] = await Promise.all([
+        this.probeHostState(),
+        this.probeBrowserState(),
       ]);
-      return { running, browserBusy };
+      return {
+        hostState,
+        browserState,
+        running: hostState === 'running',
+        browserBusy: browserState === 'running',
+        processProbeUnknown: hostState === 'unknown',
+      };
     }
-    const commands = await readProcessCommands();
-    if (!commands) return { running: false, browserBusy: false };
+    let commands: string[] | null = null;
+    try {
+      commands = await (this.options.processProbe ?? readProcessCommands)();
+    } catch {
+      commands = null;
+    }
+    if (!commands) {
+      return {
+        hostState: 'unknown',
+        browserState: browserProfileDir ? 'unknown' : 'stopped',
+        running: false,
+        browserBusy: false,
+        processProbeUnknown: true,
+      };
+    }
+    const hostState: ProcessProbeState = hasAntigravityCommand(commands, this.options.appPath) ? 'running' : 'stopped';
+    const browserState: ProcessProbeState = browserProfileDir && hasBrowserProfileCommand(commands, browserProfileDir) ? 'running' : 'stopped';
     return {
-      running: hasAntigravityCommand(commands, this.options.appPath),
-      browserBusy: browserProfileDir ? hasBrowserProfileCommand(commands, browserProfileDir) : false,
+      hostState,
+      browserState,
+      running: hostState === 'running',
+      browserBusy: browserState === 'running',
+      processProbeUnknown: false,
     };
   }
 
@@ -249,7 +341,7 @@ export class CacheMaintenance {
   }
 
   private async guardJournalMove(snapshot: string, move: JournalMove): Promise<void> {
-    if (await this.running()) throw Error(bt('maintenance.err.quit_before_recovery'));
+    await this.guardHostStoppedForMutation('maintenance.err.quit_before_recovery');
     for (const path of [move.from, move.to]) {
       const root = isStrictSubpath(snapshot, path) ? snapshot : this.allowedRootDirs().find(root => isStrictSubpath(root, path));
       if (!root) throw Error(bt('maintenance.err.tx_out_of_bounds'));
@@ -262,30 +354,34 @@ export class CacheMaintenance {
       });
     }
     if (move.from.includes('browser_profile') || move.to.includes('browser_profile')) {
-      if (await this.isBrowserProfileBusy()) throw Error(bt('maintenance.err.browser_busy_pause'));
+      const browserState = await this.probeBrowserState();
+      if (browserState === 'running') throw Error(bt('maintenance.err.browser_busy_pause'));
+      if (browserState === 'unknown') throw Error(bt('maintenance.err.process_probe_unknown'));
     }
   }
 
   private async recoverPendingSnapshots(): Promise<void> {
-    if (await this.running()) return;
-    for (const vaultRoot of this.candidateTrashDirs()) {
-      let names: string[];
-      try {
-        names = await readdir(vaultRoot);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT' || isTrashPermissionError(error)) continue;
-        throw error;
-      }
-      for (const id of names.filter(name => /^GravityBox-缓存-\d+$/.test(name))) {
-        const dir = join(vaultRoot, id), file = join(dir, '恢复清单.json');
-        const stat = await lstat(dir).catch(() => null);
-        if (!stat || !stat.isDirectory() || stat.isSymbolicLink()) continue;
+    await this.mutex.run(async () => {
+      if (await this.probeHostState() !== 'stopped') return;
+      for (const vaultRoot of this.candidateTrashDirs()) {
+        let names: string[];
         try {
-          const manifest = await readMaintenanceManifest(file);
-          await reconcileMoves(file, manifest, move => this.guardJournalMove(dir, move));
-        } catch { /* Keep the prepared plan visible; explicit restore can retry after conflicts are resolved. */ }
+          names = await readdir(vaultRoot);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT' || isTrashPermissionError(error)) continue;
+          throw error;
+        }
+        for (const id of names.filter(name => /^GravityBox-缓存-\d+$/.test(name))) {
+          const dir = join(vaultRoot, id), file = join(dir, '恢复清单.json');
+          const stat = await lstat(dir).catch(() => null);
+          if (!stat || !stat.isDirectory() || stat.isSymbolicLink()) continue;
+          try {
+            const manifest = await readMaintenanceManifest(file);
+            await reconcileMoves(file, manifest, move => this.guardJournalMove(dir, move));
+          } catch { /* Keep the prepared plan visible; explicit restore can retry after conflicts are resolved. */ }
+        }
       }
-    }
+    }, { label: bt('maintenance.lock.clear') });
   }
 
   private async ensureSafeAncestors(rootDir: string, targetPath: string): Promise<void> {
@@ -649,9 +745,13 @@ export class CacheMaintenance {
         fingerprints: fullEntries.map(e => e.fingerprint),
       };
 
-      const { running, browserBusy } = procState;
-      const usingFallbackTrash = !primaryAccessible;
-      const trashDir = primaryAccessible ? resolve(this.trash) : this.fallbackTrashDir();
+      const { running, browserBusy, hostState, browserState, processProbeUnknown } = procState;
+      const usingFallbackTrash = this.useSystemTrash ? false : !primaryAccessible;
+      const trashDir = this.useSystemTrash
+        ? 'Recycle Bin'
+        : primaryAccessible
+          ? resolve(this.trash)
+          : this.fallbackTrashDir();
 
       const entries = fullEntries.map(({ isSingleLegacyRoot: _legacy, subTargets: _subs, ...publicEntry }) => publicEntry);
       const safeBytes = entries.filter(e => e.category === 'safe').reduce((n, e) => n + e.bytes, 0);
@@ -713,6 +813,10 @@ export class CacheMaintenance {
         usingFallbackTrash,
         running,
         browserBusy,
+        hostState,
+        browserState,
+        processProbeUnknown,
+        ...(processProbeUnknown ? { probeWarning: bt('maintenance.err.process_probe_unknown') } : {}),
         scannedAt: Math.floor(Date.now() / 1000),
       };
     }, { label: bt('maintenance.lock.scan') });
@@ -735,31 +839,51 @@ export class CacheMaintenance {
     }
 
     const usesMultiSchema = activeRows.some(row => !row.isSingleLegacyRoot);
-    const stamp = Date.now();
-    const snapshotFolderName = `GravityBox-缓存-${stamp}`;
-    const primaryRoot = resolve(this.trash);
+    let stamp = Date.now();
+    let snapshotFolderName = `GravityBox-缓存-${stamp}`;
+    const primaryRoot = this.useSystemTrash ? this.fallbackTrashDir() : resolve(this.trash);
     let vaultRoot = primaryRoot;
     let primaryUsable = true;
-    try {
-      // Windows 适配:路径被普通文件占用时,recursive mkdir 报 EEXIST(POSIX 报 ENOTDIR),
-      // 与拒访同样属于"主回收仓不可用",回退本地安全回收仓。
-      const existing = await lstat(primaryRoot).catch(() => null);
-      if (existing && !existing.isDirectory()) throw Object.assign(new Error('not a directory'), { code: 'ENOTDIR' });
-      await mkdir(primaryRoot, { recursive: true });
-      await readdir(primaryRoot);
-    } catch (error) {
-      if (isTrashPermissionError(error) || (error as NodeJS.ErrnoException).code === 'EEXIST') {
-        primaryUsable = false;
-      } else {
-        throw error;
+    if (this.useSystemTrash) {
+      await mkdir(vaultRoot, { recursive: true, mode: 0o700 });
+    } else {
+      try {
+        await mkdir(primaryRoot, { recursive: true });
+        await readdir(primaryRoot);
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException | undefined)?.code;
+        if (isTrashPermissionError(error) || (code === 'EEXIST' && !pathsEqual(primaryRoot, this.fallbackTrashDir()))) {
+          primaryUsable = false;
+        } else {
+          throw error;
+        }
       }
     }
-    let target = join(vaultRoot, snapshotFolderName);
+    const createUniqueSnapshotDir = async (rootDir: string): Promise<{ folderName: string; dirPath: string }> => {
+      for (let attempt = 0; attempt < 1000; attempt += 1) {
+        const candidateName = `GravityBox-缓存-${stamp}`;
+        const candidatePath = join(rootDir, candidateName);
+        try {
+          await mkdir(candidatePath, { mode: 0o700 });
+          return { folderName: candidateName, dirPath: candidatePath };
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+            stamp += 1;
+            continue;
+          }
+          throw error;
+        }
+      }
+      throw new Error('Failed to allocate unique maintenance snapshot directory');
+    };
+    let target = '';
     if (primaryUsable) {
       try {
-        await mkdir(target, { recursive: true, mode: 0o700 });
+        const created = await createUniqueSnapshotDir(vaultRoot);
+        snapshotFolderName = created.folderName;
+        target = created.dirPath;
       } catch (error) {
-        if (isTrashPermissionError(error)) {
+        if (!this.useSystemTrash && isTrashPermissionError(error)) {
           primaryUsable = false;
         } else {
           throw error;
@@ -768,8 +892,10 @@ export class CacheMaintenance {
     }
     if (!primaryUsable) {
       vaultRoot = this.fallbackTrashDir();
-      target = join(vaultRoot, snapshotFolderName);
-      await mkdir(target, { recursive: true, mode: 0o700 });
+      await mkdir(vaultRoot, { recursive: true, mode: 0o700 });
+      const created = await createUniqueSnapshotDir(vaultRoot);
+      snapshotFolderName = created.folderName;
+      target = created.dirPath;
     }
 
     const moved: Array<{ entryName: string; from: string; to: string }> = [];
@@ -784,10 +910,9 @@ export class CacheMaintenance {
         if (recheck.fingerprint !== row.fingerprint) throw Error(bt('maintenance.err.cache_changing_stop'));
       }
       for (const sub of row.subTargets) {
-        if (!this.isAllowedTargetPath(sub.path)) throw Error(bt('maintenance.err.clear_out_of_bounds'));
-        const resolvedSub = resolve(sub.path);
-        const forbiddenSegments = new Set(['User', 'Cookies', 'Local Storage', 'Session Storage', 'WebStorage', 'Network Persistent State', 'conversation_summaries.db', 'state.vscdb']);
-        if (resolvedSub.split(sep).some(seg => forbiddenSegments.has(seg))) {
+        const ownerRoot = this.resolveAllowedOwnerRoot(sub.path);
+        if (!ownerRoot) throw Error(bt('maintenance.err.clear_out_of_bounds'));
+        if (hasForbiddenRelativeSegment(ownerRoot, sub.path)) {
           throw Error(bt('maintenance.err.protected_path_hit'));
         }
         const to = row.isSingleLegacyRoot
@@ -795,11 +920,27 @@ export class CacheMaintenance {
           : join(target, 'items', row.name, `${++sequence}-${basename(sub.path)}`);
         moved.push({ entryName: row.name, from: sub.path, to });
         operations.push({ from: sub.path, to });
-        for (const suffix of ['-journal', '-wal', '-shm']) {
-          const stat = await lstat(sub.path + suffix).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
-          if (stat) {
-            if (stat.isSymbolicLink() || !stat.isFile()) throw Error(bt('maintenance.err.wal_identity'));
-            operations.push({ from: sub.path + suffix, to: to + suffix });
+        const subStat = await lstat(sub.path).catch(() => null);
+        const isSqliteSidecarCandidate = Boolean(
+          subStat?.isFile() &&
+          (sub.isUsageDb || row.isSingleLegacyRoot)
+        );
+        if (isSqliteSidecarCandidate) {
+          const subDir = dirname(sub.path);
+          for (const suffix of ['-journal', '-wal', '-shm']) {
+            const sidecarPath = sub.path + suffix;
+            const sidecarRoot = this.resolveAllowedOwnerRoot(sidecarPath);
+            if (!sidecarRoot || !pathsEqual(sidecarRoot, ownerRoot) || !pathsEqual(dirname(sidecarPath), subDir)) {
+              throw Error(bt('maintenance.err.clear_out_of_bounds'));
+            }
+            if (hasForbiddenRelativeSegment(sidecarRoot, sidecarPath)) {
+              throw Error(bt('maintenance.err.protected_path_hit'));
+            }
+            const stat = await lstat(sidecarPath).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
+            if (stat) {
+              if (stat.isSymbolicLink() || !stat.isFile()) throw Error(bt('maintenance.err.wal_identity'));
+              operations.push({ from: sidecarPath, to: to + suffix });
+            }
           }
         }
       }
@@ -823,7 +964,34 @@ export class CacheMaintenance {
       await this.options.onMutated();
     }
 
-    const usingFallbackTrash = vaultRoot !== primaryRoot;
+    let movedToSystemTrash = false;
+    let usingFallbackTrash = vaultRoot !== primaryRoot;
+    let finalTrashDir = vaultRoot;
+    let finalRestorePath = target;
+    let restorableInApp = true;
+
+    if (this.useSystemTrash) {
+      const trashMover = this.options.moveToSystemTrash ?? moveToSystemTrash;
+      try {
+        const trashResult = await trashMover([target]) as { moved?: unknown } | undefined;
+        if (trashResult && typeof trashResult === 'object' && Array.isArray(trashResult.moved) && trashResult.moved.length === 0) {
+          throw new Error('Recycle Bin moved 0 items');
+        }
+        movedToSystemTrash = true;
+        usingFallbackTrash = false;
+        finalTrashDir = 'Recycle Bin';
+        finalRestorePath = '';
+        restorableInApp = false;
+      } catch {
+        // 系统回收站不可用时，保留已落盘的 fallbackTrashDir 快照与恢复清单，支持应用内可撤回恢复
+        movedToSystemTrash = false;
+        usingFallbackTrash = true;
+        finalTrashDir = vaultRoot;
+        finalRestorePath = target;
+        restorableInApp = true;
+      }
+    }
+
     const supersededSnapshotPaths = usingFallbackTrash
       ? await this.collectSupersededFallbackSnapshots(snapshotFolderName, options.keepLocalSnapshots)
       : [];
@@ -844,9 +1012,11 @@ export class CacheMaintenance {
       clearedBytes,
       clearedFiles,
       snapshotId: snapshotFolderName,
-      restorePath: target,
-      trashDir: vaultRoot,
+      restorePath: finalRestorePath,
+      trashDir: finalTrashDir,
       usingFallbackTrash,
+      movedToSystemTrash,
+      restorableInApp,
       supersededSnapshotPaths,
     };
   }
@@ -858,9 +1028,7 @@ export class CacheMaintenance {
   }) {
     return this.mutex.run(async () => {
       this.prepared = undefined;
-      if (await this.running()) {
-        throw Error(bt('maintenance.err.quit_before_clear'));
-      }
+      await this.guardHostStoppedForMutation('maintenance.err.quit_before_clear');
       const scopes: MaintenanceScope[] = normalizeMaintenanceScopes(smartOptions?.scopes);
       const retentionDays = smartOptions?.retentionDays !== undefined
         ? normalizeRetentionDays(smartOptions.retentionDays)
@@ -872,7 +1040,7 @@ export class CacheMaintenance {
 
       let candidateNames = namesForMaintenanceScopes(scopes);
       const skippedNames: string[] = [];
-      if (candidateNames.includes('AgentBrowserCache') && await this.isBrowserProfileBusy()) {
+      if (candidateNames.includes('AgentBrowserCache') && (await this.probeBrowserState()) !== 'stopped') {
         candidateNames = candidateNames.filter(n => n !== 'AgentBrowserCache');
         skippedNames.push('AgentBrowserCache');
       }
@@ -919,8 +1087,8 @@ export class CacheMaintenance {
           clearedFiles: 0,
           snapshotId: '',
           restorePath: '',
-          trashDir: primaryAccessible ? resolve(this.trash) : this.fallbackTrashDir(),
-          usingFallbackTrash: !primaryAccessible,
+          trashDir: this.useSystemTrash ? 'Recycle Bin' : primaryAccessible ? resolve(this.trash) : this.fallbackTrashDir(),
+          usingFallbackTrash: this.useSystemTrash ? false : !primaryAccessible,
           supersededSnapshotPaths: [] as string[],
         };
       }
@@ -945,9 +1113,7 @@ export class CacheMaintenance {
       if (!saved || saved.token !== token || Date.now() - saved.at > 120000) {
         throw Error(bt('maintenance.err.manifest_expired'));
       }
-      if (await this.running()) {
-        throw Error(bt('maintenance.err.quit_before_clear'));
-      }
+      await this.guardHostStoppedForMutation('maintenance.err.quit_before_clear');
       const allowedSet = new Set<string>(ALL_ALLOWED_CACHE_NAMES);
       let targetNames: string[];
       if (Array.isArray(selectedNames) && selectedNames.length > 0) {
@@ -959,13 +1125,16 @@ export class CacheMaintenance {
         targetNames = saved.entries.filter(e => e.defaultSelected !== false).map(e => e.name);
       }
 
-      // 独立沙箱浏览器进程（如 MCP Chromium）占用时：局部跳过 AgentBrowserCache，不阻断其余项
+      // 独立沙箱浏览器进程（如 MCP Chromium）占用或无法确认浏览器进程状态时：局部跳过 AgentBrowserCache，不阻断其余项
       const skippedNames: string[] = [];
-      if (targetNames.includes('AgentBrowserCache') && await this.isBrowserProfileBusy()) {
-        targetNames = targetNames.filter(n => n !== 'AgentBrowserCache');
-        skippedNames.push('AgentBrowserCache');
-        if (targetNames.length === 0) {
-          throw Error(bt('maintenance.err.browser_busy_clear'));
+      if (targetNames.includes('AgentBrowserCache')) {
+        const browserState = await this.probeBrowserState();
+        if (browserState !== 'stopped') {
+          targetNames = targetNames.filter(n => n !== 'AgentBrowserCache');
+          skippedNames.push('AgentBrowserCache');
+          if (targetNames.length === 0) {
+            throw Error(bt(browserState === 'unknown' ? 'maintenance.err.process_probe_unknown' : 'maintenance.err.browser_busy_clear'));
+          }
         }
       }
 
@@ -1000,8 +1169,8 @@ export class CacheMaintenance {
           clearedFiles: 0,
           snapshotId: '',
           restorePath: '',
-          trashDir: primaryAccessible ? resolve(this.trash) : this.fallbackTrashDir(),
-          usingFallbackTrash: !primaryAccessible,
+          trashDir: this.useSystemTrash ? 'Recycle Bin' : primaryAccessible ? resolve(this.trash) : this.fallbackTrashDir(),
+          usingFallbackTrash: this.useSystemTrash ? false : !primaryAccessible,
           supersededSnapshotPaths: [] as string[],
         };
       }
@@ -1018,9 +1187,7 @@ export class CacheMaintenance {
       if (typeof snapshotId !== 'string' || !/^GravityBox-缓存-\d+$/.test(snapshotId)) {
         throw Error(bt('maintenance.err.invalid_snapshot_id'));
       }
-      if (await this.running()) {
-        throw Error(bt('maintenance.err.quit_before_restore'));
-      }
+      await this.guardHostStoppedForMutation('maintenance.err.quit_before_restore');
       let dir = '';
       for (const vaultRoot of this.candidateTrashDirs()) {
         const candidate = join(vaultRoot, snapshotId);
@@ -1084,7 +1251,7 @@ export class CacheMaintenance {
           seenToPaths.add(name);
           const expectedTo = join(dir, name);
           const expectedFrom = join(this.profile, name);
-          if (toPath !== expectedTo) throw Error(bt('maintenance.err.snapshot_path_invalid'));
+          if (!pathsEqual(toPath, expectedTo)) throw Error(bt('maintenance.err.snapshot_path_invalid'));
           plans.push({
             label: name,
             entryName: name,
@@ -1100,11 +1267,14 @@ export class CacheMaintenance {
           if (!toPath || !fromPath || !isStrictSubpath(dir, toPath)) {
             throw Error(bt('maintenance.err.snapshot_path_invalid'));
           }
-          const ownerRoot = this.allowedRootDirs().find(r => isStrictSubpath(r, fromPath));
+          const ownerRoot = this.resolveAllowedOwnerRoot(fromPath);
           if (!ownerRoot) {
             throw Error(bt('maintenance.err.snapshot_out_of_bounds'));
           }
           const normFrom = resolve(fromPath);
+          if (hasForbiddenRelativeSegment(ownerRoot, normFrom)) {
+            throw Error(bt('maintenance.err.protected_path_hit'));
+          }
           const normTo = resolve(toPath);
           if (seenFromPaths.has(normFrom) || seenToPaths.has(normTo)) {
             throw Error(bt('maintenance.err.duplicate_item', { name: entryName }));

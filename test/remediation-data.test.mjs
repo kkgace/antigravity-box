@@ -15,11 +15,18 @@ import { AccountsManager } from '../dist/core/accounts.js';
 
 async function fixture(t) {
   const dir = await mkdtemp(join(tmpdir(), 'gb-remediation-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  const closables = [];
+  t.after(async () => {
+    await Promise.allSettled(closables.splice(0).map(item => (
+      typeof item?.shutdown === 'function' ? item.shutdown(5000) : typeof item?.close === 'function' ? item.close(5000) : Promise.resolve()
+    )));
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+  const track = (item) => { closables.push(item); return item; };
   const state = join(dir, 'state'), gemini = join(dir, 'gemini'), conv = join(gemini, 'antigravity', 'conversations');
   const profile = join(dir, 'profile'), trash = join(dir, 'trash');
   for (const path of [state, conv, profile, trash]) await mkdir(path, { recursive: true });
-  return { dir, state, gemini, conv, profile, trash };
+  return { dir, state, gemini, conv, profile, trash, track };
 }
 function blob(input, output, timestamp = Math.floor(Date.now() / 1000) - 3) {
   return W.encodeLengthDelimited(1, Buffer.concat([W.encodeString(19, 'gemini-2.5-flash'),
@@ -80,16 +87,15 @@ test('F03: corrupt/future legacy ledgers remain byte-for-byte intact with a pers
 
 test('F04: failed manifest creation precedes every move; a prepared crash plan can reconcile without overwriting', async t => {
   const f = await fixture(t); await mkdir(join(f.profile, 'Cache')); await writeFile(join(f.profile, 'Cache', 'sample'), 'cache');
-  const m = new CacheMaintenance(f.profile, f.trash, async () => false, { geminiDir: f.gemini });
-  const scan = await m.scan(); const now = Date.now, stamp = now();
-  await mkdir(join(f.trash, `GravityBox-缓存-${stamp}`, '恢复清单.json'), { recursive: true });
-  Date.now = () => stamp;
-  try { await assert.rejects(m.clear(scan.token, ['Cache'])); }
-  finally { Date.now = now; }
+  const m = new CacheMaintenance(f.profile, f.trash, async () => false, { geminiDir: f.gemini, fallbackTrashDir: f.trash });
+  const scan = await m.scan();
+  await rm(f.trash, { recursive: true, force: true });
+  await writeFile(f.trash, 'blocked-trash-file');
+  await assert.rejects(m.clear(scan.token, ['Cache']));
   assert.equal(await readFile(join(f.profile, 'Cache', 'sample'), 'utf8'), 'cache');
   const source = join(f.dir, 'source'), target = join(f.dir, 'target'), journal = join(f.dir, 'journal.json');
   await writeFile(source, 'original');
-  const stat = await lstat(source); const identity = `${stat.dev}:${stat.ino}`;
+  const stat = await (process.platform === 'win32' ? lstat(source, { bigint: true }) : lstat(source)); const identity = `${stat.dev}:${stat.ino}`;
   await writeFile(journal, JSON.stringify({ transaction: { phase: 'prepared', purpose: 'clear', moves: [{ from: source, to: target, identity }] } }));
   await rename(source, target);
   await reconcileMoves(journal, await readMaintenanceManifest(journal), async () => {});
@@ -218,14 +224,14 @@ test('usage calibration: gemini-3.8-flash-control priced, event_aliases prevents
   const ts = Math.floor(Date.now() / 1000) - 60;
   const legacyKey = 'f'.repeat(64);
   const v2Key = 'e'.repeat(64);
-  const ledger = new UsageLedger(f.state);
+  const ledger = f.track(new UsageLedger(f.state));
   // Seed legacy duplicate without db_file + upgraded v2 event linked via legacy_event_key
   await ledger.save([
     { event_key: legacyKey, model: 'gemini-3.8-flash-control', input_tokens: 1000, output_tokens: 500, cached_tokens: 0, total_tokens: 1500, timestamp_seconds: ts },
     { event_key: v2Key, source_id: 'src-1', generation_index: 1, legacy_event_key: legacyKey, model: 'gemini-3.8-flash-control', input_tokens: 1000, output_tokens: 500, cached_tokens: 0, total_tokens: 1500, timestamp_seconds: ts },
   ]);
 
-  const m = new UsageStatsManager({ stateDir: f.state, geminiDir: f.gemini });
+  const m = f.track(new UsageStatsManager({ stateDir: f.state, geminiDir: f.gemini }));
   const count50k = Array.from({ length: 50001 }, (_, i) => ({
     event_key: (i + 100).toString(16).padStart(64, '0'),
     source_id: 'pad',
@@ -238,6 +244,7 @@ test('usage calibration: gemini-3.8-flash-control priced, event_aliases prevents
     timestamp_seconds: ts,
   }));
   for (let i = 0; i < count50k.length; i += 5000) await ledger.save(count50k.slice(i, i + 5000));
+  await ledger.close(5000);
 
   const s = await m.getUsageSummary(true);
   assert.equal(s.all_time.totals.total_tokens, 50001 + 1500, 'event_aliases must deduplicate upgraded legacy rows without db_file');
@@ -255,12 +262,12 @@ test('usage calibration: gemini-3.8-flash-control priced, event_aliases prevents
 
   // Verify persisted observation timeline survives manager restart for events after observation
   const f2 = await fixture(t);
-  const firstMgr = new UsageStatsManager({ stateDir: f2.state, geminiDir: f2.gemini });
+  const firstMgr = f2.track(new UsageStatsManager({ stateDir: f2.state, geminiDir: f2.gemini }));
   firstMgr.setCurrentAccountContext({ id: 'acc-live', email: 'live@example.invalid', account_type: 'enterprise_vertex' });
   await new Promise(r => setTimeout(r, 1100));
   const eventTs = Math.floor(Date.now() / 1000);
   database(join(f2.conv, '33333333-3333-4333-8333-333333333333.db'), blob(100, 50, eventTs));
-  const secondMgr = new UsageStatsManager({ stateDir: f2.state, geminiDir: f2.gemini });
+  const secondMgr = f2.track(new UsageStatsManager({ stateDir: f2.state, geminiDir: f2.gemini }));
   const resAfterRestart = await secondMgr.getUsageSummary(true, 'acc-live');
   assert.equal(resAfterRestart.all_time.totals.total_tokens, 150);
   assert.equal(resAfterRestart.all_time.totals.request_count, 1);

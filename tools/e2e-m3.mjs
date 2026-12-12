@@ -11,6 +11,8 @@ const record = (name, ok, detail) => {
 
 const backend = new Backend();
 
+try {
+
 // 1. 切换前置检查(真实运行态)
 {
   try {
@@ -79,6 +81,10 @@ const backend = new Backend();
   } catch (error) {
     record('maintenance.clear_wiring', false, error.message);
   }
+}
+
+} finally {
+  await backend.shutdown();
 }
 
 console.log('\n====', results.filter(r => r.ok).length, '/', results.length, 'passed ====');

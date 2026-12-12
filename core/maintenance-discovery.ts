@@ -1,5 +1,3 @@
-// Ported from Enzoo404/gravitybox (MIT License) v1.1.2 — https://github.com/Enzoo404/gravitybox
-// Windows adaptation: AntigravityBox project.
 import { lstat, readdir } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -45,7 +43,15 @@ export async function inspectPathTree(root: string, deadline: number, counter: {
     const batch = queue.splice(0, 32);
     await Promise.all(batch.map(async (currentPath) => {
       if (++counter.count > 250000 || Date.now() > deadline) throw Error(bt('maintenance.err.dir_too_large'));
-      const s = await lstat(currentPath);
+      let s;
+      try {
+        s = await lstat(currentPath);
+      } catch (err) {
+        if (currentPath !== root && (err as NodeJS.ErrnoException).code === 'ENOENT') {
+          return;
+        }
+        throw err;
+      }
       if (s.isSymbolicLink()) throw Error(bt('maintenance.err.symlink_skipped'));
       if (!s.isDirectory() && !s.isFile()) throw Error(bt('maintenance.err.irregular_file_skipped'));
       const rel = currentPath.slice(root.length);
@@ -55,7 +61,15 @@ export async function inspectPathTree(root: string, deadline: number, counter: {
       });
       if (s.mtimeMs > lastModifiedAt) lastModifiedAt = s.mtimeMs;
       if (s.isDirectory()) {
-        const children = await readdir(currentPath);
+        let children: string[];
+        try {
+          children = await readdir(currentPath);
+        } catch (err) {
+          if (currentPath !== root && (err as NodeJS.ErrnoException).code === 'ENOENT') {
+            return;
+          }
+          throw err;
+        }
         for (const n of children) queue.push(join(currentPath, n));
       } else {
         bytes += s.size;
@@ -407,20 +421,20 @@ export async function loadConversationIndex(agentDir: string): Promise<Conversat
     };
 
     const safeStatuses = new Set(['CASCADE_RUN_STATUS_IDLE', 'CASCADE_RUN_STATUS_DONE', 'CASCADE_RUN_STATUS_COMPLETED', 'CASCADE_RUN_STATUS_CLEARED', 'CASCADE_RUN_STATUS_ERROR', 'CASCADE_RUN_STATUS_CANCELLED', 'CASCADE_RUN_STATUS_CANCELED', 'CASCADE_RUN_STATUS_KILLED']);
-    const protectedTree = (seeds: Iterable<string>): Set<string> => {
+    const protectedTree = (seeds: Iterable<string>, includeMissingParent: boolean): Set<string> => {
       const ancestors = new Set<string>();
       for (const seed of seeds) for (const id of ancestorsOf(seed)) ancestors.add(id);
       const protectedIds = new Set<string>();
       for (const cid of summaryMap.keys()) {
         const chain = ancestorsOf(cid);
-        if (chain.some(id => ancestors.has(id)) || chain.some(id => !summaryMap.has(id))) {
+        if (chain.some(id => ancestors.has(id)) || (includeMissingParent && chain.some(id => !summaryMap.has(id)))) {
           for (const id of chain) protectedIds.add(id);
         }
       }
       return protectedIds;
     };
-    for (const id of protectedTree([...summaryMap].filter(([, info]) => !safeStatuses.has(info.status)).map(([id]) => id))) runningTreeIds.add(id);
-    for (const id of protectedTree(directArchived)) archivedTreeIds.add(id);
+    for (const id of protectedTree([...summaryMap].filter(([, info]) => !safeStatuses.has(info.status)).map(([id]) => id), false)) runningTreeIds.add(id);
+    for (const id of protectedTree(directArchived, true)) archivedTreeIds.add(id);
 
     return { available: await reader.verifyUnchanged(), summaryMap, runningTreeIds, archivedTreeIds };
   } catch {

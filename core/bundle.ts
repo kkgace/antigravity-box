@@ -1,8 +1,7 @@
-// Ported from Enzoo404/gravitybox (MIT License) v1.1.2 — https://github.com/Enzoo404/gravitybox
-// Windows adaptation: AntigravityBox project.
 import { get as httpsGet } from 'node:https';
 import { get as httpGet } from 'node:http';
 import { createHash } from 'node:crypto';
+import { isValidExecutionContextId, type CDP } from './cdp.js';
 import type { Dictionary } from './dictionary.js';
 import { bt } from './i18n.js';
 
@@ -22,15 +21,97 @@ export const SUPPORTED_BUNDLES = new Map([
   ['2.32.1', '4c0a1ff5659e7dd92e6ad249a386c0dbce2c8e94b88522a2f366ff20b397081e'],
   ['2.32.2', '4c0a1ff5659e7dd92e6ad249a386c0dbce2c8e94b88522a2f366ff20b397081e'],
   ['2.33.0', 'f066a497c9c61198394cb3218e42ff61d85b03910d81282589c3ef066905f347'],
+  ['2.34.0', 'd52ce739c15044c02a32e1b9df62bfe39dd8164c70a2ab783540e6ed5e070251'],
+  ['2.35.2', '494f0599aa61a7fa97eea7d5d7ab6cd14ddf05866a0bfb0c709a2d75ddfcb58c'],
+  ['2.36.0', '8308222d320d1fc27088a886e94e10ff5866ac0ecffd3a4cef07c3c2837eeb55'],
+  ['2.38.0', '5c455c02c5337713c3985d452f9b6bf7a476c07af6baf57f826097d41ea4dbd3'],
+  ['2.40.0', 'a6b3efbc4b393dcf85219a31d66e27cedc233cfc83312e1e9765db76b4fb37e8'],
 ]);
 export const VERIFIED_VERSIONS = new Set(SUPPORTED_BUNDLES.keys());
+export const ADDITIONAL_REMOTE_BUNDLES = new Map<string, Set<string>>();
+
+export function isSupportedBundleHash(version: string | undefined, sha256: string | undefined): boolean {
+  if (!version || !sha256) return false;
+  const expected = SUPPORTED_BUNDLES.get(version);
+  if (expected && expected === sha256) return true;
+  return Boolean(ADDITIONAL_REMOTE_BUNDLES.get(version)?.has(sha256));
+}
 
 export function isVerifiedVersion(version?: string): boolean {
   return typeof version === 'string' && VERIFIED_VERSIONS.has(version);
 }
 
+const BUNDLE_VERSION_RE = /^\d+\.\d+\.\d+$/;
+const BUNDLE_SHA256_RE = /^[0-9a-f]{64}$/;
+const MAX_REMOTE_BUNDLES = 128;
+
+export function compareSemverString(a: string, b: string): number {
+  const pa = String(a || '').split('.').map(n => Number.parseInt(n, 10) || 0);
+  const pb = String(b || '').split('.').map(n => Number.parseInt(n, 10) || 0);
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    const diff = (pa[i] ?? 0) - (pb[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+export function getLatestSupportedBundleVersion(): string {
+  let latest = '';
+  for (const ver of SUPPORTED_BUNDLES.keys()) {
+    if (!latest || compareSemverString(ver, latest) > 0) latest = ver;
+  }
+  return latest;
+}
+
+/**
+ * 注入远端热同步的新版本界面包指纹。
+ * 安全硬约束：严禁覆盖或修改内置 `SUPPORTED_BUNDLES` 历史版本指纹，仅追加未知新版本。
+ */
+export function setRemoteBundleFingerprints(
+  bundles: Record<string, string>
+): { added: number; skippedBuiltin: number } {
+  ADDITIONAL_REMOTE_BUNDLES.clear();
+  let added = 0;
+  let skippedBuiltin = 0;
+  for (const [version, rawSha] of Object.entries(bundles || {})) {
+    if (!BUNDLE_VERSION_RE.test(version) || typeof rawSha !== 'string' || !BUNDLE_SHA256_RE.test(rawSha)) {
+      continue;
+    }
+    if (SUPPORTED_BUNDLES.has(version)) {
+      skippedBuiltin += 1;
+      continue;
+    }
+    ADDITIONAL_REMOTE_BUNDLES.set(version, new Set([rawSha]));
+    added += 1;
+    if (added >= MAX_REMOTE_BUNDLES) break;
+  }
+  return { added, skippedBuiltin };
+}
+
+export function clearRemoteBundleFingerprints(): void {
+  ADDITIONAL_REMOTE_BUNDLES.clear();
+}
+
+export function getRemoteBundleFingerprintsSnapshot(): Record<string, string> {
+  const out: Record<string, string> = Object.create(null);
+  const versions = [...ADDITIONAL_REMOTE_BUNDLES.keys()].sort(compareSemverString);
+  for (const ver of versions) {
+    const first = ADDITIONAL_REMOTE_BUNDLES.get(ver)?.values().next().value;
+    if (first) out[ver] = first;
+  }
+  return out;
+}
+
+export function listAllSupportedBundleVersions(): string[] {
+  const union = new Set<string>([...SUPPORTED_BUNDLES.keys(), ...ADDITIONAL_REMOTE_BUNDLES.keys()]);
+  return [...union].sort(compareSemverString);
+}
+
 export const normalizeText = (text: string): string => text.replace(/\s+/g, ' ').trim();
 export const foldDictionaryKey = (text: string): string => normalizeText(text).toLowerCase().replace(/[\u2018\u2019]/g, "'");
+export const SINGLE_LOWER_IDENTIFIER_RE = /^[a-z][a-z0-9_-]*$/;
+export const allowsFoldedDictionaryLookup = (text: string): boolean => !SINGLE_LOWER_IDENTIFIER_RE.test(normalizeText(text));
 
 function fetchLoopbackBytes(
   url: string,
@@ -173,14 +254,14 @@ export function looksLikeNoise(text: string): boolean {
   if (/^Invalid \w+ type\b/i.test(text)) return true;
   if (/^[A-Za-z]+_[A-Z0-9]+$/.test(text)) return true;
   if (/^[A-Z][a-z]+(?:[A-Z][a-z]+)+$/.test(text) && text.length < 26) return true;
-  if (/\s/.test(text) && text.trim().split(/\s+/).every(part => /^(?:[a-z-]+:)*[a-z][a-z0-9]*(?:-[a-z0-9./%[\]]+)*$/.test(part) && /-|:/.test(part))) return true;
+  if (/\s/.test(text) && text.trim().split(/\s+/).every(part => /^(?:[a-z0-9-/]+:)*[a-z][a-z0-9]*(?:-[a-z0-9./%[\]]+)*$/.test(part) && /-|:/.test(part))) return true;
   if (/^[),;\]]/.test(text) && /[(){}[\]]|\.(?:createElement|push|map)\b/.test(text)) return true;
   if (/createElement\(|\.prototype|\.startsWith\(|\.slice\(/.test(text)) return true;
   if (/^\[[A-Za-z][\w.]*\]$/.test(text)) return true;
   if (/^!?[a-z-]+(?:-[a-z0-9./%[\]]+)*\s/.test(text) && /\s[a-z-]+:/.test(text)) return true;
-  if (/^[+.]/.test(text) || /this\.|style\[/.test(text)) return true;
+  if ((/^\./.test(text) || (/^\+/.test(text) && !/^\+\s+[A-Z][A-Za-z0-9]*(?:\s+[A-Za-z][A-Za-z0-9-]*)*$/.test(text))) || /this\.|style\[/.test(text)) return true;
   if (/^(?:solid|dashed|dotted|double|groove|ridge|inset|outset|none|hidden)$/i.test(text)) return true;
-  if (/^(?:translate|scale|rotate|skew|matrix|blur|grayscale|opacity|hue-rotate|rgba?|hsla?|url|linear-gradient|radial-gradient|calc|var|repeat|drop-shadow)\(/.test(text)) return true;
+  if (/^(?:translate|scale|rotate|skew|matrix|blur|grayscale|opacity|hue-rotate|rgba?|hsla?|url|linear-gradient|radial-gradient|calc|clamp|var|repeat|drop-shadow)\(/.test(text)) return true;
   if (/^-?\d+(?:\.\d+)?(?:deg|rad|turn|s|ms)?$/.test(text)) return true;
   if (/^[A-Za-z]+\d+[-_][A-Za-z0-9-]+$/.test(text)) return true;
   if (/^\[object [A-Za-z]+\]$/.test(text)) return true;
@@ -197,7 +278,16 @@ export function looksLikeNoise(text: string): boolean {
   if (/^system-ui,|^ui-monospace,/.test(text)) return true;
   if (/^translate[XY]\(/.test(text)) return true;
   if (/^(?:grid-rows-|opacity-|scale-|max-h-|max-w-|min-w-|h-|w-|p-|bg-|border)/.test(text) && /-|:/.test(text)) return true;
-  if (/\b(?:flex|grid|items-center|justify-center|bg-|text-|border-|opacity-|animate-|px-|py-|shrink|grow|sticky|top-0|z-10)\b/.test(text) && /\s/.test(text)) return true;
+  if (/\b(?:flex|grid|items-center|justify-center|bg-|text-|border-|opacity-|animate-|px-|py-|shrink|grow|sticky|top-0|z-10|object-cover|object-contain)\b/.test(text) && /\s/.test(text)) return true;
+  if (/\s/.test(text) && /\b(?:block|inline|inline-block|relative|absolute|fixed|hidden|truncate)\b/.test(text)) {
+    const parts = text.trim().split(/\s+/);
+    if (
+      parts.some(part => /-|:/.test(part)) &&
+      parts.every(part => /^(?:[a-z-]+:)*(?:block|inline|inline-block|relative|absolute|fixed|hidden|truncate|[a-z][a-z0-9]*(?:-[a-z0-9./%[\]]+)+)$/.test(part))
+    ) {
+      return true;
+    }
+  }
   if (/\bminmax\(/.test(text) || /^page\.(?:reload|goBack|goForward)\(\)$/.test(text)) return true;
   if (/^[A-Z_]+(?:\s+[A-Z_]+)+$/.test(text)) return true;
   if (/^[a-z_]+(?:\s+[a-z_]+){2,}$/.test(text)) return true;
@@ -207,12 +297,12 @@ export function looksLikeNoise(text: string): boolean {
   if (/\($/.test(text)) return true;
   if (/^EDITION_\d+_TEST_ONLY$/.test(text)) return true;
   if (/^Optional(?:Double|Int)?\.empty\(\)$/.test(text)) return true;
-  if (/^(?:auxPaneV2|sidePanelV2)\//.test(text) || /^code\/timeOrigin$/.test(text) || /^no-cache,/.test(text) || /^X-Frame-Options$/.test(text)) return true;
+  if (/^(?:auxPaneV2|sidePanelV2)\//.test(text) || /^code\/timeOrigin$/.test(text) || /^no-cache,/.test(text) || /^(?:X-Frame-Options|Content-Type)$/.test(text)) return true;
   if (/^(?:(?:Alt|Ctrl|Cmd|Shift)\+[\w.]+\s*)+$/i.test(text)) return true;
   /* 5. 快捷键组合（空格写法）、CSS 过渡片段与模型代号：都不是界面文案，不参与翻译与门禁 */
   if (/^(?:Command|Cmd|Ctrl|Control|Option|Alt|Shift)(?:\s+(?:Command|Cmd|Ctrl|Control|Option|Alt|Shift))*\s+[A-Z0-9]$/.test(text)) return true;
   if (/^(?:(?:height|width|min-height|max-height|opacity|transform|filter|all|color|background(?:-color)?|visibility)\s+\d*\.?\d+m?s(?:\s+(?:ease(?:-(?:in|out|in-out))?|linear))?(?:\s+\d*\.?\d+m?s)?(?:\s*,\s*|$))+$/.test(text)) return true;
-  if (/^(?:Flash|Gemini|Claude|GPT|Gemma)(?:\s+(?:Lite|Pro|Flash|Max|Ultra|Mini|Nano|Thinking|High|Medium|Low|Argon)){0,3}$/.test(text)) return true;
+  if (/^(?:Flash|Gemini|Claude|GPT|Gemma)(?:\s+(?:Lite|Pro|Flash|Max|Ultra|Mini|Nano|Thinking|High|Medium|Low|Argon|Carbon|Neon|Hydrogen|Fable|Mythos|Astra|Sol|Luna)){0,3}$/.test(text)) return true;
   /* 6. 代码示例字面量、过滤语法示例与键值调试前缀：非界面文案 */
   if (/^`[^`]*`$/.test(text.trim())) return true;
   if (/^[a-z_][a-z0-9_]*\s+in\s+\[[^\]]*\]$/.test(text.trim())) return true;
@@ -345,10 +435,30 @@ export function findMissingStrings(extracted: { text: string; kinds?: string[] }
     if (item.kinds?.includes('template') || item.kinds?.includes('fragment')) continue;
     const key = normalizeText(item.text);
     if (Object.hasOwn(entries, key)) continue;
-    if (foldedMap.has(foldDictionaryKey(key))) continue;
+    if (allowsFoldedDictionaryLookup(key) && foldedMap.has(foldDictionaryKey(key))) continue;
     missing.push(key);
   }
   return [...new Set(missing)].sort((a, b) => a.localeCompare(b));
+}
+
+export const ADAPTIVE_FULL_TRANSLATION_MIN_COVERAGE = 0.85;
+export const ADAPTIVE_FULL_TRANSLATION_MIN_STRINGS = 10;
+
+export function computeBundleDictionaryCoverage(
+  extracted: readonly { text: string; kinds?: string[] }[],
+  dictionary: Dictionary
+): { total: number; matched: number; missing: string[]; coverage: number } {
+  const translatableKeys = new Set<string>();
+  for (const item of extracted) {
+    if (item.kinds?.includes('template') || item.kinds?.includes('fragment')) continue;
+    const key = normalizeText(item.text);
+    if (key) translatableKeys.add(key);
+  }
+  const missing = findMissingStrings(extracted as { text: string; kinds?: string[] }[], dictionary);
+  const total = translatableKeys.size;
+  const matched = Math.max(0, total - missing.length);
+  const coverage = total > 0 ? matched / total : 0;
+  return { total, matched, missing, coverage };
 }
 
 export type PendingList = {
@@ -381,6 +491,32 @@ export async function fetchBundleWithHash(origin: string, timeout = 8000): Promi
     timeoutError: bt('bundle.resource_timeout'),
   });
   return { source: buffer.toString('utf8'), hash, bytes: buffer.length };
+}
+
+/** 通过 CDP Isolated World 同源缓存计算远端 /main.js SHA-256，零重复跨网流量，不传源码回主进程。 */
+export async function fetchRemoteBundleHashViaCdp(
+  cdp: Pick<CDP, 'evaluate'>,
+  contextId: number
+): Promise<{ source: string | undefined; hash: string; bytes: number }> {
+  if (!isValidExecutionContextId(contextId)) {
+    throw new Error(bt('cdp.eval_failed'));
+  }
+  const res = await cdp.evaluate(
+    `(async () => {
+      const resp = await fetch('/main.js', { cache: 'force-cache' });
+      if (!resp.ok) throw new Error('HTTP ' + resp.status);
+      const buf = await resp.arrayBuffer();
+      if (buf.byteLength > 20000000) throw new Error('bundle_size_exceeded');
+      const digest = await crypto.subtle.digest('SHA-256', buf);
+      const hash = Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, '0')).join('');
+      return { hash, bytes: buf.byteLength };
+    })()`,
+    contextId
+  );
+  if (!res || typeof res.hash !== 'string' || !/^[0-9a-f]{64}$/i.test(res.hash)) {
+    throw new Error(bt('bundle.resource_timeout'));
+  }
+  return { source: undefined, hash: res.hash.toLowerCase(), bytes: Number(res.bytes) || 0 };
 }
 
 /** Keep extractor evidence; generic text is a label, never invent a button role. */

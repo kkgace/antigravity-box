@@ -1,7 +1,5 @@
-// Ported from Enzoo404/gravitybox (MIT License) v1.1.2 — https://github.com/Enzoo404/gravitybox
-// Windows adaptation: AntigravityBox project.
-import { join } from 'node:path';
 import { createHash } from 'node:crypto';
+import { resolveBundleLayout } from './application-target.js';
 import { openAsarArchive, parseAsarHeaderPrefix, resolveAsarEntryRange, type AsarFileEntry } from './asar.js';
 import { extractUiStrings, extractedKind, fetchBuffer, foldDictionaryKey, isEnglishSource, normalizeText as normalize } from './bundle.js';
 import { decodeScopedKey } from './candidates.js';
@@ -52,11 +50,11 @@ export const GLOSSARY_RULES: { en: RegExp; zh: string; forbid: string[]; note: s
 ];
 export const preservedIdentifier = (key: string) => [
   '!text-black','/abns/…','Alt','Android (main)','Aoede','Arlo','Ayu','Ayu Dark','Ayu Light','Ayu Mirage','BoN','Buganizer','Cascadia Code','Cascadia Mono','Catppuccin',
-  'Catppuccin Frappe','Catppuccin Latte','Catppuccin Macchiato','Catppuccin Mocha','Charon','Chromium','Cleo','Consolas','Cookie','Courier New','Ctrl',
-  'Dracula','Fenrir','Finn','Fira Code','Fira Mono','Flash','Fola','Gemini 2.5 Flash Image','Gemini 3 Pro Image','Gemini 3.1 Flash Image','Gemini Enterprise','Gero',
+  'Catppuccin Frappe','Catppuccin Latte','Catppuccin Macchiato','Catppuccin Mocha','Charon','Chromium','Cleo','Cmd+Enter','Command+Enter','Consolas','Cookie','Courier New','Ctrl',
+  'Dracula','Enter','Extra','Extra High','Fenrir','Finn','Fira Code','Fira Mono','Flash','Fola','Gemini 2.5 Flash Image','Gemini 3 Pro Image','Gemini 3.1 Flash Image','Gemini Enterprise','Gero',
   'Google Antigravity SDK','Google Chat','Google Chrome','Google Sans','Google Sans Code','Google Sans Text','Google3',
-  'Gruvbox','Gruvbox Dark','Gruvbox Light','Gruvbox Material','Hack','Inconsolata','Inter','items-start overflow-y-auto overflow-x-hidden [&>*]:my-auto','JetBrains Mono','Jetski','Kore','Leda','Linux','Lora','MacOS',
-  'Menlo','Monaco','Monokai','Monokai Dimmed','Monokai Pro','my-gcp-project-id','Neno','Nord','Olin','One Dark','One Dark Pro','One Light','Orus','PID','PID ',
+  'Gruvbox','Gruvbox Dark','Gruvbox Light','Gruvbox Material','Hack','High','Inconsolata','Inter','items-start overflow-y-auto overflow-x-hidden [&>*]:my-auto','JetBrains Mono','Jetski','Kore','Leda','Linux','Lora','Low','MacOS',
+  'Max','Medium','Menlo','Monaco','Monokai','Monokai Dimmed','Monokai Pro','my-gcp-project-id','Neno','Nord','Olin','One Dark','One Dark Pro','One Light','Orus','PID','PID ',
   'Pro','Project 4K','Puck','Quiet Light','Roboto Mono','Sec-Fetch-Dest','SF Mono','Shift','Solarized','Solarized Dark','Solarized Light','Source Code Pro','Tari',
   'Tokyo Night','Ubuntu Mono','Windows','Workspace_1','Workspace_2','Workspace_3','Zephyr'
 ].includes(key) || /^(?:Antigravity|GravityBox|Google|Gemini|Claude|GPT(?:-OSS)?|OpenAI|DeepSeek|Ollama|GitHub|OAuth|MCP|API|JSON|HTTP|HTTPS|URL|URI|SSH|SQL|HTML|CSS|JavaScript|TypeScript|Node\.js|macOS|Linux|Windows|Docker|VS Code)(?:$|\s+[\d.(])/.test(key);
@@ -132,7 +130,7 @@ export function resolveCoverageTranslation(
 export function coverageScopes(entry: Pick<CoverageEntry, 'sources'>): CoverageScope[] {
   const scopes = new Map<string, CoverageScope>();
   for (const source of entry.sources) {
-    const match = source.match(/^可见界面 (\S+) (\S+)$/);
+    const match = source.match(/^(?:可见界面|Visible UI) (\S+) (\S+)$/);
     if (!match) continue;
     const scope = { route: normalize(match[1]!), kind: normalize(match[2]!) };
     scopes.set(`${scope.route}|${scope.kind}`, scope);
@@ -279,9 +277,12 @@ function collectNativeAsarEntries(
 export function asarSources(buffer: Buffer): CoverageSource[] {
   const { jsonSize, dataOffset } = parseAsarHeaderPrefix(buffer, 8_000_000);
   if (jsonSize + 16 > buffer.length || dataOffset > buffer.length) throw new Error(bt('coverage.err.invalid_resource_index'));
-  const header = JSON.parse(buffer.subarray(16, 16 + jsonSize).toString()) as { files?: Record<string, AsarFileEntry> };
+  const header = JSON.parse(buffer.subarray(16, 16 + jsonSize).toString()) as unknown;
+  if (!header || typeof header !== 'object' || Array.isArray(header)) {
+    throw new Error(bt('coverage.err.invalid_resource_index'));
+  }
   const result: CoverageSource[] = [];
-  for (const { path, entry } of collectNativeAsarEntries(header.files)) {
+  for (const { path, entry } of collectNativeAsarEntries((header as { files?: Record<string, AsarFileEntry> }).files)) {
     const range = resolveAsarEntryRange(entry, dataOffset, 2_000_000, { fileSize: buffer.length });
     if (!range) continue;
     result.push({ id: `app.asar/${path}`, scope: 'native', source: buffer.subarray(range.offset, range.offset + range.size).toString() });
@@ -290,7 +291,7 @@ export function asarSources(buffer: Buffer): CoverageSource[] {
 }
 
 export async function nativeSources(appPath: string): Promise<CoverageSource[]> {
-  const archive = await openAsarArchive(join(appPath, 'Contents/Resources/app.asar'), 8_000_000);
+  const archive = await openAsarArchive(resolveBundleLayout(appPath).asarPath, 8_000_000);
   try {
     const result: CoverageSource[] = [];
     for (const { path, entry } of collectNativeAsarEntries(archive.header.files)) {
@@ -411,7 +412,7 @@ export function recordCoverageVisit(report: CoverageReport, route: string, audit
   const observations = new Map<string,string>();
   for (const row of Array.isArray(audit?.observations) ? audit.observations.slice(0,20000) : []) if (typeof row?.key === 'string' && ['verified','untranslated'].includes(row.state)) observations.set(normalize(row.key),row.state);
   for (const entry of report.entries) { const state=observations.get(normalize(entry.key)); if(state && !['native','preserved'].includes(entry.status)) { entry.observed=state as 'verified'|'untranslated';entry.observations=(entry.observations??0)+1;entry.confidence='ui';if(entry.status==='review')entry.status='missing'; } }
-  report.visits.push({ at:new Date().toISOString(),route: /^\/(?:settings(?:\/[a-z-]+)?|history|customizations(?:\/[a-z-]+)?|automations)?$/.test(route)?route:'/other',observations:report.entries.filter(e=>e.status!=='native'&&observations.has(normalize(e.key))).length,unknownUiCount:Math.max(0,Number(audit?.unmatchedCount)||0),protectedCount:Math.max(0,Number(audit?.protectedCount)||0),truncated:!!audit?.truncated });
+  report.visits.push({ at:new Date().toISOString(),route: /^\/(?:settings(?:\/[a-z-]+)?|history|customizations(?:\/[a-z-]+)?|automations|feeds(?:\/[a-z-]+)?)?$/.test(route)?route:'/other',observations:report.entries.filter(e=>e.status!=='native'&&observations.has(normalize(e.key))).length,unknownUiCount:Math.max(0,Number(audit?.unmatchedCount)||0),protectedCount:Math.max(0,Number(audit?.protectedCount)||0),truncated:!!audit?.truncated });
   report.visits=report.visits.slice(-100);recountCoverage(report);
 }
 const coverageStatusNames: Record<string,string> = { translated:'词典已覆盖', missing:'缺少译文', unchanged:'原样译文待确认', preserved:'保留名称',review:'候选需人工分类',dynamic:'动态片段待分类',native:'原生界面单独处理',verified:'实机已验证',untranslated:'实机仍为英文' };

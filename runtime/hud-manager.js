@@ -1,31 +1,41 @@
 import { normalizeHudLocale } from './hud-i18n.js';
 import { HudInstance } from './hud-instance.js';
 import { computeUpwardPopoverPosition } from './hud-popover.js';
+import { resolveHudBootContext, createHudStandaloneGuards } from './hud-bootstrap.js';
+import {
+  ANTIGRAVITY_DOM_SELECTORS,
+  RESTRICTED_HUD_ROUTE,
+  URGENT_CHILD_MUTATION_SELECTOR,
+  URGENT_TARGET_ANCESTOR_SELECTOR,
+  HUD_OBSERVED_ATTRIBUTES,
+  isSubpaneVisibleInDom,
+  isNodeVisibleInDom,
+  findVisibleOrFirstInDom,
+  isInsideNestedSubpaneInDom,
+  isInsideFloatingComposerInDom,
+  pickNonNestedInDom,
+} from './hud-dom-selectors.js';
+import {
+  discoverPaneViewsInDocument,
+  inferPaneContextFromDom,
+  collectDomSubagentIdsFromDom,
+  pickComposerCandidateFromDom,
+  resolveComposerElementFromDom,
+  resolveConversationIdFromDom,
+  parseContextWindowTokensValue,
+  findGlobalNonSubpaneModelTriggerInDom,
+  findModelSelectorTriggerFromDom,
+  resolveActiveModelCapacityFromDom,
+  resolveActiveModelFromDom,
+  resolveSubagentStateFromDom,
+  resolveActivityPhaseFromDom,
+} from './hud-dom-probe.js';
 
 /**
  * 分栏多会话 HUD 顶层生命周期管理器 (AntigravityHudManager v2.1)
- * 支持双分栏多实例挂载、精确会话 UUID 解析、DOM 模型/流式/子智能体探针、路由安全守卫与无损销毁
+ * 专注 MutationObserver 调度、路由安全守卫、多实例生命周期与 Bridge 分发；
+ * 官方 DOM 选择器契约收口于 hud-dom-selectors.js，探测逻辑收口于 hud-dom-probe.js。
  */
-
-const RESTRICTED_HUD_ROUTE = /^\/(?:onboarding|oauth|auth|login|sign-in|api|browser|preview)(?:\/|$)/i;
-
-const NON_RUNNING_AGENT_STATUS_TESTIDS = new Set([
-  'agent-status-done',
-  'agent-status-killed',
-  'agent-status-canceled',
-  'agent-status-error',
-  'agent-status-failed',
-  'agent-status-waiting',
-  'agent-status-blocked',
-  'agent-status-paused',
-]);
-
-const NON_RUNNING_AGENT_STATUS_SELECTOR = [...NON_RUNNING_AGENT_STATUS_TESTIDS]
-  .map((id) => `[data-testid="${id}"]`)
-  .join(', ');
-
-const NON_RUNNING_AGENT_DOT_STATE_RE =
-  /^(?:idle|done|completed|paused|stopped|error|failed|canceled|cancelled|killed|inactive|none|false|0|waiting|standing[\s_-]*by|blocked|needs[\s_-]*(?:you|attention|approval|input))$/i;
 
 export class AntigravityHudManager {
   constructor(options = {}) {
@@ -34,13 +44,21 @@ export class AntigravityHudManager {
     this.nextSlotSeq = 1;
     this.nextRevisionCounter = Number(globalThis.__GRAVITYBOX_HUD_REVISION__) || 0;
     this.mutationObserver = null;
+    this.themeObserver = null;
+    this.composerTextObservers = new Map();
+    this.composerContextRingObservers = new Map();
     this.domReadyAbort = null;
     this.visibilityHandler = null;
     this.reconcileTimer = null;
     this.routeTimer = null;
+    this.lastRoutePathname = '';
+    this.lastSafetyReconcileAtMs = 0;
+    this.lastContextWakeupAtBySlot = new Map();
     this.active = false;
     this.enabled = options.enabled !== false;
     this.routeExcluded = false;
+    this.externalRouteExcluded = false;
+    this.internalRouteExcluded = false;
     this.locale = normalizeHudLocale(options.locale || options.languageMode || 'zh-Hans');
     this.languageMode = this.locale === 'zh-Hans' ? 'zh' : this.locale;
     this.onBridgeEvent = typeof options.onBridgeEvent === 'function' ? options.onBridgeEvent : null;
@@ -64,12 +82,54 @@ export class AntigravityHudManager {
         this.reconcileMounts();
       }
       if (typeof MutationObserver !== 'function') return;
+      const isUrgentChildElement = (node) => {
+        if (!node || node.nodeType !== 1) return false;
+        if (
+          node.hasAttribute?.('data-testid') ||
+          node.hasAttribute?.('data-cascade-id') ||
+          node.hasAttribute?.('data-conversation-id') ||
+          node.hasAttribute?.('data-subagent-id') ||
+          node.hasAttribute?.('data-media-drop-scope') ||
+          node.hasAttribute?.('data-model-id') ||
+          node.hasAttribute?.('data-context-window') ||
+          node.matches?.(URGENT_CHILD_MUTATION_SELECTOR)
+        ) {
+          return true;
+        }
+        return Boolean(node.querySelector?.(URGENT_CHILD_MUTATION_SELECTOR));
+      };
+      const isUrgentChildMutation = (m, t) => {
+        if (
+          !t ||
+          t === document.body ||
+          t === document.documentElement ||
+          t.hasAttribute?.('data-cascade-id') ||
+          t.hasAttribute?.('data-conversation-id') ||
+          t.hasAttribute?.('data-subagent-id') ||
+          t.hasAttribute?.('data-media-drop-scope') ||
+          t.closest?.(URGENT_TARGET_ANCESTOR_SELECTOR)
+        ) {
+          return true;
+        }
+        const lists = [m.addedNodes, m.removedNodes];
+        for (const list of lists) {
+          if (!list || !list.length) continue;
+          const limit = Math.min(list.length, 16);
+          for (let i = 0; i < limit; i++) {
+            if (isUrgentChildElement(list[i])) return true;
+          }
+        }
+        return false;
+      };
       this.mutationObserver = new MutationObserver((mutations) => {
         if (!this.active || !this.enabled) return;
         if (this.reconcileTimer !== null) return;
         let hasUrgent = false;
+        let hasAttrMutation = false;
+        let hasContentChildList = false;
         if (Array.isArray(mutations) && mutations.length > 0) {
           let hasRelevant = false;
+          let childChecks = 0;
           for (const m of mutations) {
             const t = m?.target;
             if (
@@ -81,14 +141,28 @@ export class AntigravityHudManager {
             }
             if (m?.type === 'childList') {
               hasRelevant = true;
-              hasUrgent = true;
+              if (!hasUrgent && childChecks < 32) {
+                childChecks++;
+                if (isUrgentChildMutation(m, t)) hasUrgent = true;
+                else hasContentChildList = true;
+              } else {
+                hasContentChildList = true;
+              }
+              if (hasUrgent) break;
               continue;
             }
             const attr = m?.attributeName || '';
-            if (attr !== 'class' && attr !== 'aria-label' && attr !== 'style') {
+            // attributeFilter 仅监听 data-*、hidden 与 aria-label：非 aria-label 属性全部视为紧急状态变化
+            if (attr !== 'aria-label') {
+              if (attr === 'data-theme') {
+                for (const inst of this.instances.values()) {
+                  inst.markThemeDirty?.();
+                }
+              }
               hasRelevant = true;
               hasUrgent = true;
-              continue;
+              hasAttrMutation = true;
+              break;
             }
             if (
               !t ||
@@ -97,6 +171,7 @@ export class AntigravityHudManager {
               typeof t.matches !== 'function'
             ) {
               hasRelevant = true;
+              hasAttrMutation = true;
               continue;
             }
             if (
@@ -107,23 +182,21 @@ export class AntigravityHudManager {
               t.hasAttribute?.('data-conversation-id') ||
               t.hasAttribute?.('data-subagent-id') ||
               t.hasAttribute?.('data-media-drop-scope') ||
-              t.matches(
-                '.surface-composer, .model-selector, .animate-shimmer-text, .animate-spin, .codicon-loading, .spinner'
-              ) ||
-              t.closest?.(
-                '[data-testid="idle-status-text"], [data-testid="ephemeral-tool-status"], [data-testid="agent-loading"], [data-testid="model-selector-trigger"], .surface-composer'
-              )
+              t.matches(ANTIGRAVITY_DOM_SELECTORS.observer.ariaRelevantMatches) ||
+              t.closest?.(ANTIGRAVITY_DOM_SELECTORS.observer.ariaRelevantAncestors)
             ) {
               hasRelevant = true;
+              hasAttrMutation = true;
               if (t.tagName === 'BUTTON' || attr === 'aria-label') hasUrgent = true;
             }
+            if (hasRelevant && hasUrgent) break;
           }
           if (!hasRelevant) return;
         } else {
           hasUrgent = true;
         }
 
-        const delayMs = hasUrgent ? 20 : 60;
+        const delayMs = hasUrgent ? 20 : hasContentChildList && !hasAttrMutation ? 140 : 60;
         this.reconcileTimer = setTimeout(() => {
           this.reconcileTimer = null;
           this.checkRoute();
@@ -136,28 +209,32 @@ export class AntigravityHudManager {
         childList: true,
         subtree: true,
         attributes: true,
-        attributeFilter: [
-          'data-cascade-id',
-          'data-conversation-id',
-          'data-state',
-          'data-streaming',
-          'data-testid',
-          'data-theme',
-          'data-subagent-id',
-          'data-agent-state',
-          'data-agent-state-dot',
-          'data-side-panel-open',
-          'data-aux-pane-open',
-          'data-split-transition',
-          'aria-label',
-          'class',
-          'style',
-          'hidden',
-        ],
+        attributeFilter: [...HUD_OBSERVED_ATTRIBUTES],
       });
+      // 仅对根节点 (document.body / document.documentElement, subtree: false) 监听主题 class/style，避免流式光标/动画引发全子树回调风暴
+      this.themeObserver = new MutationObserver(() => {
+        if (!this.active || !this.enabled) return;
+        for (const inst of this.instances.values()) {
+          inst.markThemeDirty?.();
+        }
+        if (this.reconcileTimer !== null) return;
+        this.reconcileTimer = setTimeout(() => {
+          this.reconcileTimer = null;
+          this.checkRoute();
+          if (this.enabled && !this.routeExcluded) {
+            this.reconcileMounts();
+          }
+        }, 60);
+      });
+      try {
+        this.themeObserver.observe(document.body, {
+          attributes: true,
+          attributeFilter: ['class', 'data-theme', 'style', 'hidden'],
+        });
+      } catch {}
       if (document.documentElement && typeof document.documentElement.nodeType === 'number') {
         try {
-          this.mutationObserver.observe(document.documentElement, {
+          this.themeObserver.observe(document.documentElement, {
             attributes: true,
             attributeFilter: ['class', 'data-theme', 'style', 'hidden'],
           });
@@ -166,6 +243,9 @@ export class AntigravityHudManager {
       if (!this.visibilityHandler && typeof document.addEventListener === 'function') {
         this.visibilityHandler = () => {
           if (!this.active || document.hidden === true) return;
+          for (const inst of this.instances.values()) {
+            inst.markThemeDirty?.();
+          }
           this.checkRoute();
           if (this.enabled && !this.routeExcluded) {
             this.reconcileMounts();
@@ -190,16 +270,43 @@ export class AntigravityHudManager {
     }
 
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      this.lastRoutePathname = typeof window.location?.pathname === 'string' ? window.location.pathname : '';
+      this.lastSafetyReconcileAtMs = Date.now();
       this.routeTimer = setInterval(() => {
-        if (this.active) {
-          if (typeof document !== 'undefined' && document.hidden === true) return;
-          if (!this.mutationObserver && typeof document !== 'undefined' && document.body) {
-            attachDomObservers();
-          }
-          this.checkRoute();
-          if (this.enabled && !this.routeExcluded) this.reconcileMounts();
+        if (!this.active) return;
+        if (typeof document !== 'undefined' && document.hidden === true) return;
+        if (!this.mutationObserver && typeof document !== 'undefined' && document.body) {
+          attachDomObservers();
+          return;
         }
-      }, 650);
+        const curPath = typeof window.location?.pathname === 'string' ? window.location.pathname : '';
+        const pathChanged = curPath !== this.lastRoutePathname;
+        if (pathChanged) {
+          this.lastRoutePathname = curPath;
+        }
+        this.checkRoute();
+        if (!this.enabled || this.routeExcluded) return;
+        let needsReconcile = pathChanged || this.instances.size === 0;
+        if (!needsReconcile) {
+          for (const inst of this.instances.values()) {
+            if (!inst.host?.isConnected || !inst.targetComposer?.isConnected) {
+              needsReconcile = true;
+              break;
+            }
+          }
+        }
+        const nowMs = Date.now();
+        if (!needsReconcile && nowMs - this.lastSafetyReconcileAtMs >= 10_000) {
+          needsReconcile = true;
+          for (const inst of this.instances.values()) {
+            inst.markThemeDirty?.();
+          }
+        }
+        if (needsReconcile) {
+          this.lastSafetyReconcileAtMs = nowMs;
+          this.reconcileMounts();
+        }
+      }, 2000);
       if (typeof this.routeTimer?.unref === 'function') {
         this.routeTimer.unref();
       }
@@ -215,6 +322,7 @@ export class AntigravityHudManager {
         clearTimeout(this.reconcileTimer);
         this.reconcileTimer = null;
       }
+      this.clearComposerTextObservers();
       for (const instance of this.instances.values()) {
         instance.dispose();
       }
@@ -228,19 +336,24 @@ export class AntigravityHudManager {
     if (!this.active || !this.enabled || this.routeExcluded) return;
     this.reconcileMounts();
     for (const instance of this.instances.values()) {
-      instance.lastMetricsSequence = 0;
-      instance.requestRefresh?.();
+      // 推进单调刷新代际 (sessionRevision)，避免清零 lastMetricsSequence 后被旧在途轮询包短暂覆盖最新视图
+      instance.requestRefresh?.({ bumpRevision: true });
     }
   }
 
   checkRoute() {
     if (typeof location === 'undefined') return;
-    const restricted = RESTRICTED_HUD_ROUTE.test(location.pathname || '');
-    this.setRouteExcluded(restricted);
+    this.internalRouteExcluded = RESTRICTED_HUD_ROUTE.test(location.pathname || '');
+    this.applyEffectiveRouteExclusion();
   }
 
   setRouteExcluded(excluded) {
-    const next = Boolean(excluded);
+    this.externalRouteExcluded = Boolean(excluded);
+    this.applyEffectiveRouteExclusion();
+  }
+
+  applyEffectiveRouteExclusion() {
+    const next = Boolean(this.externalRouteExcluded || this.internalRouteExcluded);
     if (this.routeExcluded === next) return;
     this.routeExcluded = next;
     if (this.routeExcluded) {
@@ -248,6 +361,7 @@ export class AntigravityHudManager {
         clearTimeout(this.reconcileTimer);
         this.reconcileTimer = null;
       }
+      this.clearComposerTextObservers();
       for (const instance of this.instances.values()) {
         instance.dispose();
       }
@@ -267,6 +381,157 @@ export class AntigravityHudManager {
     }
   }
 
+  handleInstancePopoverOpen(originSlotId) {
+    for (const [slotId, inst] of this.instances.entries()) {
+      if (slotId !== originSlotId && typeof inst?.hideAllPopovers === 'function') {
+        inst.hideAllPopovers();
+      }
+    }
+  }
+
+  clearComposerTextObservers() {
+    for (const obs of this.composerTextObservers.values()) {
+      try {
+        obs.disconnect();
+      } catch {}
+    }
+    this.composerTextObservers.clear();
+    for (const entry of this.composerContextRingObservers.values()) {
+      try {
+        entry.obs.disconnect();
+      } catch {}
+    }
+    this.composerContextRingObservers.clear();
+  }
+
+  handleComposerContextRingMutations(mutations, ownerSlotId) {
+    if (!this.active || !this.enabled || this.routeExcluded || !ownerSlotId) return;
+    if (!Array.isArray(mutations) || mutations.length === 0) return;
+    let hasContextRingWake = false;
+    for (const m of mutations) {
+      if (m?.type === 'attributes' && m.attributeName === 'stroke-dashoffset') {
+        const t = m.target;
+        if (
+          t &&
+          typeof t.closest === 'function' &&
+          !t.closest(ANTIGRAVITY_DOM_SELECTORS.observer.contextRingSpinnerBoundary)
+        ) {
+          hasContextRingWake = true;
+          break;
+        }
+      }
+    }
+    if (!hasContextRingWake) return;
+    const nowMs = Date.now();
+    const lastAt = this.lastContextWakeupAtBySlot.get(ownerSlotId) || 0;
+    if (nowMs - lastAt >= 200) {
+      this.lastContextWakeupAtBySlot.set(ownerSlotId, nowMs);
+      const inst = this.instances.get(ownerSlotId);
+      if (inst?.currentConvId) {
+        if (typeof inst.requestSoftWake === 'function') {
+          inst.requestSoftWake();
+        } else {
+          inst.requestRefresh?.({ softWake: true });
+        }
+      }
+    }
+  }
+
+  handleComposerTextMutations(mutations) {
+    if (!this.active || !this.enabled || this.routeExcluded || this.reconcileTimer !== null) return;
+    if (!Array.isArray(mutations) || mutations.length === 0) return;
+
+    let hasRelevant = false;
+    for (const m of mutations) {
+      if (m?.type !== 'characterData') continue;
+      const parent = m.target?.parentElement || m.target?.parentNode;
+      if (!parent) continue;
+      if (
+        parent.classList?.contains?.('__gravitybox_hud_host__') ||
+        parent.closest?.('.__gravitybox_hud_host__')
+      ) {
+        continue;
+      }
+      if (parent.closest?.(ANTIGRAVITY_DOM_SELECTORS.composer.editableControl)) {
+        continue;
+      }
+      if (parent.closest?.(ANTIGRAVITY_DOM_SELECTORS.model.composerMutationTrigger)) {
+        hasRelevant = true;
+        break;
+      }
+    }
+    if (!hasRelevant) return;
+
+    this.reconcileTimer = setTimeout(() => {
+      this.reconcileTimer = null;
+      this.checkRoute();
+      if (this.active && this.enabled && !this.routeExcluded) {
+        this.reconcileMounts();
+      }
+    }, 20);
+  }
+
+  syncComposerTextObservers(composerToSlot) {
+    const canObserve =
+      typeof MutationObserver === 'function' && this.active && this.enabled && !this.routeExcluded;
+    const isMap = composerToSlot instanceof Map;
+    for (const [composer, obs] of this.composerTextObservers.entries()) {
+      if (!canObserve || !composerToSlot.has(composer)) {
+        try {
+          obs.disconnect();
+        } catch {}
+        this.composerTextObservers.delete(composer);
+      }
+    }
+    for (const [composer, entry] of this.composerContextRingObservers.entries()) {
+      if (!canObserve || !composerToSlot.has(composer)) {
+        try {
+          entry.obs.disconnect();
+        } catch {}
+        this.composerContextRingObservers.delete(composer);
+      } else if (isMap) {
+        entry.slotId = composerToSlot.get(composer) || entry.slotId;
+      }
+    }
+    if (!canObserve) return;
+
+    const entries = isMap
+      ? [...composerToSlot.entries()]
+      : [...composerToSlot].map((c) => [c, null]);
+    for (const [composer, slotId] of entries) {
+      if (!this.composerTextObservers.has(composer)) {
+        const obs = new MutationObserver((mutations) => this.handleComposerTextMutations(mutations));
+        try {
+          obs.observe(composer, { characterData: true, subtree: true });
+          this.composerTextObservers.set(composer, obs);
+        } catch {
+          try {
+            obs.disconnect();
+          } catch {}
+        }
+      }
+      if (slotId && !this.composerContextRingObservers.has(composer)) {
+        const entry = { obs: null, slotId };
+        const ringObs = new MutationObserver((mutations) =>
+          this.handleComposerContextRingMutations(mutations, entry.slotId)
+        );
+        entry.obs = ringObs;
+        try {
+          ringObs.observe(composer, {
+            attributes: true,
+            attributeFilter: ['stroke-dashoffset'],
+            subtree: true,
+          });
+          this.composerContextRingObservers.set(composer, entry);
+        } catch {
+          try {
+            ringObs.disconnect();
+          } catch {}
+        }
+      }
+    }
+  }
+
   /**
    * 扫描并协调所有活跃会话分栏 (支持传入模拟 views 列表或自动从 document 查询)
    */
@@ -279,26 +544,11 @@ export class AntigravityHudManager {
     if (!InstanceCtor) return;
 
     let views = explicitViews;
-    if (!views && typeof document !== 'undefined') {
-      const found = [...document.querySelectorAll('[data-testid="conversation-view"]')];
-      const subConvs = [...document.querySelectorAll('[data-testid="subagent-tab-conversation"][data-cascade-id]')];
-      for (const subConv of subConvs) {
-        const subpane = subConv.closest?.('[data-media-drop-scope="subpane"]') || subConv.parentElement;
-        if (!subpane || found.includes(subpane)) continue;
-        if (this.isSubpaneVisible(subpane)) {
-          found.push(subpane);
-        }
-      }
-      if (found.length > 0) {
-        views = found;
-      } else {
-        const standaloneBoxes = [...document.querySelectorAll('[data-testid="agent-input-box"]')];
-        if (standaloneBoxes.length > 0) {
-          views = standaloneBoxes.map((box) => box.parentElement || box);
-        }
-      }
+    if (!views) {
+      views = discoverPaneViewsInDocument();
     }
     if (!views || !views.length) {
+      this.clearComposerTextObservers();
       for (const [id, instance] of this.instances.entries()) {
         instance.dispose();
         this.instances.delete(id);
@@ -306,645 +556,255 @@ export class AntigravityHudManager {
       return;
     }
 
-    const panes = views.filter(Boolean).map((view, index) => {
-      const isMainConvView = view?.getAttribute?.('data-testid') === 'conversation-view';
-      const subConvNode = view?.getAttribute?.('data-testid') === 'subagent-tab-conversation'
-        ? view
-        : !isMainConvView
-        ? view?.querySelector?.('[data-testid="subagent-tab-conversation"][data-cascade-id]') || null
-        : null;
-      const rawCascadeId = view.getAttribute?.('data-cascade-id') || subConvNode?.getAttribute?.('data-cascade-id');
-      let slotId = this.viewToSlotId.get(view);
-      if (!slotId) { slotId = `slot-${this.nextSlotSeq++}`; this.viewToSlotId.set(view, slotId); }
-      return { view, index, subConvNode, rawCascadeId, slotId, composer: this.resolveComposerElement(view) };
-    }).filter(p => p.composer);
-    const activeSlots = new Set(panes.map(p => p.slotId));
+    const ps = ANTIGRAVITY_DOM_SELECTORS.pane;
+    const panes = views
+      .filter(Boolean)
+      .map((view, index) => {
+        const viewTestId = view?.getAttribute?.('data-testid');
+        const isMainConvView = viewTestId === 'conversation-view';
+        const subagentConvNode =
+          viewTestId === 'subagent-tab-conversation'
+            ? view
+            : !isMainConvView
+            ? this.findVisibleOrFirst(view, ps.subagentTabConvWithCascade)
+            : null;
+        const btwConvNode =
+          viewTestId === 'side-question-tab-conversation'
+            ? view
+            : !isMainConvView
+            ? this.findVisibleOrFirst(view, ps.btwTabConvWithCascade)
+            : null;
+        const activeBtw = btwConvNode && this.isNodeVisibleInDom(btwConvNode, view) ? btwConvNode : null;
+        const activeSub =
+          subagentConvNode && this.isNodeVisibleInDom(subagentConvNode, view) ? subagentConvNode : null;
+        const subConvNode = activeBtw || activeSub || btwConvNode || subagentConvNode;
+        const resolvedSubTestId = subConvNode?.getAttribute?.('data-testid');
+        const paneKind = isMainConvView
+          ? 'main'
+          : resolvedSubTestId === 'side-question-tab-conversation'
+          ? 'btw'
+          : resolvedSubTestId === 'subagent-tab-conversation'
+          ? 'subagent'
+          : viewTestId === 'side-question-tab-content'
+          ? 'btw'
+          : viewTestId === 'subagent-tab-content'
+          ? 'subagent'
+          : view?.getAttribute?.('data-media-drop-scope') === 'subpane'
+          ? 'subagent'
+          : 'main';
+        const isSubpane = paneKind !== 'main';
+        const rawCascadeId =
+          subConvNode?.getAttribute?.('data-cascade-id') || view.getAttribute?.('data-cascade-id');
+        let slotId = this.viewToSlotId?.get(view);
+        if (!slotId) {
+          slotId = `slot-${this.nextSlotSeq++}`;
+          this.viewToSlotId?.set(view, slotId);
+        }
+        return {
+          view,
+          index,
+          paneKind,
+          isSubpane,
+          subConvNode,
+          rawCascadeId,
+          slotId,
+          composer:
+            this.resolveComposerElement(subConvNode || view) ||
+            (subConvNode && subConvNode !== view ? this.resolveComposerElement(view) : null),
+        };
+      })
+      .filter((p) => p.composer);
+    const activeSlots = new Set(panes.map((p) => p.slotId));
     for (const [slot, instance] of this.instances) {
-      if (!activeSlots.has(slot)) { instance.dispose(); this.instances.delete(slot); }
+      if (!activeSlots.has(slot)) {
+        instance.dispose();
+        this.instances.delete(slot);
+        this.lastContextWakeupAtBySlot.delete(slot);
+      }
     }
-    const mainPaneCount = panes.filter(
-      (p) => !(p.subConvNode || p.view.getAttribute?.('data-media-drop-scope') === 'subpane')
-    ).length;
+    this.syncComposerTextObservers(new Map(panes.map((p) => [p.composer, p.slotId])));
+    const mainPaneCount = panes.filter((p) => !p.isSubpane).length;
     const sharedGlobalSubagentIds = mainPaneCount <= 1 ? this.collectDomSubagentIds() : null;
-    for (const { view, index, subConvNode, rawCascadeId, slotId, composer } of panes) {
-      const isSubpane = Boolean(subConvNode || view.getAttribute?.('data-media-drop-scope') === 'subpane');
+    for (const { view, index, paneKind, isSubpane, subConvNode, rawCascadeId, slotId, composer } of panes) {
+      // HR-04: 多标签子分栏下将探测作用域严格收敛到当前可见 subConvNode（并兼容 BTW 兄弟 composer 布局），隔离隐藏兄弟标签运行态信号
+      const probeRoot = isSubpane && subConvNode ? subConvNode : view;
+      const externalComposer =
+        isSubpane &&
+        composer &&
+        composer !== probeRoot &&
+        (typeof probeRoot.contains !== 'function' || !probeRoot.contains(composer)) &&
+        !composer.closest?.(ps.subpaneTabBoundary)
+          ? composer
+          : null;
       const domSubagentIds = isSubpane
         ? []
         : sharedGlobalSubagentIds ?? this.collectDomSubagentIds(view, mainPaneCount);
       const effectiveViewCount = isSubpane ? Math.max(2, views.length) : Math.max(1, mainPaneCount);
-      const convId = this.resolveConversationId(view, rawCascadeId, effectiveViewCount, isSubpane);
-      const modelId = this.resolveActiveModel(view, effectiveViewCount);
-      const sharedButtons = typeof view.querySelectorAll === 'function' ? view.querySelectorAll('button, [role="button"]') : null;
-      const subagentState = this.resolveSubagentState(view, { isSubpane, buttons: sharedButtons });
-      const activityPhase = this.resolveActivityPhase(view, subagentState, { isSubpane, buttons: sharedButtons });
+      const convId = this.resolveConversationId(probeRoot, rawCascadeId, effectiveViewCount, isSubpane);
+      const modelId =
+        this.resolveActiveModel(probeRoot, effectiveViewCount) ||
+        (externalComposer ? this.resolveActiveModel(externalComposer, effectiveViewCount) : '');
+      const modelCapacity =
+        this.resolveActiveModelCapacity(probeRoot, effectiveViewCount) ??
+        (externalComposer ? this.resolveActiveModelCapacity(externalComposer, effectiveViewCount) : undefined);
+      const collectVisibleButtons = (root) => {
+        if (!root || typeof root.querySelectorAll !== 'function') return [];
+        const raw = root.querySelectorAll(ANTIGRAVITY_DOM_SELECTORS.activity.interactiveButtons);
+        const list = raw ? (typeof raw[Symbol.iterator] === 'function' ? [...raw] : Array.from(raw)) : [];
+        return isSubpane ? list.filter((b) => this.isNodeVisibleInDom(b, view)) : list;
+      };
+      const sharedButtons = collectVisibleButtons(probeRoot);
+      const composerButtons = externalComposer ? collectVisibleButtons(externalComposer) : [];
+      const headerButtons =
+        isSubpane && paneKind === 'subagent' && probeRoot !== view && typeof view.querySelectorAll === 'function'
+          ? (() => {
+              const raw = view.querySelectorAll(ANTIGRAVITY_DOM_SELECTORS.activity.interactiveButtons);
+              const list = raw ? (typeof raw[Symbol.iterator] === 'function' ? [...raw] : Array.from(raw)) : [];
+              return list.filter(
+                (b) => !b.closest?.(ps.subpaneTabBoundary) && this.isNodeVisibleInDom(b, view)
+              );
+            })()
+          : [];
+      const mergedButtons =
+        composerButtons.length > 0 || headerButtons.length > 0
+          ? [...sharedButtons, ...composerButtons, ...headerButtons]
+          : sharedButtons;
+      const subagentState = this.resolveSubagentState(probeRoot, {
+        isSubpane,
+        paneKind,
+        buttons: mergedButtons,
+      });
+      const activityPhase = this.resolveActivityPhase(probeRoot, subagentState, {
+        isSubpane,
+        paneKind,
+        buttons: mergedButtons,
+        composer: externalComposer,
+      });
       const isStreaming = activityPhase !== 'idle';
       let instance = this.instances.get(slotId);
       if (!instance) {
-        instance = new InstanceCtor(slotId, { paneSlotId: slotId, isPrimaryPane: index === 0 && !isSubpane,
-          isSubpane, locale: this.locale, languageMode: this.languageMode, onBridgeEvent: this.onBridgeEvent,
-          allocateRevision: () => this.allocateSessionRevision() });
-        this.instances.set(slotId, instance); instance.mount(composer);
-      } else instance.reconcile(composer);
+        instance = new InstanceCtor(slotId, {
+          paneSlotId: slotId,
+          isPrimaryPane: index === 0 && !isSubpane,
+          isSubpane,
+          paneKind,
+          locale: this.locale,
+          languageMode: this.languageMode,
+          onBridgeEvent: this.onBridgeEvent,
+          onPopoverOpen: (origin) => this.handleInstancePopoverOpen(origin),
+          allocateRevision: () => this.allocateSessionRevision(),
+        });
+        this.instances.set(slotId, instance);
+        instance.mount(composer);
+      } else {
+        instance.reconcile(composer, { skipThemeCheck: true });
+      }
       instance.isSubpane = isSubpane;
+      instance.paneKind = paneKind;
       if (!convId) {
-        if (instance.currentConvId) { instance.emitBridgeEvent('SESSION_DETACHED'); }
-        instance.resetToEmptyState ? instance.resetToEmptyState() : (instance.currentConvId = null, instance.renderSkeleton());
+        if (instance.currentConvId) {
+          instance.emitBridgeEvent('SESSION_DETACHED');
+        }
+        instance.resetToEmptyState
+          ? instance.resetToEmptyState()
+          : ((instance.currentConvId = null), instance.renderSkeleton());
         continue;
       }
       if (instance.getCurrentConvId() !== convId) {
-        instance.switchConversation(convId, modelId, isStreaming, subagentState.isSubagentRunning,
-          subagentState.runningSubagentCount, domSubagentIds, activityPhase);
-      } else instance.notifyModelOrStreamingChange(modelId, isStreaming, subagentState.isSubagentRunning,
-        subagentState.runningSubagentCount, domSubagentIds, activityPhase);
+        instance.switchConversation(
+          convId,
+          modelId,
+          isStreaming,
+          subagentState.isSubagentRunning,
+          subagentState.runningSubagentCount,
+          domSubagentIds,
+          activityPhase,
+          modelCapacity
+        );
+      } else {
+        instance.notifyModelOrStreamingChange(
+          modelId,
+          isStreaming,
+          subagentState.isSubagentRunning,
+          subagentState.runningSubagentCount,
+          domSubagentIds,
+          activityPhase,
+          modelCapacity
+        );
+      }
     }
   }
 
   isSubpaneVisible(subpane) {
-    if (!subpane || typeof subpane.getBoundingClientRect !== 'function') return false;
-    const win = typeof window !== 'undefined' ? window : globalThis.window;
-    const vw = Number(win?.innerWidth) || 0;
-    if (win && typeof win.getComputedStyle === 'function') {
-      try {
-        const cs = win.getComputedStyle(subpane);
-        if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') {
-          return false;
-        }
-      } catch {}
-    }
-    const rect = subpane.getBoundingClientRect();
-    if (!rect || rect.width < 120 || rect.height < 120) return false;
-    if (vw > 0 && (rect.left >= vw - 8 || rect.right <= 8)) return false;
-    return true;
+    return isSubpaneVisibleInDom(subpane);
+  }
+
+  isNodeVisibleInDom(el, stopAt = null) {
+    return isNodeVisibleInDom(el, stopAt);
+  }
+
+  findVisibleOrFirst(root, selector) {
+    return findVisibleOrFirstInDom(root, selector);
+  }
+
+  isInsideNestedSubpane(view, node) {
+    return isInsideNestedSubpaneInDom(view, node);
+  }
+
+  isInsideFloatingComposer(node) {
+    return isInsideFloatingComposerInDom(node);
+  }
+
+  inferPaneContext(view, options = {}) {
+    return inferPaneContextFromDom(view, options);
+  }
+
+  pickNonNested(view, selector) {
+    return pickNonNestedInDom(view, selector);
   }
 
   collectDomSubagentIds(scopedView = null, mainPaneCount = 1) {
-    const ids = new Set();
-    const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-    const useScopedOnly = Boolean(scopedView && mainPaneCount > 1);
-    if (!useScopedOnly) {
-      const loc =
-        typeof window !== 'undefined' && window.location
-          ? window.location
-          : globalThis.window?.location;
-      if (loc && typeof loc.search === 'string' && loc.search.includes('subagent_convo__')) {
-        const matches = loc.search.matchAll(/subagent_convo__([0-9a-f-]{36})/gi);
-        for (const m of matches) {
-          if (m[1] && uuidRe.test(m[1])) ids.add(m[1].toLowerCase());
-        }
-      }
-    }
-    const queryRoot =
-      useScopedOnly && typeof scopedView.querySelectorAll === 'function'
-        ? scopedView
-        : !useScopedOnly && typeof document !== 'undefined' && typeof document.querySelectorAll === 'function'
-        ? document
-        : null;
-    if (queryRoot) {
-      const nodes = queryRoot.querySelectorAll(
-        '[data-testid="subagent-tab-conversation"][data-cascade-id], [id^="subagentView-"]'
-      );
-      if (nodes && typeof nodes.forEach === 'function') {
-        nodes.forEach((n) => {
-          const cid = n.getAttribute?.('data-cascade-id') || '';
-          if (uuidRe.test(cid)) ids.add(cid.toLowerCase());
-          const rawId = n.getAttribute?.('id') || '';
-          if (rawId.startsWith('subagentView-')) {
-            const sub = rawId.slice('subagentView-'.length);
-            if (uuidRe.test(sub)) ids.add(sub.toLowerCase());
-          }
-        });
-      }
-    }
-    return [...ids];
+    return collectDomSubagentIdsFromDom(scopedView, mainPaneCount);
+  }
+
+  pickComposerCandidate(view, selector) {
+    return pickComposerCandidateFromDom(view, selector);
   }
 
   resolveComposerElement(view) {
-    if (!view || typeof view.querySelector !== 'function') return null;
-    return (
-      view.querySelector('[data-testid="agent-input-box"] > .surface-composer') ||
-      view.querySelector('[data-testid="agent-input-box"] .surface-composer') ||
-      view.querySelector('.surface-composer') ||
-      view.querySelector('[data-testid="agent-input-box"]') ||
-      (view.matches?.('[data-testid="agent-input-box"]') ? view : null)
-    );
+    return resolveComposerElementFromDom(view);
   }
 
-  /**
-   * 精确解析每个分栏对应的会话 UUID：
-   * 1. data-conversation-id 属性
-   * 2. 分栏自身携带的非默认 data-cascade-id（修复双分栏下被 window.location 覆盖的缺陷）
-   * 3. 分栏内部 /c/<uuid> 锚点
-   * 4. 单栏模式下回退至 window.location.pathname 中的 /c/<uuid>
-   */
   resolveConversationId(view, rawCascadeId, totalViews = 1, isSubpane = null) {
-    const subpaneDetected = isSubpane !== null
-      ? Boolean(isSubpane)
-      : Boolean(
-          view?.getAttribute?.('data-media-drop-scope') === 'subpane' ||
-          view?.getAttribute?.('data-testid') === 'subagent-tab-conversation' ||
-          (view?.getAttribute?.('data-testid') !== 'conversation-view' &&
-            view?.querySelector?.('[data-testid="subagent-tab-conversation"][data-cascade-id]'))
-        );
-    const allowUrl = totalViews === 1 && !subpaneDetected;
-    if (view && typeof view.getAttribute === 'function') {
-      const directId = view.getAttribute('data-conversation-id');
-      if (directId && directId !== 'conversation') return directId;
-    }
-    if (
-      rawCascadeId &&
-      rawCascadeId !== 'conversation' &&
-      rawCascadeId !== 'default' &&
-      !rawCascadeId.startsWith('fallback-pane-') &&
-      !rawCascadeId.startsWith('pane-')
-    ) {
-      const loc =
-        typeof window !== 'undefined' && window.location
-          ? window.location
-          : globalThis.window?.location;
-      const urlMatch =
-        allowUrl && loc && typeof loc.pathname === 'string'
-          ? loc.pathname.match(/\/c\/([a-zA-Z0-9_-]+)/)
-          : null;
-      if (urlMatch && urlMatch[1] && urlMatch[1] !== '_new' && !/^[0-9a-f-]{36}$/i.test(rawCascadeId)) {
-        return urlMatch[1];
-      }
-      return rawCascadeId;
-    }
-    if (view && typeof view.querySelector === 'function') {
-      const anchor = view.querySelector('[data-testid="conversation-header"] a[href*="/c/"], a[data-conversation-link][href*="/c/"]');
-      if (anchor) {
-        const href = anchor.getAttribute?.('href') || anchor.href || '';
-        const match = String(href).match(/\/c\/([a-zA-Z0-9_-]+)/);
-        if (match && match[1] && match[1] !== '_new') return match[1];
-      }
-    }
-    if (allowUrl) {
-      const loc =
-        typeof window !== 'undefined' && window.location
-          ? window.location
-          : globalThis.window?.location;
-      if (loc && typeof loc.pathname === 'string') {
-        const urlMatch = loc.pathname.match(/\/c\/([a-zA-Z0-9_-]+)/);
-        if (urlMatch && urlMatch[1] && urlMatch[1] !== '_new') return urlMatch[1];
-      }
-    }
-    return totalViews > 1 ? null : 'default';
+    return resolveConversationIdFromDom(view, rawCascadeId, totalViews, isSubpane);
+  }
+
+  parseContextWindowTokens(raw) {
+    return parseContextWindowTokensValue(raw);
+  }
+
+  findGlobalNonSubpaneModelTrigger() {
+    return findGlobalNonSubpaneModelTriggerInDom();
+  }
+
+  findModelSelectorTrigger(view, totalViews = 1) {
+    return findModelSelectorTriggerFromDom(view, totalViews);
+  }
+
+  resolveActiveModelCapacity(view, totalViews = 1) {
+    return resolveActiveModelCapacityFromDom(view, totalViews);
   }
 
   resolveActiveModel(view, totalViews = 1) {
-    if (!view || typeof view.querySelector !== 'function') return '';
-    const localTrigger =
-      view.querySelector('[data-testid="model-selector-trigger"]') ||
-      view.querySelector('.model-selector');
-
-    const extractFromTrigger = (trigger) => {
-      if (!trigger) return null;
-      const dataModel =
-        trigger.getAttribute?.('data-model-id') || trigger.getAttribute?.('data-value');
-      if (dataModel && dataModel.trim()) return dataModel.trim();
-
-      const aria = trigger.getAttribute?.('aria-label') || trigger.getAttribute?.('title') || '';
-      const ariaMatch = aria.match(/(?:current:|当前：)\s*(.+)$/i);
-      if (ariaMatch && ariaMatch[1]) return ariaMatch[1].trim();
-
-      const text = (trigger.textContent || '').replace(/\s+/g, ' ').trim();
-      if (text && !/^(Model|模型|Select model|选择模型)$/i.test(text)) {
-        return text;
-      }
-      return null;
-    };
-
-    const localModel = extractFromTrigger(localTrigger);
-    if (localModel) return localModel;
-
-    // 优先扫描当前分栏内部的工具栏模型按钮，避免双分栏/子分栏被全局 document 覆盖
-    if (typeof view.querySelectorAll === 'function') {
-      const buttons = view.querySelectorAll('.surface-composer button, [data-testid="agent-input-box"] button');
-      if (buttons && typeof buttons.forEach === 'function') {
-        let matchedModel = null;
-        buttons.forEach((btn) => {
-          if (matchedModel) return;
-          if (
-            typeof btn?.closest === 'function' &&
-            btn.closest('[data-testid*="attachment"], [data-testid*="file-chip"], [data-testid*="context-chip"]')
-          ) {
-            return;
-          }
-          const t = (btn.textContent || '').replace(/\s+/g, ' ').trim();
-          if (/\b(?:Orchestrator|Gemini|Claude|GPT|o1|o3|o4)\b/i.test(t)) {
-            matchedModel = t;
-          }
-        });
-        if (matchedModel) return matchedModel;
-      }
-    }
-
-    if (totalViews === 1 && typeof document !== 'undefined') {
-      const globalTrigger = document.querySelector(
-        '[data-testid="model-selector-trigger"], .model-selector'
-      );
-      const globalModel = extractFromTrigger(globalTrigger);
-      if (globalModel) return globalModel;
-    }
-
-    return '';
+    return resolveActiveModelFromDom(view, totalViews);
   }
 
-  /**
-   * 检测当前分栏是否存在后台正在工作的子智能体，综合多源正向活跃探针：
-   * 1. `[data-testid="idle-status-text"]` 文本（如 `"1 subagent running"`, `"2 subagents running"`, `"Working"`, `"1 个子智能体正在运行"`）
-   * 2. `[data-testid="running-subagent-steps-toggle"]`, `[data-testid="running-subagent-browser-steps"]`, `[data-testid="browser-subagent-thinking"]`
-   * 3. `[aria-label^="Open Subagent:"]` / `[data-testid="browser-subagent-row"]` 中不含非运行态图标（`done` / `killed` / `canceled` / `error` / `failed` / `waiting` / `blocked` / `paused`）或非运行态圆点的活跃卡片
-   */
   resolveSubagentState(view, options = {}) {
-    const fallback = { isSubagentRunning: false, runningSubagentCount: 0 };
-    if (!view || typeof view.querySelectorAll !== 'function') return fallback;
-
-    const isSubpane =
-      typeof options?.isSubpane === 'boolean'
-        ? options.isSubpane
-        : Boolean(
-            view.getAttribute?.('data-testid') === 'subagent-tab-conversation' ||
-              view.getAttribute?.('data-media-drop-scope') === 'subpane'
-          );
-
-    let runningCount = 0;
-    let exactIdleSubagentCount = 0;
-    let detected = false;
-
-    const idleStatusNodes = view.querySelectorAll('[data-testid="idle-status-text"]');
-    if (idleStatusNodes && typeof idleStatusNodes.forEach === 'function') {
-      idleStatusNodes.forEach((node) => {
-        if (!isSubpane && typeof node?.closest === 'function') {
-          const nestedSubpane = node.closest('[data-media-drop-scope="subpane"], [data-testid="subagent-tab-conversation"]');
-          if (nestedSubpane && nestedSubpane !== view) return;
-        }
-        const txt = (node.textContent || '').replace(/\s+/g, ' ').trim();
-        if (!txt) return;
-        const segments = txt
-          .split(/[,，·•;|\n()（）]+/)
-          .map((seg) => seg.trim())
-          .filter(Boolean);
-        segments.forEach((seg) => {
-          // 区分混合计数 ("2 subagents/tasks running" 含终端后台任务) 与官方纯子智能体计数 ("1 subagent running" / "6 subagents running")
-          // 并屏蔽同一横幅内并存的 blocked / waiting / standing by 等非运行态提示数字
-          const mixedCountMatch = seg.match(/(\d+)\s*(?:个)?\s*(?:subagents?\s*\/\s*tasks?|子智能体\s*\/\s*任务|子代理\s*\/\s*任务)/i);
-          const pureRunningMatch = !mixedCountMatch
-            ? seg.match(
-                /(\d+)\s*(?:个)?\s*(?:subagents?\b|子智能体|子代理)\s*(?:is|are|正在|处于)?\s*(?:running|working|运行中|正在运行|执行中|处理中)/i
-              )
-            : null;
-          const pureCountMatch = !mixedCountMatch
-            ? pureRunningMatch || seg.match(/(\d+)\s*(?:个)?\s*(?:subagents?\b|子智能体|子代理)/i)
-            : null;
-          const hasRunningKeyword = /(?:running|working|运行中|正在运行|执行中|处理中)/i.test(seg);
-          if (pureCountMatch && (pureRunningMatch || hasRunningKeyword)) {
-            detected = true;
-            const parsed = parseInt(pureCountMatch[1], 10);
-            if (parsed > exactIdleSubagentCount) exactIdleSubagentCount = parsed;
-            if (parsed > runningCount) runningCount = parsed;
-          } else if (mixedCountMatch && hasRunningKeyword) {
-            // 混合文案 y = f + n (至少 1 个子智能体 + 至少 1 个后台终端任务)，不可将终端任务数计入子智能体数量
-            detected = true;
-            if (runningCount < 1) runningCount = 1;
-          } else if (
-            /\bsubagents?(?:\/tasks?)?\s+(?:running|working)\b|(?:子智能体|子代理).*(?:运行|工作|执行)/i.test(
-              seg
-            )
-          ) {
-            detected = true;
-            if (runningCount < 1) runningCount = 1;
-          }
-        });
-      });
-    }
-
-    // 子智能体自身分栏内的 running-subagent / browser-subagent-thinking 与 Stop subagent 属于本栏自身运行态，不作为嵌套子智能体计数
-    if (!isSubpane) {
-      const activeSubagentMarkers = view.querySelectorAll(
-        '[data-testid="running-subagent-steps-toggle"], [data-testid="running-subagent-browser-steps"], [data-testid="browser-subagent-thinking"]'
-      );
-      if (activeSubagentMarkers && activeSubagentMarkers.length > 0) {
-        detected = true;
-        const markerContainers = new Set();
-        if (typeof activeSubagentMarkers.forEach === 'function') {
-          activeSubagentMarkers.forEach((m) => {
-            const container =
-              m.closest?.('[data-testid="browser-subagent-row"], [id^="subagentView-"], [data-cascade-id]') || m;
-            markerContainers.add(container);
-          });
-        }
-        const markerCount = Math.max(1, markerContainers.size);
-        if (exactIdleSubagentCount === 0 && runningCount < markerCount) {
-          runningCount = markerCount;
-        }
-      }
-    }
-
-    // 检查子智能体引用芯片是否仍处于加载态（排除权限来源标签、已完成/未读状态、终端后台任务图标 status-task-running 及静态卡片）
-    const agentRefs = view.querySelectorAll(
-      '[aria-label^="Open Subagent:"], [aria-label^="打开子智能体："], [aria-label^="打开子智能体:"], [aria-label^="打开子代理："], [aria-label^="打开子代理:"]'
-    );
-    if (agentRefs && typeof agentRefs.forEach === 'function') {
-      const activeRefOwners = new Set();
-      agentRefs.forEach((ref) => {
-        if (typeof ref.querySelector !== 'function') return;
-        const refTestId = (ref.getAttribute?.('data-testid') || '').toLowerCase();
-        if (
-          refTestId === 'subagent-permission-source' ||
-          ref.closest?.('[data-testid="subagent-permission-source"]')
-        ) {
-          return;
-        }
-        const finishedIcon =
-          NON_RUNNING_AGENT_STATUS_TESTIDS.has(refTestId) ||
-          refTestId === 'status-unread-dot' ||
-          Boolean(
-            ref.querySelector(
-              `${NON_RUNNING_AGENT_STATUS_SELECTOR}, [data-testid="status-unread-dot"]`
-            )
-          );
-        if (finishedIcon) return;
-        const dotEl = ref.querySelector('[data-agent-state-dot]');
-        const dotState = (dotEl?.getAttribute?.('data-agent-state-dot') || '').trim();
-        if (dotEl && dotState && NON_RUNNING_AGENT_DOT_STATE_RE.test(dotState)) return;
-        const hasActiveStateDot = Boolean(
-          dotEl && !NON_RUNNING_AGENT_DOT_STATE_RE.test(dotState)
-        );
-        const hasActiveDotOrSpinner =
-          hasActiveStateDot ||
-          Boolean(
-            ref.querySelector(
-              '[data-testid="status-loading-spinner"], .animate-spin, .codicon-loading, .spinner'
-            )
-          );
-        if (hasActiveDotOrSpinner) {
-          const owner = ref.closest?.('[data-testid="browser-subagent-row"], [id^="subagentView-"]') || ref;
-          const ariaIdentity = (ref.getAttribute?.('aria-label') || '').replace(/^(?:Open Subagent:|打开子智能体[：:]|打开子代理[：:])\s*/i, '').trim();
-          const id = owner.getAttribute?.('data-cascade-id') || owner.getAttribute?.('id') || ariaIdentity;
-          activeRefOwners.add(id || owner);
-        }
-      });
-      const activeRefCount = activeRefOwners.size;
-      if (activeRefCount > 0) {
-        detected = true;
-        if (exactIdleSubagentCount === 0 && activeRefCount > runningCount) runningCount = activeRefCount;
-      }
-    }
-
-    const buttons = options?.buttons ?? view.querySelectorAll('button, [role="button"]');
-    if (buttons && typeof buttons.forEach === 'function') {
-      buttons.forEach((btn) => {
-        const label = (
-          btn.getAttribute?.('aria-label') ||
-          btn.getAttribute?.('title') ||
-          btn.textContent ||
-          ''
-        ).trim();
-        const isSubagentStopBtn = isSubpane
-          ? /^(?:Stop All Subagents|停止所有子智能体)$/i.test(label)
-          : /^(?:Stop All Subagents|Stop subagent|停止所有子智能体|停止子智能体)$/i.test(label);
-        if (isSubagentStopBtn) {
-          detected = true;
-          if (runningCount < 1) runningCount = 1;
-        }
-      });
-    }
-
-    // 扫描正在执行中的子智能体调度工具卡片 (要求存在明确子智能体工具语义且具备正向加载指示器，杜绝正文文本误判)
-    const activeToolNodes = view.querySelectorAll(
-      '[data-testid="tool-call"], [data-testid="tool-invocation"], [data-testid*="subagent-card"], [data-testid="browser-subagent-row"]'
-    );
-    if (activeToolNodes && typeof activeToolNodes.forEach === 'function') {
-      activeToolNodes.forEach((node) => {
-        if (isSubpane && node === view) return;
-        if (
-          node.getAttribute?.('data-testid') === 'subagent-permission-source' ||
-          node.closest?.('[data-testid="subagent-permission-source"]')
-        ) {
-          return;
-        }
-        const testId = (node.getAttribute?.('data-testid') || '').toLowerCase();
-        const headerEl = node.querySelector?.('[data-testid*="tool-name"], [data-testid*="header"], summary, header, button') || node;
-        const headerText = (headerEl.textContent || '').replace(/\s+/g, ' ').trim();
-        const isSubagentTool =
-          testId.includes('subagent') ||
-          /\b(?:invoke_subagent|browser_subagent|start_subagent|spawn_subagent)\b/i.test(headerText);
-        if (!isSubagentTool) return;
-        const finished =
-          NON_RUNNING_AGENT_STATUS_TESTIDS.has(testId) ||
-          Boolean(node.querySelector?.(NON_RUNNING_AGENT_STATUS_SELECTOR));
-        if (finished) return;
-        const dotEl = node.querySelector?.('[data-agent-state-dot]');
-        const dotState = (dotEl?.getAttribute?.('data-agent-state-dot') || '').trim();
-        if (dotEl && NON_RUNNING_AGENT_DOT_STATE_RE.test(dotState)) return;
-        const hasSpinner = Boolean(
-          node.getAttribute?.('data-state') === 'running' ||
-          node.querySelector?.(
-            '.animate-spin, .codicon-loading, .spinner, [data-testid="status-loading-spinner"], [data-state="running"]'
-          )
-        );
-        if (hasSpinner) {
-          detected = true;
-          if (runningCount < 1) runningCount = 1;
-        }
-      });
-    }
-
-    return {
-      isSubagentRunning: detected,
-      runningSubagentCount: detected ? Math.max(1, runningCount) : 0,
-    };
+    return resolveSubagentStateFromDom(view, options);
   }
 
   resolveActivityPhase(view, precomputedSubagentState = null, options = {}) {
-    if (!view || typeof view.querySelectorAll !== 'function') return 'idle';
-    const isSubpane =
-      typeof options?.isSubpane === 'boolean'
-        ? options.isSubpane
-        : Boolean(
-            view.getAttribute?.('data-testid') === 'subagent-tab-conversation' ||
-              view.getAttribute?.('data-media-drop-scope') === 'subpane'
-          );
-    void precomputedSubagentState;
-
-    let hasIdleStatusBanner = false;
-    if (!isSubpane) {
-      const idleBannerNodes = view.querySelectorAll('[data-testid="idle-status-text"]');
-      if (idleBannerNodes && typeof idleBannerNodes.forEach === 'function') {
-        idleBannerNodes.forEach((node) => {
-          if (hasIdleStatusBanner) return;
-          if (typeof node?.closest === 'function') {
-            const nestedSubpane = node.closest('[data-media-drop-scope="subpane"], [data-testid="subagent-tab-conversation"]');
-            if (nestedSubpane && nestedSubpane !== view) return;
-          }
-          if ((node.textContent || '').trim()) hasIdleStatusBanner = true;
-        });
-      }
-    }
-
-    // 仅认准当前分栏的前台轮次终止/流式信号（排除后台等待期的 idle-status-text 伴生 agent-loading 与附件处理状态）
-    const foregroundTurnNodes = view.querySelectorAll(
-      '[data-testid="input-cancel-button"], [data-testid="agent-loading"], [data-state="streaming"], [data-streaming="true"]'
-    );
-    let hasForegroundTurn = false;
-    let onlyAgentLoadingSeen = false;
-    if (foregroundTurnNodes && foregroundTurnNodes.length > 0) {
-      const nodeList = typeof foregroundTurnNodes.forEach === 'function'
-        ? foregroundTurnNodes
-        : Array.from(foregroundTurnNodes);
-      nodeList.forEach((node) => {
-        if (hasForegroundTurn) return;
-        const nodeTestId = node.getAttribute?.('data-testid') || '';
-        if (!isSubpane && typeof node?.closest === 'function') {
-          const nestedSubpane = node.closest('[data-media-drop-scope="subpane"], [data-testid="subagent-tab-conversation"]');
-          if (nestedSubpane && nestedSubpane !== view) return;
-          if (nodeTestId !== 'input-cancel-button') {
-            const nestedCard = node.closest(
-              '[data-testid*="subagent-card"], [data-testid="browser-subagent-row"], [data-testid="tool-call"], [data-testid="tool-invocation"], [data-testid="running-items-card"], [data-testid="idle-status-text"]'
-            );
-            if (nestedCard && nestedCard !== view) return;
-          }
-        }
-        if (!isSubpane && nodeTestId === 'agent-loading' && hasIdleStatusBanner) {
-          onlyAgentLoadingSeen = true;
-          return;
-        }
-        hasForegroundTurn = true;
-      });
-    }
-    void onlyAgentLoadingSeen;
-    let hasSubpaneThinkingMarker = false;
-
-    if (isSubpane) {
-      const subpaneThinking = view.querySelectorAll?.('[data-testid="browser-subagent-thinking"]');
-      if (subpaneThinking && subpaneThinking.length > 0) {
-        hasForegroundTurn = true;
-        hasSubpaneThinkingMarker = true;
-      } else {
-        const subpaneActiveNodes = view.querySelectorAll(
-          '[data-testid="running-subagent-steps-toggle"], [data-testid="running-subagent-browser-steps"]'
-        );
-        if (subpaneActiveNodes && subpaneActiveNodes.length > 0) {
-          hasForegroundTurn = true;
-        }
-      }
-    }
-
-    if (!hasForegroundTurn) {
-      const composerRoot = this.resolveComposerElement(view);
-      const buttonScope = composerRoot || (isSubpane ? view : null);
-      const buttons = buttonScope?.querySelectorAll?.('button, [role="button"]');
-      if (buttons && typeof buttons.forEach === 'function') {
-        buttons.forEach((btn) => {
-          if (hasForegroundTurn) return;
-          if (typeof btn?.closest === 'function') {
-            if (btn.closest('[role="menu"], [role="listbox"], [role="dialog"], [data-select-popup]')) return;
-          }
-          const btnTestId = (btn.getAttribute?.('data-testid') || '').toLowerCase();
-          const btnClass = typeof btn.className === 'string' ? btn.className.toLowerCase() : '';
-          if (/(?:voice|dictat|microphone|audio-record|speech|record-audio)/i.test(`${btnTestId} ${btnClass}`)) {
-            return;
-          }
-          const label = (
-            btn.getAttribute?.('aria-label') ||
-            btn.getAttribute?.('title') ||
-            btn.textContent ||
-            ''
-          ).trim();
-          if (/(?:voice|dictat|recording|microphone|语音|录音|听写|麦克风)/i.test(label)) {
-            return;
-          }
-          if (
-            /^(?:Stop generating|Stop|Cancel generation|Cancel\s*[（(][^）)]+[）)]|停止生成|停止|中断|取消\s*[（(][^）)]+[）)])$/i.test(
-              label
-            ) ||
-            (isSubpane && /^(?:Stop subagent|停止子智能体)$/i.test(label))
-          ) {
-            hasForegroundTurn = true;
-          }
-        });
-      }
-      if (!hasForegroundTurn && isSubpane) {
-        const viewButtons = options?.buttons ?? view.querySelectorAll('button, [role="button"]');
-        if (viewButtons && typeof viewButtons.forEach === 'function') {
-          viewButtons.forEach((btn) => {
-            const label = (
-              btn.getAttribute?.('aria-label') ||
-              btn.getAttribute?.('title') ||
-              btn.textContent ||
-              ''
-            ).trim();
-            if (/^(?:Stop subagent|停止子智能体)$/i.test(label)) {
-              hasForegroundTurn = true;
-            }
-          });
-        }
-      }
-    }
-
-    const toolStatusNodes = view.querySelectorAll('[data-testid="ephemeral-tool-status"]');
-    let hasApprovalWait = false;
-    let hasEphemeralToolRunning = false;
-    let hasEphemeralThinking = hasSubpaneThinkingMarker;
-    if (toolStatusNodes && typeof toolStatusNodes.forEach === 'function') {
-      toolStatusNodes.forEach((node) => {
-        const statusText = (node.textContent || '').replace(/\s+/g, ' ').trim();
-        if (!statusText) return;
-        if (/(?:Waiting for your approval|等待您的批准)/i.test(statusText)) {
-          hasApprovalWait = true;
-        } else if (/^(?:Thinking\b|Thought\b|Compacting\b|思考|正在思考|思维|压缩)/i.test(statusText)) {
-          hasEphemeralThinking = true;
-        } else {
-          hasEphemeralToolRunning = true;
-        }
-      });
-    }
-
-    // 注意：status-task-running 为后台终端任务图标 (>_) 而非前台工具 Spinner，此处仅匹配 status-loading-spinner
-    const taskRunningNodes = view.querySelectorAll('[data-testid="status-loading-spinner"]');
-    const hasTaskSpinner = Boolean(taskRunningNodes && taskRunningNodes.length > 0);
-
-    let hasToolCardShimmer = false;
-    let hasModelThinkingShimmer = false;
-    const shimmerNodes = view.querySelectorAll('.animate-shimmer-text');
-    if (shimmerNodes && typeof shimmerNodes.forEach === 'function') {
-      shimmerNodes.forEach((node) => {
-        const parentTestId = node.closest?.('[data-testid]')?.getAttribute?.('data-testid') || '';
-        if (parentTestId === 'idle-status-text') return;
-        const text = (node.textContent || '').replace(/\s+/g, ' ').trim();
-        if (
-          parentTestId === 'agent-loading' ||
-          /^(?:Thinking\b|Thought\b|Compacting\b|思考|正在思考|思维|压缩)/i.test(text)
-        ) {
-          hasModelThinkingShimmer = true;
-        } else if (text) {
-          hasToolCardShimmer = true;
-        }
-      });
-    }
-
-    // 当前分栏前台模型已停止（无终止/停止按钮）：无论是否存在后台工具或独立子智能体，小圆点一律保持灰色 idle
-    if (!hasForegroundTurn) {
-      return 'idle';
-    }
-
-    if (
-      hasApprovalWait &&
-      !hasModelThinkingShimmer &&
-      !hasEphemeralThinking &&
-      !hasToolCardShimmer &&
-      !hasEphemeralToolRunning
-    ) {
-      return 'idle';
-    }
-
-    // 前台轮次活跃且正在与工具互动（包括同时存在思考文本与工具运行卡片时）：优先显示蓝色呼吸 executing
-    if (hasEphemeralToolRunning || hasToolCardShimmer || hasTaskSpinner) {
-      return 'executing';
-    }
-
-    return 'generating';
+    return resolveActivityPhaseFromDom(view, precomputedSubagentState, options);
   }
 
   resolveStreamingState(view, precomputedSubagentState = null, options = {}) {
@@ -999,6 +859,11 @@ export class AntigravityHudManager {
       this.mutationObserver.disconnect();
       this.mutationObserver = null;
     }
+    if (this.themeObserver) {
+      this.themeObserver.disconnect();
+      this.themeObserver = null;
+    }
+    this.clearComposerTextObservers();
     for (const instance of this.instances.values()) {
       instance.dispose();
     }
@@ -1010,17 +875,17 @@ export class AntigravityHudManager {
 (function attachGlobalHudController() {
   globalThis.__GRAVITYBOX_ATTACH_HUD__ = attachGlobalHudController;
   if (typeof document === 'undefined') return;
-  const boot = globalThis.__GRAVITYBOX_BOOT__;
-  if (boot !== undefined && !globalThis.__GRAVITYBOX_ENGINE_V1__) return;
-  const initialEnabled = boot?.hudEnabled !== false;
-  const initialLang = normalizeHudLocale(boot?.locale || globalThis.__GRAVITYBOX_ENGINE_V1__?.getLanguageMode?.() || 'zh-Hans');
+  const ctx = resolveHudBootContext();
+  if (!ctx.allowed) return;
+  const { boot, bootKey, standalone, initialEnabled, initialLang, runtimeIdSig } = ctx;
   const buildSig = typeof HUD_STYLES_CSS === 'string' && typeof HUD_I18N === 'object'
-    ? `${HUD_STYLES_CSS.length}:${Object.keys(HUD_I18N['zh-Hans'] || {}).length}`
-    : 'runtime';
+    ? `${runtimeIdSig}:${HUD_STYLES_CSS.length}:${Object.keys(HUD_I18N['zh-Hans'] || {}).length}`
+    : runtimeIdSig;
   if (globalThis.__GRAVITYBOX_HUD_V1__?.active) {
     const existingSig = globalThis.__GRAVITYBOX_HUD_V1__.__hudBuildSig;
     if (!existingSig || existingSig === buildSig) {
       if (!existingSig) globalThis.__GRAVITYBOX_HUD_V1__.__hudBuildSig = buildSig;
+      globalThis.__GRAVITYBOX_HUD_V1__.setStandalone?.(standalone, boot);
       globalThis.__GRAVITYBOX_HUD_V1__.setLanguage?.(initialLang);
       globalThis.__GRAVITYBOX_HUD_V1__.setEnabled?.(initialEnabled);
       globalThis.__GRAVITYBOX_HUD_V1__.reconcileMounts?.();
@@ -1030,7 +895,6 @@ export class AntigravityHudManager {
       globalThis.__GRAVITYBOX_HUD_V1__.dispose?.();
     } catch {}
   }
-  if (!document.body && boot === undefined) return;
   const manager = new AntigravityHudManager({
     locale: initialLang,
     languageMode: initialLang === 'zh-Hans' ? 'zh' : initialLang,
@@ -1040,6 +904,7 @@ export class AntigravityHudManager {
 
   const hudApi = {
     __hudBuildSig: buildSig,
+    runtimeId: runtimeIdSig,
     get active() {
       return manager.active;
     },
@@ -1053,17 +918,39 @@ export class AntigravityHudManager {
     setLanguage: (mode) => manager.setLanguage(mode),
     setEnabled: (enabled) => manager.setEnabled(enabled),
     setRouteExcluded: (excluded) => manager.setRouteExcluded(excluded),
+    setStandalone: () => false,
+    isStandalone: () => false,
     computeUpwardPopoverPosition:
       typeof computeUpwardPopoverPosition === 'function'
         ? computeUpwardPopoverPosition
         : globalThis.__GRAVITYBOX_HUD_POPOVER__?.computeUpwardPopoverPosition,
     dispose: () => {
+      guards.dispose();
       manager.dispose();
-      delete globalThis.__gravityboxUpdateHudMetrics;
-      delete globalThis.__GRAVITYBOX_HUD_V1__;
-      delete globalThis.__GRAVITYBOX_ATTACH_HUD__;
+      if (globalThis.__GRAVITYBOX_HUD_V1__ === hudApi) {
+        delete globalThis.__gravityboxUpdateHudMetrics;
+        delete globalThis.__GRAVITYBOX_HUD_V1__;
+      }
+      if (globalThis.__GRAVITYBOX_ATTACH_HUD__ === attachGlobalHudController) {
+        delete globalThis.__GRAVITYBOX_ATTACH_HUD__;
+      }
+      if (bootKey === '__GRAVITYBOX_HUD_BOOT__' && globalThis.__GRAVITYBOX_HUD_BOOT__ === boot) {
+        delete globalThis.__GRAVITYBOX_HUD_BOOT__;
+      }
     },
   };
+  const guards = createHudStandaloneGuards(hudApi, boot);
+  hudApi.setStandalone = (enabled, nextBoot) => {
+    const flag = Boolean(enabled);
+    if (globalThis.__GRAVITYBOX_HUD_BOOT__ && typeof globalThis.__GRAVITYBOX_HUD_BOOT__ === 'object') {
+      globalThis.__GRAVITYBOX_HUD_BOOT__.standalone = flag;
+    }
+    return guards.setStandalone(flag, nextBoot);
+  };
+  hudApi.isStandalone = () => guards.isStandalone();
+  if (standalone) {
+    guards.setStandalone(true, boot);
+  }
 
   globalThis.__GRAVITYBOX_HUD_V1__ = hudApi;
   globalThis.__gravityboxUpdateHudMetrics = (metrics) => manager.dispatchMetrics(metrics);

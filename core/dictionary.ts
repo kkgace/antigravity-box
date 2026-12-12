@@ -1,15 +1,14 @@
-// Ported from Enzoo404/gravitybox (MIT License) v1.1.2 — https://github.com/Enzoo404/gravitybox
-// Windows adaptation: AntigravityBox project.
 import {withProcessLease} from './process-lock.js';
 import {decodeScopedKey} from './candidates.js';
-import { access, mkdir, readFile, readdir, rename, lstat } from 'node:fs/promises';
-import { watch, type FSWatcher } from 'node:fs';
+import { access, mkdir, open, readFile, readdir, lstat } from 'node:fs/promises';
+import { watch, type FSWatcher, type Stats } from 'node:fs';
 import { join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { atomicJson } from './files.js';
 import { SUPPORTED_BUNDLES, normalizeText as normalize } from './bundle.js';
 import { bt, getActiveLocale } from './i18n.js';
+import { atomicRenameWithRetry, isOwnedByCurrentUser, safeOpenFlagsNoFollow } from './platform/index.js';
 
 export type DeclarativeTemplateRule = {
   key: string;
@@ -25,7 +24,7 @@ export type Dictionary = {
   templateRules?: DeclarativeTemplateRule[];
 };
 export type LayerCounts = { builtin:number; incremental:number; personal:number };
-export function sourceCategory(source:string):keyof LayerCounts { return source.endsWith('个人覆盖.json') ? 'personal' : source.includes('增量补全') ? 'incremental' : (source.startsWith('内置') || source.startsWith('Built-in') || source.startsWith(bt('dictionary.source.builtin'))) ? 'builtin' : 'personal'; }
+export function sourceCategory(source:string):keyof LayerCounts { return source.endsWith('个人覆盖.json') ? 'personal' : source.includes('增量补全') ? 'incremental' : (source.startsWith('内置') || source.startsWith('Built-in') || source.startsWith('远端') || source.startsWith('Remote') || source.startsWith(bt('dictionary.source.builtin')) || source.startsWith(bt('dictionary.source.remote'))) ? 'builtin' : 'personal'; }
 export type LayeredDictionary = {
   dictionary: Dictionary;
   /** 被更高层覆盖的词条，供覆盖率报告与发布门禁核对，不静默吞掉 */
@@ -112,7 +111,7 @@ async function migrateLegacyLocked(userDir:string, options:{supportedVersions?:I
         const targetBackup = exists
           ? join(userDir, `${file}.migrated.${Date.now()}-${randomUUID().slice(0, 8)}`)
           : defaultBackup;
-        await rename(join(userDir, file), targetBackup);
+        await atomicRenameWithRetry(join(userDir, file), targetBackup);
       } catch {}
     }
   } catch {}
@@ -207,52 +206,57 @@ export async function removeIncrementalEntries(userDir: string, keys: string[], 
     if (typeof key !== 'string' || !key.trim()) throw new Error(bt('dictionary.err.remove_empty_key'));
     return normalize(key);
   }))];
-  const file = incrementalDictionaryPath(userDir);
-  const current = await readIncremental(userDir);
-  if (options.expectedDigest !== undefined) {
-    const currentDigest = current?.digest ?? textDigest('');
-    if (options.expectedDigest !== currentDigest) throw new Error(bt('dictionary.err.incremental_modified'));
-  }
-  const entries: Record<string, string> = current ? { ...current.entries } : (Object.create(null) as Record<string, string>);
-  const removed: string[] = [];
-  const missing: string[] = [];
-  const removedEntries: Record<string, string> = Object.create(null);
-  for (const key of targets) {
-    if (!Object.hasOwn(entries, key)) { missing.push(key); continue; }
-    removedEntries[key] = entries[key]!;
-    delete entries[key];
-    removed.push(key);
-  }
-  const digest = textDigest(serialized(entries));
-  const write = !options.dryRun && removed.length > 0;
-  if (write && options.snapshotPath) {
-    const snapshot: IncrementalSnapshot = { schema: 1, at: new Date().toISOString(), ...(options.batchId ? { batchId: options.batchId } : {}), file, removed: removedEntries };
-    await atomicJson(options.snapshotPath, snapshot);
-  }
-  if (write) {
-    await atomicJson(file, sortedEntries(entries));
-    const writtenRaw = await readFile(file, 'utf8');
-    let checkBack: Record<string, string>;
-    try {
-      checkBack = validateEntries(JSON.parse(writtenRaw), bt('dictionary.label.incremental_write_check'));
-    } catch (error) {
-      throw new Error(bt('dictionary.err.write_check_failed', { error: (error as Error).message }));
+  const execute = async (): Promise<IncrementalRemoval> => {
+    const file = incrementalDictionaryPath(userDir);
+    const current = await readIncremental(userDir);
+    if (options.expectedDigest !== undefined) {
+      const currentDigest = current?.digest ?? textDigest('');
+      if (options.expectedDigest !== currentDigest) throw new Error(bt('dictionary.err.incremental_modified'));
     }
-    if (Object.keys(checkBack).length !== Object.keys(entries).length || textDigest(writtenRaw) !== digest) {
-      throw new Error(bt('dictionary.err.write_mismatch'));
+    const entries: Record<string, string> = current ? { ...current.entries } : (Object.create(null) as Record<string, string>);
+    const removed: string[] = [];
+    const missing: string[] = [];
+    const removedEntries: Record<string, string> = Object.create(null);
+    for (const key of targets) {
+      if (!Object.hasOwn(entries, key)) { missing.push(key); continue; }
+      removedEntries[key] = entries[key]!;
+      delete entries[key];
+      removed.push(key);
     }
-    for (const key of removed) if (Object.hasOwn(checkBack, key)) throw new Error(bt('dictionary.err.still_present', { key }));
-  }
-  return {
-    ok: true,
-    file,
-    removed,
-    missing,
-    remaining: Object.keys(entries).length,
-    digest,
-    dryRun: !!options.dryRun,
-    ...(write && options.snapshotPath ? { snapshot: { path: options.snapshotPath, ...(options.batchId ? { batchId: options.batchId } : {}) } } : {}),
+    const digest = textDigest(serialized(entries));
+    const write = !options.dryRun && removed.length > 0;
+    if (write && options.snapshotPath) {
+      const snapshot: IncrementalSnapshot = { schema: 1, at: new Date().toISOString(), ...(options.batchId ? { batchId: options.batchId } : {}), file, removed: removedEntries };
+      await atomicJson(options.snapshotPath, snapshot);
+    }
+    if (write) {
+      await atomicJson(file, sortedEntries(entries));
+      const writtenRaw = await readFile(file, 'utf8');
+      let checkBack: Record<string, string>;
+      try {
+        checkBack = validateEntries(JSON.parse(writtenRaw), bt('dictionary.label.incremental_write_check'));
+      } catch (error) {
+        throw new Error(bt('dictionary.err.write_check_failed', { error: (error as Error).message }));
+      }
+      if (Object.keys(checkBack).length !== Object.keys(entries).length || textDigest(writtenRaw) !== digest) {
+        throw new Error(bt('dictionary.err.write_mismatch'));
+      }
+      for (const key of removed) if (Object.hasOwn(checkBack, key)) throw new Error(bt('dictionary.err.still_present', { key }));
+    }
+    return {
+      ok: true,
+      file,
+      removed,
+      missing,
+      remaining: Object.keys(entries).length,
+      digest,
+      dryRun: !!options.dryRun,
+      ...(write && options.snapshotPath ? { snapshot: { path: options.snapshotPath, ...(options.batchId ? { batchId: options.batchId } : {}) } } : {}),
+    };
   };
+  const dirExists = await lstat(userDir).then(st => st.isDirectory()).catch(() => false);
+  if (!dirExists) return execute();
+  return withProcessLease(join(userDir, 'incremental-write.lock'), execute);
 }
 
 /** 按补译批次删除：批次 = 一组 key + 可选批次标识，等价于带 batchId 的 removeIncrementalEntries。 */
@@ -279,24 +283,27 @@ export async function restoreIncrementalSnapshot(
     throw new Error(bt('dictionary.err.undo_invalid', { error: (error as Error).message }));
   }
   const incoming = validateEntries(snapshot.removed, bt('dictionary.label.undo_snapshot'));
-  const current = await readIncremental(userDir);
-  const entries: Record<string, string> = current ? { ...current.entries } : (Object.create(null) as Record<string, string>);
-  const restored: string[] = [];
-  const skipped: string[] = [];
-  for (const [key, value] of Object.entries(incoming)) {
-    if (Object.hasOwn(entries, key) && entries[key] !== value && options.overwriteExisting === false) { skipped.push(key); continue; }
-    entries[key] = value;
-    restored.push(key);
-  }
-  if (restored.length) {
-    await atomicJson(incrementalDictionaryPath(userDir), sortedEntries(entries));
-    const writtenRaw = await readFile(incrementalDictionaryPath(userDir), 'utf8');
-    const checkBack = validateEntries(JSON.parse(writtenRaw), bt('dictionary.label.undo_check'));
-    if (Object.keys(checkBack).length !== Object.keys(entries).length || textDigest(writtenRaw) !== textDigest(serialized(entries))) {
-      throw new Error(bt('dictionary.err.undo_write_mismatch'));
+  await mkdir(userDir, { recursive: true, mode: 0o700 });
+  return withProcessLease(join(userDir, 'incremental-write.lock'), async () => {
+    const current = await readIncremental(userDir);
+    const entries: Record<string, string> = current ? { ...current.entries } : (Object.create(null) as Record<string, string>);
+    const restored: string[] = [];
+    const skipped: string[] = [];
+    for (const [key, value] of Object.entries(incoming)) {
+      if (Object.hasOwn(entries, key) && entries[key] !== value && options.overwriteExisting === false) { skipped.push(key); continue; }
+      entries[key] = value;
+      restored.push(key);
     }
-  }
-  return { restored: restored.sort(), skipped: skipped.sort(), remaining: Object.keys(entries).length };
+    if (restored.length) {
+      await atomicJson(incrementalDictionaryPath(userDir), sortedEntries(entries));
+      const writtenRaw = await readFile(incrementalDictionaryPath(userDir), 'utf8');
+      const checkBack = validateEntries(JSON.parse(writtenRaw), bt('dictionary.label.undo_check'));
+      if (Object.keys(checkBack).length !== Object.keys(entries).length || textDigest(writtenRaw) !== textDigest(serialized(entries))) {
+        throw new Error(bt('dictionary.err.undo_write_mismatch'));
+      }
+    }
+    return { restored: restored.sort(), skipped: skipped.sort(), remaining: Object.keys(entries).length };
+  });
 }
 
 /**
@@ -359,33 +366,58 @@ function isRepeatableBraceQuantifier(tail: string): boolean {
 }
 
 export function hasNestedQuantifiedGroup(pattern: string): boolean {
-  const groupHasQuantifier: boolean[] = [];
+  const groupState: Array<{ quantified: boolean; alternated: boolean }> = [];
   let inCharClass = false;
   for (let i = 0; i < pattern.length; i++) {
     const ch = pattern[i]!;
-    if (ch === '\\') { i++; continue; }
+    if (ch === '\\') {
+      const escaped = pattern[i + 1] ?? '';
+      if (!inCharClass) {
+        if ((escaped >= '1' && escaped <= '9') || (escaped === 'k' && pattern[i + 2] === '<')) {
+          return true;
+        }
+      }
+      i++;
+      continue;
+    }
     if (ch === '[') { inCharClass = true; continue; }
     if (ch === ']' && inCharClass) { inCharClass = false; continue; }
     if (inCharClass) continue;
     if (ch === '(') {
-      groupHasQuantifier.push(false);
+      if (
+        pattern[i + 1] === '?' &&
+        (pattern[i + 2] === '=' ||
+          pattern[i + 2] === '!' ||
+          (pattern[i + 2] === '<' && (pattern[i + 3] === '=' || pattern[i + 3] === '!')))
+      ) {
+        return true;
+      }
+      groupState.push({ quantified: false, alternated: false });
+    } else if (ch === '|') {
+      if (groupState.length > 0) {
+        groupState[groupState.length - 1]!.alternated = true;
+      }
     } else if (ch === ')') {
-      const innerQuantified = groupHasQuantifier.pop() ?? false;
+      const state = groupState.pop() ?? { quantified: false, alternated: false };
       const next = pattern[i + 1] ?? '';
       const outerRepeats =
         next === '+' ||
         next === '*' ||
         (next === '{' && isRepeatableBraceQuantifier(pattern.slice(i + 1)));
       const outerOptional = next === '?';
-      if (innerQuantified && (outerRepeats || outerOptional)) return true;
-      if ((innerQuantified || outerRepeats) && groupHasQuantifier.length > 0) {
-        groupHasQuantifier[groupHasQuantifier.length - 1] = true;
+      if (state.quantified && (outerRepeats || outerOptional)) return true;
+      if (state.alternated && outerRepeats) return true;
+      if ((state.quantified || outerRepeats) && groupState.length > 0) {
+        groupState[groupState.length - 1]!.quantified = true;
+      }
+      if (state.alternated && groupState.length > 0) {
+        groupState[groupState.length - 1]!.alternated = true;
       }
     } else if (
       (ch === '+' || ch === '*' || (ch === '{' && isRepeatableBraceQuantifier(pattern.slice(i))))
-      && groupHasQuantifier.length > 0
+      && groupState.length > 0
     ) {
-      groupHasQuantifier[groupHasQuantifier.length - 1] = true;
+      groupState[groupState.length - 1]!.quantified = true;
     }
   }
   return false;
@@ -408,6 +440,7 @@ export function validateTemplateRules(data: unknown): DeclarativeTemplateRule[] 
     if (!key || key.length > 240 || !pattern || pattern.length > 320 || !pattern.startsWith('^') || !replacement || replacement.length > 400) continue;
     if (!/^[iu]*$/.test(flags)) continue;
     if (hasNestedQuantifiedGroup(pattern) || /(\([^)]*[+*][^)]*\))[+*?]/.test(pattern)) continue;
+    if (!/\{\d+\}/.test(key) && candidate.inlineOnly !== true && /\{\d+\}/.test(replacement)) continue;
     try {
       new RegExp(pattern, flags);
       out.push({
@@ -445,9 +478,9 @@ export function dictionaryFromEntries(entries: Record<string, string>, templateR
  */
 const TEMPLATE_RULES_FILE = 'template-rules.json';
 const MAX_LAYER_FILE_CACHE_ENTRIES = 32;
-const layerFileCache = new Map<string, { mtimeMs: number; size: number; validated: Record<string, string> }>();
+const layerFileCache = new Map<string, { mtimeMs: number; size: number; ino: number; dev: number; validated: Record<string, string> }>();
 
-function setLayerFileCacheEntry(filePath: string, entry: { mtimeMs: number; size: number; validated: Record<string, string> }): void {
+function setLayerFileCacheEntry(filePath: string, entry: { mtimeMs: number; size: number; ino: number; dev: number; validated: Record<string, string> }): void {
   layerFileCache.delete(filePath);
   if (layerFileCache.size >= MAX_LAYER_FILE_CACHE_ENTRIES) {
     const oldest = layerFileCache.keys().next().value;
@@ -456,7 +489,39 @@ function setLayerFileCacheEntry(filePath: string, entry: { mtimeMs: number; size
   layerFileCache.set(filePath, entry);
 }
 
-export async function loadDictionaryLayers(baseDir: string, userDir?: string,targetVersion?:string): Promise<LayeredDictionary> {
+async function readSafeDictionaryFile(
+  filePath: string,
+  file: string,
+  maxBytes: number,
+  checkOwner: boolean,
+): Promise<{ content: string; stat: Stats }> {
+  const st = await lstat(filePath);
+  if (st.isSymbolicLink() || !st.isFile() || (checkOwner && !isOwnedByCurrentUser(st))) {
+    throw new Error(bt('files.refuse_non_user_file'));
+  }
+  if (st.size > maxBytes) {
+    throw new Error(bt('dictionary.err.size_limit', { file }));
+  }
+  const fh = await open(filePath, safeOpenFlagsNoFollow());
+  try {
+    const fst = await fh.stat();
+    if (!fst.isFile() || fst.dev !== st.dev || fst.ino !== st.ino || (checkOwner && !isOwnedByCurrentUser(fst))) {
+      throw new Error(bt('files.refuse_non_user_file'));
+    }
+    if (fst.size > maxBytes) {
+      throw new Error(bt('dictionary.err.size_limit', { file }));
+    }
+    const content = await fh.readFile('utf8');
+    if (content.length > maxBytes || Buffer.byteLength(content, 'utf8') > maxBytes) {
+      throw new Error(bt('dictionary.err.size_limit', { file }));
+    }
+    return { content, stat: fst };
+  } finally {
+    await fh.close();
+  }
+}
+
+export async function loadDictionaryLayers(baseDir: string, userDir?: string,targetVersion?:string,remoteLayer?:Record<string,string>): Promise<LayeredDictionary> {
   const entries: Record<string, string> = Object.create(null);
   const templateRuleByKey = new Map<string, DeclarativeTemplateRule>();
   const owner = new Map<string, { file: string; dir: string }>();
@@ -465,11 +530,12 @@ export async function loadDictionaryLayers(baseDir: string, userDir?: string,tar
   const personalGlobals=new Set<string>();
   const sources: Record<string, string> = Object.create(null);
   for (const dir of userDir ? [baseDir, userDir] : [baseDir]) {
+    const checkOwner = Boolean(userDir && dir === userDir);
     const names = (await readdir(dir)).filter(name => name.endsWith('.json')).sort(compareLayers);
     for (const file of names) {
       if (file.toLowerCase() === TEMPLATE_RULES_FILE) {
-        const ruleContent = await readFile(join(dir, file), 'utf8');
-        if (ruleContent.length > 512_000) throw new Error(bt('dictionary.err.size_limit', { file }));
+        const rulePath = join(dir, file);
+        const { content: ruleContent } = await readSafeDictionaryFile(rulePath, file, 512_000, checkOwner);
         let ruleData: unknown;
         try { ruleData = JSON.parse(ruleContent); } catch { throw new Error(bt('dictionary.err.invalid_json', { file })); }
         for (const rule of validateTemplateRules(ruleData)) {
@@ -483,14 +549,19 @@ export async function loadDictionaryLayers(baseDir: string, userDir?: string,tar
       if(targetVersion&&version&&compareLayers(version+'.json',targetVersion+'.json')>0)continue;
       const filePath = join(dir, file);
       const st = await lstat(filePath);
+      if (st.isSymbolicLink() || !st.isFile() || (checkOwner && !isOwnedByCurrentUser(st))) {
+        throw new Error(bt('files.refuse_non_user_file'));
+      }
+      if (st.size > 2_000_000) {
+        throw new Error(bt('dictionary.err.size_limit', { file }));
+      }
       const cached = layerFileCache.get(filePath);
       let validated: Record<string, string>;
-      if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+      if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size && cached.ino === st.ino && cached.dev === st.dev) {
         setLayerFileCacheEntry(filePath, cached);
         validated = cached.validated;
       } else {
-        const content = await readFile(filePath, 'utf8');
-        if (content.length > 2_000_000) throw new Error(bt('dictionary.err.size_limit', { file }));
+        const { content, stat: fst } = await readSafeDictionaryFile(filePath, file, 2_000_000, checkOwner);
         let data: unknown;
         try { data = JSON.parse(content); } catch { throw new Error(bt('dictionary.err.invalid_json', { file })); }
         validated = validateEntries(data, file);
@@ -502,7 +573,7 @@ export async function loadDictionaryLayers(baseDir: string, userDir?: string,tar
           if (seen.has(key)) throw new Error(bt('dictionary.err.duplicate_json_key', { file }));
           seen.add(key);
         }
-        setLayerFileCacheEntry(filePath, { mtimeMs: st.mtimeMs, size: st.size, validated });
+        setLayerFileCacheEntry(filePath, { mtimeMs: fst.mtimeMs, size: fst.size, ino: fst.ino, dev: fst.dev, validated });
       }
       if(dir===userDir&&file==='个人覆盖.json')for(const key of Object.keys(validated))if(!decodeScopedKey(key))personalGlobals.add(key.toLowerCase());
       for (const [key, value] of Object.entries(validated)) {
@@ -515,6 +586,21 @@ export async function loadDictionaryLayers(baseDir: string, userDir?: string,tar
         owner.set(key, { file, dir });
       }
       files.push(file);
+    }
+    if (dir === baseDir && remoteLayer && Object.keys(remoteLayer).length > 0) {
+      const validatedRemote = validateEntries(remoteLayer, 'remote-base.json');
+      const remoteFile = 'remote-base.json';
+      const remoteLabel = bt('dictionary.source.remote');
+      for (const [key, value] of Object.entries(validatedRemote)) {
+        const previous = owner.get(key);
+        if (previous && (previous.file !== remoteFile || previous.dir !== 'remote') && entries[key] !== value) {
+          overrode.push({ key, from: previous.file, to: remoteFile });
+        }
+        sources[key] = `${remoteLabel} · ${remoteFile}`;
+        entries[key] = value;
+        owner.set(key, { file: remoteFile, dir: 'remote' });
+      }
+      files.push(remoteFile);
     }
   }
   for(const key of Object.keys(entries)){const context=decodeScopedKey(key);if(context&&personalGlobals.has(context.key.toLowerCase())&&!sources[key]?.endsWith('个人覆盖.json')){delete entries[key];delete sources[key];}}
@@ -566,20 +652,29 @@ export class DictionaryStore extends EventEmitter {
    */
   async selectVersion(version:string):Promise<Dictionary>{
     const next=version==='fixture'?undefined:(version.match(/^(\d+\.\d+\.\d+)/)?.[1]??undefined);
-    if(next===this.targetVersion){
-      if(!this.current)throw new Error(bt('dictionary.err.not_ready'));
+    const run=this.chain.then(async ():Promise<Dictionary>=>{
+      if(next===this.targetVersion){
+        if(!this.current)throw new Error(bt('dictionary.err.not_ready'));
+        return this.current;
+      }
+      if(this.deferred){
+        this.targetVersion=next;
+        if(!this.current)throw new Error(bt('dictionary.err.not_ready'));
+        return this.current;
+      }
+      const previous=this.targetVersion;
+      this.targetVersion=next;
+      await this.reloadInternal();
+      if(this.lastError){
+        /* 回滚到上一次成功的目标版本；失败由抛出的错误显式暴露，current/layerCounts 保持上一份有效值。 */
+        this.targetVersion=previous;
+        throw new Error(bt('dictionary.err.load_version_failed', { version, error: this.lastError }));
+      }
+      if(!this.current){this.targetVersion=previous;throw new Error(bt('dictionary.err.not_ready'));}
       return this.current;
-    }
-    const previous=this.targetVersion;
-    this.targetVersion=next;
-    await this.reload();
-    if(this.lastError){
-      /* 回滚到上一次成功的目标版本；失败由抛出的错误显式暴露，current/layerCounts 保持上一份有效值。 */
-      this.targetVersion=previous;
-      throw new Error(bt('dictionary.err.load_version_failed', { version, error: this.lastError }));
-    }
-    if(!this.current){this.targetVersion=previous;throw new Error(bt('dictionary.err.not_ready'));}
-    return this.current;
+    });
+    this.chain=run.then(()=>undefined,()=>undefined);
+    return run;
   }
   /**
    * 不抛错的版本切换：显式返回 ok:false + error，同时给出仍可用的上一份有效词典。
@@ -604,17 +699,121 @@ export class DictionaryStore extends EventEmitter {
   }
   private chain: Promise<void> = Promise.resolve();
   private sourceLocale = getActiveLocale();
+  private started = false;
+  private deferred = false;
+  private deferredFallbackLoader?: () => Promise<Dictionary | undefined>;
+  private remoteLayer?: Record<string, string>;
   constructor(baseDir: string, readonly userDir?: string) { super(); this.baseDir = baseDir; }
-  async setBaseDir(nextBaseDir: string): Promise<void> {
-    const activeLocale = getActiveLocale();
-    if (nextBaseDir === this.baseDir && activeLocale === this.sourceLocale) return;
-    this.baseDir = nextBaseDir;
-    this.sourceLocale = activeLocale;
-    await this.reload();
+  get isLoaded(): boolean { return this.started && !this.deferred; }
+  setInitialRemoteLayer(entries: Record<string, string> | null | undefined): void {
+    this.remoteLayer = entries && Object.keys(entries).length > 0 ? { ...entries } : undefined;
+  }
+  async setRemoteLayer(entries: Record<string, string> | null | undefined): Promise<void> {
+    const run = this.chain.then(async (): Promise<void> => {
+      const prevRemoteLayer = this.remoteLayer;
+      this.remoteLayer = entries && Object.keys(entries).length > 0 ? { ...entries } : undefined;
+      if (this.deferred) return;
+      await this.reloadInternal();
+      if (this.lastError) {
+        const errorMessage = this.lastError;
+        this.remoteLayer = prevRemoteLayer;
+        await this.reloadInternal();
+        throw new Error(bt('dictionary.err.reload_failed', { error: errorMessage }));
+      }
+    });
+    this.chain = run.then(() => undefined, () => undefined);
+    return run;
+  }
+  private setupWatchers(): void {
+    for (const watcher of this.watchers) {
+      try { watcher.close(); } catch {}
+    }
+    this.watchers = [];
+    if (this.closed) return;
+    for (const dir of (this.userDir ? [this.baseDir, this.userDir] : [this.baseDir])) {
+      const watcher = watch(dir, () => {
+        clearTimeout(this.timer);
+        this.timer = setTimeout(() => void this.reload(), 150);
+      });
+      watcher.on('error', () => this.emit('invalid', bt('dictionary.err.watcher_failed')));
+      this.watchers.push(watcher);
+    }
+  }
+  async setBaseDir(nextBaseDir: string, remoteLayer?: Record<string, string> | null): Promise<void> {
+    const run = this.chain.then(async (): Promise<void> => {
+      const activeLocale = getActiveLocale();
+      const dirChanged = nextBaseDir !== this.baseDir;
+      const remoteChanged = remoteLayer !== undefined;
+      if (!dirChanged && !remoteChanged && activeLocale === this.sourceLocale) return;
+      this.baseDir = nextBaseDir;
+      this.sourceLocale = activeLocale;
+      if (remoteLayer !== undefined) {
+        this.remoteLayer = remoteLayer && Object.keys(remoteLayer).length > 0 ? { ...remoteLayer } : undefined;
+      }
+      if (dirChanged && this.started && !this.deferred && !this.closed) {
+        this.setupWatchers();
+      }
+      if (this.deferred) return;
+      await this.reloadInternal();
+    });
+    this.chain = run.then(() => undefined, () => undefined);
+    return run;
+  }
+  /**
+   * 惰性空占位启动（用于关闭汉化 / 英文模式冷启动）：
+   * 零磁盘词典解析、零用户目录迁移、零 fs.watch 句柄与二次重载，直到首次真正需要词典时再调用 ensureLoaded()。
+   */
+  startDeferred(fallbackLoader?: () => Promise<Dictionary | undefined>): Dictionary {
+    const empty = dictionaryFromEntries({});
+    this.current = empty;
+    this.deferred = true;
+    this.started = true;
+    this.deferredFallbackLoader = fallbackLoader;
+    this.lastError = undefined;
+    this.acceptLayers({ dictionary: empty, overrode: [], files: [], sources: Object.create(null) });
+    return empty;
+  }
+  async ensureLoaded(fallback?: Dictionary): Promise<Dictionary> {
+    const run = this.chain.then(async (): Promise<Dictionary> => {
+      if (!this.deferred && this.current) return this.current;
+      const resolvedFallback = fallback ?? (await this.deferredFallbackLoader?.().catch(() => undefined));
+      this.deferred = false;
+      this.deferredFallbackLoader = undefined;
+      await this.startInternal(resolvedFallback);
+      return this.current!;
+    });
+    this.chain = run.then(() => undefined, () => undefined);
+    return run;
   }
   async start(fallback?: Dictionary) {
+    this.deferred = false;
+    this.deferredFallbackLoader = undefined;
+    await this.startInternal(fallback);
+  }
+  private async computeWatchedDirsSignature(): Promise<string> {
+    const dirs = this.userDir ? [this.baseDir, this.userDir] : [this.baseDir];
+    const parts: string[] = [];
+    for (const dir of dirs) {
+      try {
+        const names = (await readdir(dir)).filter((n) => n.endsWith('.json')).sort();
+        for (const name of names) {
+          try {
+            const st = await lstat(join(dir, name));
+            parts.push(`${dir}/${name}:${st.size}:${Math.trunc(st.mtimeMs)}`);
+          } catch {
+            parts.push(`${dir}/${name}:err`);
+          }
+        }
+      } catch {
+        parts.push(`${dir}:missing`);
+      }
+    }
+    return parts.join('|');
+  }
+  private async startInternal(fallback?: Dictionary) {
     if (this.userDir) await migrateLegacyIncrementalDictionaries(this.userDir);
-    try { const layered=await loadDictionaryLayers(this.baseDir,this.userDir,this.targetVersion); this.current=layered.dictionary; this.acceptLayers(layered); }
+    const startupSigBefore = await this.computeWatchedDirsSignature();
+    try { const layered=await loadDictionaryLayers(this.baseDir,this.userDir,this.targetVersion,this.remoteLayer); this.current=layered.dictionary; this.acceptLayers(layered); }
     catch (error) {
       if (!fallback) throw error;
       const validRules = fallback.templateRules ? validateTemplateRules(fallback.templateRules) : undefined;
@@ -627,41 +826,54 @@ export class DictionaryStore extends EventEmitter {
       for (const k of Object.keys(this.current.entries)) fakeSources[k] = bt('dictionary.source.cache_entry');
       this.acceptLayers({ dictionary: this.current, overrode: [], files: [bt('dictionary.source.cache_file')], sources: fakeSources });
     }
-    for (const dir of (this.userDir ? [this.baseDir, this.userDir] : [this.baseDir])) {
-      const watcher = watch(dir, () => {
-        clearTimeout(this.timer);
-        this.timer = setTimeout(() => void this.reload(), 150);
-      });
-      watcher.on('error', () => this.emit('invalid', bt('dictionary.err.watcher_failed')));
-      this.watchers.push(watcher);
+    this.started = true;
+    this.setupWatchers();
+    // Reconcile once after registering native watchers, but skip full JSON re-parse when
+    // watched .json files have identical (size, mtimeMs) fingerprints (avoids +20–28 MB V8 heap churn).
+    this.timer = setTimeout(() => {
+      void (async () => {
+        if (this.closed) return;
+        const sigAfter = await this.computeWatchedDirsSignature();
+        if (sigAfter === startupSigBefore && !this.lastError) return;
+        await this.reload();
+      })();
+    }, 150);
+  }
+  private async reloadInternal(): Promise<void> {
+    if (this.closed) return;
+    if (this.deferred) {
+      const resolvedFallback = await this.deferredFallbackLoader?.().catch(() => undefined);
+      this.deferred = false;
+      this.deferredFallbackLoader = undefined;
+      await this.startInternal(resolvedFallback);
+      if (!this.closed && this.current) this.emit('updated', this.current);
+      return;
     }
-    // Reconcile once after registering native watchers. macOS can coalesce the first rename
-    // into directory-creation events before a fresh FSEvents watch is fully active.
-    this.timer = setTimeout(() => void this.reload(), 150);
+    try {
+      const layered = await loadDictionaryLayers(this.baseDir, this.userDir, this.targetVersion, this.remoteLayer);
+      const next = layered.dictionary;
+      if (!this.closed) this.acceptLayers(layered);
+      if (!this.closed && next.version !== this.current?.version) { this.current = next; this.emit('updated', next); }
+      if (!this.closed) { this.lastError = undefined; this.emit('valid'); }
+    } catch (error) {
+      if (!this.closed) { this.lastError = (error as Error).message; this.emit('invalid', this.lastError); }
+    }
   }
   reload(): Promise<void> {
-    this.chain = this.chain.then(async () => {
-      if (this.closed) return;
-      try {
-        const layered = await loadDictionaryLayers(this.baseDir, this.userDir,this.targetVersion); const next=layered.dictionary;
-        if(!this.closed)this.acceptLayers(layered);
-        if (!this.closed && next.version !== this.current?.version) { this.current = next; this.emit('updated', next); }
-        if (!this.closed) { this.lastError = undefined; this.emit('valid'); }
-      } catch (error) { if (!this.closed) { this.lastError = (error as Error).message; this.emit('invalid', this.lastError); } }
-    });
+    this.chain = this.chain.then(() => this.reloadInternal());
     return this.chain;
   }
   close() { this.closed = true; clearTimeout(this.timer); for (const watcher of this.watchers) watcher.close(); }
 }
 
-/* ---- AntigravityBox 扩展:个人覆盖层(个人覆盖.json)的读写 API ----
- * 渲染层「个人词典」编辑器经 IPC 调用;写入后 DictionaryStore 的 fs.watch
- * 会在 ~150ms 内自动重载,HUD 注入随即生效,无需重启。 */
+/* ---- AntigravityBox 扩展：个人覆盖层（个人覆盖.json）的读写 API ----
+ * 渲染层「个人词典」编辑器经 IPC 调用；写入后 DictionaryStore 的 fs.watch
+ * 会在 ~150ms 内自动重载，HUD 注入随即生效，无需重启。 */
 
 export const PERSONAL_DICTIONARY_FILE = '个人覆盖.json';
 export const personalDictionaryPath = (userDir: string) => join(userDir, PERSONAL_DICTIONARY_FILE);
 
-/** 读取个人覆盖层(文件缺失返回空对象;损坏时抛错,由 UI 层提示)。 */
+/** 读取个人覆盖层（文件缺失返回空对象；损坏时抛错，由 UI 层提示）。 */
 export async function readPersonalDictionary(userDir: string): Promise<Record<string, string>> {
   const file = personalDictionaryPath(userDir);
   let raw: string;
@@ -675,7 +887,7 @@ export async function readPersonalDictionary(userDir: string): Promise<Record<st
   return validateEntries(JSON.parse(raw), PERSONAL_DICTIONARY_FILE);
 }
 
-/** 校验并合并写入个人覆盖层(upsert 单条或整表替换)。写入前整表校验,防止一条坏键毁掉整层。 */
+/** 校验并合并写入个人覆盖层（upsert 单条或整表替换）。写入前整表校验，防止一条坏键毁掉整层。 */
 export async function writePersonalDictionary(
   userDir: string,
   entries: Record<string, string>,
@@ -686,7 +898,7 @@ export async function writePersonalDictionary(
   return { count: Object.keys(validated).length };
 }
 
-/** 用 normalizeText 规整用户输入的词条键(与三层词典加载时的键归一完全一致)。 */
+/** 用 normalizeText 规整用户输入的词条键（与三层词典加载时的键归一完全一致）。 */
 export function normalizeDictionaryKey(key: string): string {
   return normalize(key);
 }

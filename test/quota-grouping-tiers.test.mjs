@@ -4,11 +4,16 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AccountsManager } from '../dist/core/accounts.js';
+import { buildLiveProbeResultFromRpc } from '../dist/core/account-probe.js';
 import {
+  accountCredentialReadiness,
   buildAccountQuotaOverview,
   computeAccountRemaining,
   resolveEffectiveMonitoredModel,
+  subscriptionTierRank,
 } from '../dist/core/account-quota.js';
+import { normalizeCatalogTierLabel } from '../dist/core/pricing.js';
+import { resolveUnsavedLiveSubscriptionTier } from '../dist/core/ipc/dashboard-aggregate.js';
 import {
   projectAccountForIpcNormalized,
   projectQuotaContract,
@@ -65,79 +70,48 @@ test('normalizeCloudModels 与 normalizeLiveModels 正确提取 quotaBucketName 
   assert.equal(liveModels[0]?.quota_bucket_name, 'Gemini Models');
 });
 
-test('Ultra 账号：Argon/Carbon 与 Orchestrator 归并入 Gemini 共享池，不触发 :retrieveUserQuota 与冗余告警，IPC quotaGroups 仅含核心组，智能切换解析到 Gemini 池', async t => {
+test('Ultra 账号：Argon/Carbon 与 Orchestrator 归并入 Gemini 共享池，零云端探测与冗余告警，IPC quotaGroups 仅含核心组，智能切换解析到 Gemini 池', async t => {
   const { manager, acc } = await createTempManager(t);
   const nowMs = Date.now();
   const reset5h = new Date(nowMs + 4 * 3600 * 1000).toISOString();
   const resetWeekly = new Date(nowMs + 5 * 86400 * 1000).toISOString();
-  const seenUrls = [];
 
-  const cloudFetch = async (url) => {
-    seenUrls.push(String(url));
-    if (String(url).includes('loadCodeAssist')) {
-      return Response.json({ currentTier: { id: 'g1-ultra-tier', name: 'Google AI Ultra' } });
-    }
-    if (String(url).includes('fetchAvailableModels')) {
-      return Response.json({
-        models: {
-          'gemini-2.5-pro': {
-            displayName: 'Gemini 2.5 Pro',
-            quotaBucketName: 'Gemini Models',
-            quotaInfo: { remainingFraction: 0.85, resetTime: reset5h },
-          },
-          'gemini-4-argon': {
-            displayName: 'Gemini 4 Argon',
-            quotaBucketName: 'Gemini Models',
-            quotaInfo: { remainingFraction: 0.85, resetTime: reset5h },
-          },
-          'gemini-4-carbon': {
-            displayName: 'Gemini 4 Carbon',
-            quotaBucketName: 'Gemini Models',
-            quotaInfo: { remainingFraction: 0.85, resetTime: reset5h },
-          },
-          'orchestrator-argon': {
-            displayName: 'Orchestrator (Argon)',
-            quotaBucketName: 'Gemini Models',
-            quotaInfo: { remainingFraction: 0.85, resetTime: reset5h },
-          },
-          'orchestrator-carbon': {
-            displayName: 'Orchestrator (Carbon)',
-            quotaBucketName: 'Gemini Models',
-            quotaInfo: { remainingFraction: 0.85, resetTime: reset5h },
-          },
-          'claude-4-sonnet': {
-            displayName: 'Claude 4 Sonnet',
-            quotaBucketName: 'Claude/GPT Models',
-            quotaInfo: { remainingFraction: 0.9, resetTime: reset5h },
-          },
-        },
-      });
-    }
-    if (String(url).includes('retrieveUserQuotaSummary')) {
-      return Response.json({
-        groups: [
-          {
-            displayName: 'Gemini Models',
-            buckets: [
-              { bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.85, resetTime: reset5h },
-              { bucketId: 'gemini-weekly', window: 'weekly', remainingFraction: 0.70, resetTime: resetWeekly },
-            ],
-          },
-          {
-            displayName: 'Claude/GPT Models',
-            buckets: [
-              { bucketId: 'claude-5h', window: '5h', remainingFraction: 0.90, resetTime: reset5h },
-              { bucketId: 'claude-weekly', window: 'weekly', remainingFraction: 0.80, resetTime: resetWeekly },
-            ],
-          },
+  manager.probeLiveLanguageServer = async () => buildLiveProbeResultFromRpc(
+    {
+      email: acc.email,
+      userTier: { id: 'g1-ultra-tier', name: 'Google AI Ultra' },
+      cascadeModelConfigData: {
+        clientModelConfigs: [
+          { modelId: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro', quotaBucketName: 'Gemini Models', quotaInfo: { remainingFraction: 0.85, resetTime: reset5h } },
+          { modelId: 'gemini-4-argon', label: 'Gemini 4 Argon', quotaBucketName: 'Gemini Models', quotaInfo: { remainingFraction: 0.85, resetTime: reset5h } },
+          { modelId: 'gemini-4-carbon', label: 'Gemini 4 Carbon', quotaBucketName: 'Gemini Models', quotaInfo: { remainingFraction: 0.85, resetTime: reset5h } },
+          { modelId: 'orchestrator-argon', label: 'Orchestrator (Argon)', quotaBucketName: 'Gemini Models', quotaInfo: { remainingFraction: 0.85, resetTime: reset5h } },
+          { modelId: 'orchestrator-carbon', label: 'Orchestrator (Carbon)', quotaBucketName: 'Gemini Models', quotaInfo: { remainingFraction: 0.85, resetTime: reset5h } },
+          { modelId: 'claude-4-sonnet', label: 'Claude 4 Sonnet', quotaBucketName: 'Claude/GPT Models', quotaInfo: { remainingFraction: 0.9, resetTime: reset5h } },
         ],
-      });
-    }
-    throw new Error(`Unexpected URL: ${url}`);
-  };
+      },
+    },
+    {
+      groups: [
+        {
+          displayName: 'Gemini Models',
+          buckets: [
+            { bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.85, resetTime: reset5h },
+            { bucketId: 'gemini-weekly', window: 'weekly', remainingFraction: 0.70, resetTime: resetWeekly },
+          ],
+        },
+        {
+          displayName: 'Claude/GPT Models',
+          buckets: [
+            { bucketId: 'claude-5h', window: '5h', remainingFraction: 0.90, resetTime: reset5h },
+            { bucketId: 'claude-weekly', window: 'weekly', remainingFraction: 0.80, resetTime: resetWeekly },
+          ],
+        },
+      ],
+    },
+  );
 
-  const refreshed = await manager.refreshQuota(acc.id, cloudFetch);
-  assert.equal(seenUrls.some(u => u.includes('retrieveUserQuota') && !u.includes('Summary')), false);
+  const refreshed = await manager.refreshQuota(acc.id, async () => { throw new Error('unexpected cloud call'); });
 
   const overview = manager.getAccountQuotaOverview(refreshed);
   assert.equal(overview.argonStatus.mode, 'unified');
@@ -176,8 +150,8 @@ test('Ultra 账号：Argon/Carbon 与 Orchestrator 归并入 Gemini 共享池，
   assert.equal(ipcAccount.quotaGroups[0].quotaState, 'known');
   assert.deepEqual(ipcAccount.quotaGroups[0].windows.map(w => w.period), ['5h', 'weekly']);
   assert.equal(ipcAccount.quotaGroups[1].key, 'claude');
-  assert.equal(ipcAccount.quotaGroups[1].displayName, 'Claude/GPT');
-  assert.deepEqual(ipcAccount.quotaGroups[1].brands, ['claude', 'gpt']);
+  assert.equal(ipcAccount.quotaGroups[1].displayName, 'Claude');
+  assert.deepEqual(ipcAccount.quotaGroups[1].brands, ['claude']);
   // 原始 stored quota.quota_groups 保持完整兼容
   assert.equal(Array.isArray(ipcAccount.quota.quota_groups), true);
   assert.equal(ipcAccount.quota.quota_groups.length, 2);
@@ -189,48 +163,28 @@ test('Pro 账号：独立 Gemini 4 Argon 每周组保留为 standalone 与动态
   const reset5h = new Date(nowMs + 3 * 3600 * 1000).toISOString();
   const resetWeekly = new Date(nowMs + 6 * 86400 * 1000).toISOString();
 
-  const cloudFetch = async (url) => {
-    if (String(url).includes('loadCodeAssist')) {
-      return Response.json({ currentTier: { id: 'g1-pro-tier', name: 'Google AI Pro' } });
-    }
-    if (String(url).includes('fetchAvailableModels')) {
-      return Response.json({
-        models: {
-          'gemini-2.5-pro': {
-            displayName: 'Gemini 2.5 Pro',
-            quotaInfo: { remainingFraction: 0.75, resetTime: reset5h },
-          },
-          'gemini-4-argon': {
-            displayName: 'Gemini 4 Argon',
-            quotaBucketName: 'Gemini 4 Argon',
-            quotaInfo: { remainingFraction: 0.40, resetTime: resetWeekly },
-          },
-          'claude-4-sonnet': {
-            displayName: 'Claude 4 Sonnet',
-            quotaInfo: { remainingFraction: 0.90, resetTime: reset5h },
-          },
-        },
-      });
-    }
-    return Response.json({
+  manager.probeLiveLanguageServer = async () => buildLiveProbeResultFromRpc(
+    {
+      email: acc.email,
+      userTier: { id: 'g1-pro-tier', name: 'Google AI Pro' },
+      cascadeModelConfigData: {
+        clientModelConfigs: [
+          { modelId: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro', quotaInfo: { remainingFraction: 0.75, resetTime: reset5h } },
+          { modelId: 'gemini-4-argon', label: 'Gemini 4 Argon', quotaBucketName: 'Gemini 4 Argon', quotaInfo: { remainingFraction: 0.40, resetTime: resetWeekly } },
+          { modelId: 'claude-4-sonnet', label: 'Claude 4 Sonnet', quotaInfo: { remainingFraction: 0.90, resetTime: reset5h } },
+        ],
+      },
+    },
+    {
       groups: [
-        {
-          displayName: 'Gemini Models',
-          buckets: [{ bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.75, resetTime: reset5h }],
-        },
-        {
-          displayName: 'Claude/GPT Models',
-          buckets: [{ bucketId: 'claude-5h', window: '5h', remainingFraction: 0.90, resetTime: reset5h }],
-        },
-        {
-          displayName: 'Gemini 4 Argon',
-          buckets: [{ bucketId: 'argon-weekly', window: 'weekly', remainingFraction: 0.40, resetTime: resetWeekly }],
-        },
+        { displayName: 'Gemini Models', buckets: [{ bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.75, resetTime: reset5h }] },
+        { displayName: 'Claude/GPT Models', buckets: [{ bucketId: 'claude-5h', window: '5h', remainingFraction: 0.90, resetTime: reset5h }] },
+        { displayName: 'Gemini 4 Argon', buckets: [{ bucketId: 'argon-weekly', window: 'weekly', remainingFraction: 0.40, resetTime: resetWeekly }] },
       ],
-    });
-  };
+    },
+  );
 
-  const refreshed = await manager.refreshQuota(acc.id, cloudFetch);
+  const refreshed = await manager.refreshQuota(acc.id, async () => { throw new Error('unexpected cloud call'); });
   const overview = manager.getAccountQuotaOverview(refreshed);
   assert.equal(overview.argonStatus.mode, 'standalone');
   assert.equal(overview.argonStatus.pooledInFamily, null);
@@ -249,55 +203,33 @@ test('Pro 账号：独立 Gemini 4 Argon 每周组保留为 standalone 与动态
   assert.equal(computeAccountRemaining(refreshed, 'gemini'), 75);
 });
 
-test('Free / Starter 账号：disabled Argon 隐藏且不触发 :retrieveUserQuota，starter 映射为 FREE', async t => {
+test('Free / Starter 账号：disabled Argon 隐藏，starter 映射为 FREE', async t => {
   const { manager, acc } = await createTempManager(t);
   const nowMs = Date.now();
   const reset5h = new Date(nowMs + 2 * 3600 * 1000).toISOString();
-  const seenUrls = [];
 
-  const cloudFetch = async (url) => {
-    seenUrls.push(String(url));
-    if (String(url).includes('loadCodeAssist')) {
-      return Response.json({ currentTier: { id: 'starter', name: 'Antigravity Starter Quota' } });
-    }
-    if (String(url).includes('fetchAvailableModels')) {
-      return Response.json({
-        models: {
-          'gemini-2.5-flash': {
-            displayName: 'Gemini 2.5 Flash',
-            quotaInfo: { remainingFraction: 0.95, resetTime: reset5h },
-          },
-          'gemini-4-argon-disabled': {
-            displayName: 'Gemini 4 Argon',
-            disabled: true,
-          },
-          'orchestrator-argon-disabled': {
-            displayName: 'Orchestrator (Argon)',
-            disabled: true,
-          },
-          'claude-4-sonnet': {
-            displayName: 'Claude 4 Sonnet',
-            quotaInfo: { remainingFraction: 0.5, resetTime: reset5h },
-          },
-        },
-      });
-    }
-    return Response.json({
+  manager.probeLiveLanguageServer = async () => buildLiveProbeResultFromRpc(
+    {
+      email: acc.email,
+      userTier: { id: 'starter', name: 'Antigravity Starter Quota' },
+      cascadeModelConfigData: {
+        clientModelConfigs: [
+          { modelId: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash', quotaInfo: { remainingFraction: 0.95, resetTime: reset5h } },
+          { modelId: 'gemini-4-argon-disabled', label: 'Gemini 4 Argon', disabled: true },
+          { modelId: 'orchestrator-argon-disabled', label: 'Orchestrator (Argon)', disabled: true },
+          { modelId: 'claude-4-sonnet', label: 'Claude 4 Sonnet', quotaInfo: { remainingFraction: 0.5, resetTime: reset5h } },
+        ],
+      },
+    },
+    {
       groups: [
-        {
-          displayName: 'Gemini Models',
-          buckets: [{ bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.95, resetTime: reset5h }],
-        },
-        {
-          displayName: 'Claude/GPT Models',
-          buckets: [{ bucketId: 'claude-5h', window: '5h', remainingFraction: 0.5, resetTime: reset5h }],
-        },
+        { displayName: 'Gemini Models', buckets: [{ bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.95, resetTime: reset5h }] },
+        { displayName: 'Claude/GPT Models', buckets: [{ bucketId: 'claude-5h', window: '5h', remainingFraction: 0.5, resetTime: reset5h }] },
       ],
-    });
-  };
+    },
+  );
 
-  const refreshed = await manager.refreshQuota(acc.id, cloudFetch);
-  assert.equal(seenUrls.some(u => u.includes('retrieveUserQuota') && !u.includes('Summary')), false);
+  const refreshed = await manager.refreshQuota(acc.id, async () => { throw new Error('unexpected cloud call'); });
 
   const overview = manager.getAccountQuotaOverview(refreshed);
   assert.equal(overview.subscriptionTier, 'FREE');
@@ -335,7 +267,7 @@ test('旧快照中遗留的 ARGON_MODEL_QUOTA / MISSING_FAMILY:argon 在 unified
       ],
       models: [
         { name: 'gemini-4-argon', model_id: 'gemini-4-argon', display_name: 'Gemini 4 Argon', family: 'argon', is_argon: true, quota_bucket_name: 'Gemini Models', percentage: 85, percentage_known: true, own_percentage: 85, own_percentage_known: true, own_reset_time: reset, reset_time: reset },
-        { name: 'gemini-4-xenon', model_id: 'gemini-4-xenon', display_name: 'Gemini 4 Xenon', family: 'other', percentage: 42, percentage_known: true, own_percentage: 42, own_percentage_known: true, own_reset_time: reset, reset_time: reset },
+        { name: 'gemini-4-xenon', model_id: 'gemini-4-xenon', display_name: 'Gemini 4 Xenon', family: 'other', quota_bucket_name: 'Gemini 4 Xenon', percentage: 42, percentage_known: true, own_percentage: 42, own_percentage_known: true, own_reset_time: reset, reset_time: reset },
       ],
     },
   });
@@ -539,7 +471,7 @@ test('Ultra 账号实机双接口漂移回归：120s 满额重置偏移、对话
         { name: 'gemini-3.8-flash-high', model_id: 'gemini-3.8-flash-high', display_name: 'Gemini 3.8 Flash (High)', family: 'gemini', percentage: 88, percentage_known: true, own_percentage: 88, own_percentage_known: true, own_reset_time: resetWeekly, own_observed_at: nowSec, reset_time: resetWeekly, quota_source: 'cloud' },
         { name: 'gemini-4-argon', model_id: 'gemini-4-argon', display_name: 'Gemini 4 Argon', family: 'argon', is_argon: true, quota_bucket_name: 'Gemini 4 Argon', percentage: 88, percentage_known: true, own_percentage: 88, own_percentage_known: true, own_reset_time: resetWeekly, own_observed_at: nowSec, reset_time: resetWeekly, quota_source: 'cloud' },
         { name: 'gemini-4-carbon', model_id: 'gemini-4-carbon', display_name: 'Gemini 4 Carbon', family: 'carbon', is_carbon: true, quota_bucket_name: null, percentage: 55, percentage_known: true, own_percentage: 55, own_percentage_known: true, own_reset_time: reset7d, own_observed_at: nowSec, reset_time: reset7d, quota_source: 'cloud' },
-        { name: 'gemini-4-xenon', model_id: 'gemini-4-xenon', display_name: 'Gemini 4 Xenon', family: 'other', quota_bucket_name: null, percentage: 42, percentage_known: true, own_percentage: 42, own_percentage_known: true, own_reset_time: reset7d, own_observed_at: nowSec, reset_time: reset7d, quota_source: 'cloud' },
+        { name: 'gemini-4-xenon', model_id: 'gemini-4-xenon', display_name: 'Gemini 4 Xenon', family: 'other', quota_bucket_name: 'Gemini 4 Xenon', percentage: 42, percentage_known: true, own_percentage: 42, own_percentage_known: true, own_reset_time: reset7d, own_observed_at: nowSec, reset_time: reset7d, quota_source: 'cloud' },
       ],
     },
   };
@@ -760,35 +692,34 @@ test('Google AI Ultra 账号 ("Ultra User" ultra@example.invalid) 实机 GetUser
     'ENTERPRISE'
   );
 
-  // 2. loadCodeAssist 中 name="Pro" 但 id="g1-ultra-tier" 时仍识别为 ULTRA
+  // 2. GetUserStatus 中 name="Pro" 但 id="g1-ultra-tier" 时仍识别为 ULTRA
   const { manager, acc } = await createTempManager(t);
   const reset5h = new Date(Date.now() + 3600 * 1000).toISOString();
-  const refreshed = await manager.refreshQuota(acc.id, async (url) => {
-    if (String(url).includes('loadCodeAssist')) {
-      return Response.json({
-        currentTier: { id: 'g1-ultra-tier', name: 'Pro' },
-      });
-    }
-    if (String(url).includes('fetchAvailableModels')) {
-      return Response.json({
-        models: {
-          'gemini-4-carbon': {
-            displayName: 'Gemini 4 Carbon',
+  manager.probeLiveLanguageServer = async () => buildLiveProbeResultFromRpc(
+    {
+      email: acc.email,
+      userTier: { id: 'g1-ultra-tier', name: 'Pro' },
+      cascadeModelConfigData: {
+        clientModelConfigs: [
+          {
+            modelId: 'gemini-4-carbon',
+            label: 'Gemini 4 Carbon',
             quotaBucketName: 'Gemini Models',
             quotaInfo: { remainingFraction: 1, resetTime: reset5h },
           },
-        },
-      });
-    }
-    return Response.json({
+        ],
+      },
+    },
+    {
       groups: [
         {
           displayName: 'Gemini Models',
           buckets: [{ bucketId: 'g-5h', window: '5h', remainingFraction: 1, resetTime: reset5h }],
         },
       ],
-    });
-  });
+    },
+  );
+  const refreshed = await manager.refreshQuota(acc.id, async () => { throw new Error('unexpected cloud call'); });
   const overview = manager.getAccountQuotaOverview(refreshed);
   assert.equal(overview.carbonStatus.mode, 'unified');
   const ipcAccount = projectAccountForIpcNormalized(refreshed, manager, { includeOverviewFields: true });
@@ -820,27 +751,27 @@ test('P0-04 & P1-16 & P2-20: 订阅到期 PRO/ULTRA->FREE 真实降级同步、�
   };
   await manager.saveAccount(acc);
 
-  const downgraded = await manager.refreshQuota(acc.id, async (url) => {
-    if (String(url).includes('loadCodeAssist')) {
-      return Response.json({ currentTier: { id: 'g1-free-tier', name: 'Free' } });
-    }
-    if (String(url).includes('fetchAvailableModels')) {
-      return Response.json({
-        models: {
-          'gemini-3.8-flash': { displayName: 'Gemini 3.8 Flash', quotaInfo: { remainingFraction: 0.8, resetTime: reset5h } },
-          'o5-mini': { displayName: 'OpenAI o5-mini', quotaInfo: { remainingFraction: 0.6, resetTime: reset5h } },
-          'deepseek-r1': { displayName: 'DeepSeek R1', quotaInfo: { remainingFraction: 0.6, resetTime: reset5h } },
-        },
-      });
-    }
-    return Response.json({
+  manager.probeLiveLanguageServer = async () => buildLiveProbeResultFromRpc(
+    {
+      email: acc.email,
+      userTier: { id: 'g1-free-tier', name: 'Free' },
+      cascadeModelConfigData: {
+        clientModelConfigs: [
+          { modelId: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash', quotaInfo: { remainingFraction: 0.8, resetTime: reset5h } },
+          { modelId: 'o5-mini', label: 'OpenAI o5-mini', quotaInfo: { remainingFraction: 0.6, resetTime: reset5h } },
+          { modelId: 'deepseek-r1', label: 'DeepSeek R1', quotaInfo: { remainingFraction: 0.6, resetTime: reset5h } },
+        ],
+      },
+    },
+    {
       groups: [
         { displayName: 'Gemini Models', buckets: [{ bucketId: 'g-5h', window: '5h', remainingFraction: 0.8, resetTime: reset5h }] },
         { displayName: 'Third-Party Models', buckets: [{ bucketId: '3p-5h', window: '5h', remainingFraction: 0.6, resetTime: reset5h }] },
       ],
-    });
-  });
-  assert.equal(downgraded.quota?.subscription_tier, 'Free');
+    },
+  );
+  const downgraded = await manager.refreshQuota(acc.id, async () => { throw new Error('unexpected cloud call'); });
+  assert.equal(downgraded.quota?.subscription_tier, 'FREE');
   const downgradedOverview = manager.getAccountQuotaOverview(downgraded);
   assert.equal(downgradedOverview.subscriptionTier, 'FREE');
   const downgradedIpc = projectAccountForIpcNormalized(downgraded, manager, { includeOverviewFields: true });
@@ -897,31 +828,1116 @@ test('1.1.1 终审回归: computeAccountRemaining 含 Argon 别名对齐与云�
   assert.equal(computeAccountRemaining(acc, 'Gemini 全系（含 Argon）'), 35);
   assert.equal(computeAccountRemaining(acc, 'All Gemini (incl. Argon)'), 35);
 
-  // 2. P1-9: 云端生产端点失败仅 fallback 端点返回且 loadCodeAssist 临时返回 Starter/Free 时（complete=false），保留原 PRO 不误降级
-  const partialRefreshed = await manager.refreshQuota(acc.id, async (url) => {
-    const u = String(url);
-    if (u.includes('cloudcode-pa.googleapis.com') && !u.includes('daily-cloudcode-pa')) {
-      return new Response('Service Unavailable', { status: 503 });
-    }
-    if (u.includes('loadCodeAssist')) {
-      return Response.json({ currentTier: { id: 'starter', name: 'Starter' } });
-    }
-    if (u.includes('fetchAvailableModels')) {
-      return Response.json({
-        models: {
-          'gemini-3.8-flash': { displayName: 'Gemini 3.8 Flash', quotaInfo: { remainingFraction: 0.70, resetTime: reset5h } },
-        },
-      });
-    }
-    return Response.json({
-      groups: [
-        { displayName: 'Gemini Models', buckets: [{ bucketId: 'g-5h', window: '5h', remainingFraction: 0.70, resetTime: reset5h }] },
-      ],
-    });
-  });
+  // 2. P1-9: live summary 失败导致 complete=false 且返回 Starter/Free 时，保留原 PRO 不误降级
+  manager.probeLiveLanguageServer = async () => buildLiveProbeResultFromRpc(
+    {
+      email: acc.email,
+      userTier: { id: 'starter', name: 'Starter' },
+      cascadeModelConfigData: {
+        clientModelConfigs: [
+          { modelId: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash', quotaInfo: { remainingFraction: 0.70, resetTime: reset5h } },
+        ],
+      },
+    },
+    null,
+  );
+  const partialRefreshed = await manager.refreshQuota(acc.id, async () => { throw new Error('unexpected cloud call'); });
   assert.equal(partialRefreshed.quota?.refresh_state?.complete, false);
-  assert.equal(partialRefreshed.quota?.subscription_tier, 'PRO', '不完整云端回退刷新不得把已存 PRO 误降级为 FREE');
+  assert.equal(partialRefreshed.quota?.subscription_tier, 'PRO', '不完整探测不得把已存 PRO 误降级为 FREE');
 });
+
+test('新代号模型归入 Gemini 池（不再凭代号硬踢为 other）、编排器元模型识别与跨套餐动态兜底', async t => {
+  const { classifyFamily, isOrchestratorMetaModel } = await import('../dist/core/quota.js');
+  assert.equal(classifyFamily({ modelId: 'gemini-4-neon', displayName: 'Gemini 4 Neon' }), 'gemini');
+  assert.equal(classifyFamily({ modelId: 'gemini-5-nova', displayName: 'Gemini 5 Nova' }), 'gemini');
+  assert.equal(classifyFamily({ modelId: 'gemini-pro-orchestrator-neon', displayName: 'Orchestrator (Neon)' }), 'gemini');
+  assert.equal(classifyFamily({ modelId: 'gemini-pro-orchestrator-neon' }), 'gemini');
+  assert.equal(classifyFamily({ modelId: 'opaque-google-id', modelProvider: 'MODEL_PROVIDER_GOOGLE' }), 'gemini');
+  assert.equal(classifyFamily({ modelId: 'opaque-anthropic-id', modelProvider: 'MODEL_PROVIDER_ANTHROPIC' }), 'claude');
+  assert.equal(classifyFamily({ modelId: 'opaque-openai-id', modelProvider: 'MODEL_PROVIDER_OPENAI' }), 'claude');
+
+  assert.equal(isOrchestratorMetaModel('gemini-pro-coordinator'), true);
+  assert.equal(isOrchestratorMetaModel('gemini-pro-orchestrator'), true);
+  assert.equal(isOrchestratorMetaModel('gemini-pro-orchestrator-neon', 'Orchestrator (Neon)'), true);
+  assert.equal(isOrchestratorMetaModel('any-id', 'Orchestrator (Carbon)'), true);
+  assert.equal(isOrchestratorMetaModel('any-id', 'Orchestrator Neon'), true);
+  assert.equal(isOrchestratorMetaModel('gemini-4-neon', 'Gemini 4 Neon'), false);
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const reset5h = new Date((nowSec + 3600) * 1000).toISOString();
+  const reset7d = new Date((nowSec + 7 * 86400) * 1000).toISOString();
+
+  // 1. Pro 下拥有显式独立 quota_bucket_name: "Gemini 4 Neon" 时仍识别为独立池
+  const proWithNeon = {
+    id: 'pro-neon',
+    email: 'pro-neon@example.invalid',
+    disabled: false,
+    protected_models: [],
+    created_at: nowSec,
+    last_used: nowSec,
+    quota: {
+      subscription_tier: 'PRO',
+      source: 'cloud',
+      last_updated: nowSec,
+      is_forbidden: false,
+      model_forwarding_rules: {},
+      quota_groups: [
+        {
+          display_name: 'Gemini Models',
+          family: 'gemini',
+          buckets: [{ bucket_id: 'g-5h', window: '5h', remaining_fraction: 1, remaining_fraction_known: true, reset_time: '' }],
+        },
+      ],
+      models: [
+        { name: 'gemini-3.8-flash', model_id: 'gemini-3.8-flash', family: 'gemini', percentage: 100, percentage_known: true, own_percentage: 100, own_percentage_known: true, own_reset_time: '', reset_time: '' },
+        { name: 'gemini-4-neon-high', model_id: 'gemini-4-neon-high', display_name: 'Gemini 4 Neon (High)', quota_bucket_name: 'Gemini 4 Neon', percentage: 100, percentage_known: true, own_percentage: 100, own_percentage_known: true, own_reset_time: '', reset_time: '' },
+      ],
+    },
+  };
+  const proOverview = buildAccountQuotaOverview(proWithNeon);
+  assert.deepEqual(proOverview.standaloneModels.map(m => m.key), ['gemini-4-neon']);
+  assert.equal(resolveEffectiveMonitoredModel(proWithNeon, 'gemini-4-neon'), 'gemini-4-neon');
+  assert.equal(computeAccountRemaining(proWithNeon, 'gemini-4-neon'), 100);
+
+  // 2. 切到 Ultra（Neon 已并入 Gemini 池）与 Free（无 Neon 权限）时，运行时自动映射/兜底至 gemini，且编排器绝不生成独立池
+  const ultraWithPooledNeon = {
+    id: 'ultra-neon',
+    email: 'ultra-neon@example.invalid',
+    disabled: false,
+    protected_models: [],
+    created_at: nowSec,
+    last_used: nowSec,
+    quota: {
+      subscription_tier: 'ULTRA',
+      source: 'live',
+      last_updated: nowSec,
+      is_forbidden: false,
+      model_forwarding_rules: {},
+      quota_groups: [
+        {
+          display_name: 'Gemini Models',
+          description: 'Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Argon, Gemini 3.8 Flash',
+          family: 'gemini',
+          buckets: [{ bucket_id: 'g-5h', window: '5h', remaining_fraction: 0.72, remaining_fraction_known: true, reset_time: reset5h }],
+        },
+      ],
+      models: [
+        { name: 'gemini-3.8-flash', model_id: 'gemini-3.8-flash', family: 'gemini', percentage: 72, percentage_known: true, own_percentage: 72, own_percentage_known: true, own_reset_time: reset5h, reset_time: reset5h },
+        { name: 'gemini-4-neon-high', model_id: 'gemini-4-neon-high', display_name: 'Gemini 4 Neon (High)', percentage: 72, percentage_known: true, own_percentage: 72, own_percentage_known: true, own_reset_time: reset5h, reset_time: reset5h },
+        { name: 'gemini-pro-orchestrator-neon', model_id: 'gemini-pro-orchestrator-neon', display_name: 'Orchestrator (Neon)', percentage: 100, percentage_known: true, own_percentage: 100, own_percentage_known: true, own_reset_time: reset7d, reset_time: reset7d },
+      ],
+    },
+  };
+  const freeWithoutNeon = {
+    id: 'free-no-neon',
+    email: 'free@example.invalid',
+    disabled: false,
+    protected_models: [],
+    created_at: nowSec,
+    last_used: nowSec,
+    quota: {
+      subscription_tier: 'FREE',
+      source: 'cloud',
+      last_updated: nowSec,
+      is_forbidden: false,
+      model_forwarding_rules: {},
+      quota_groups: [
+        {
+          display_name: 'Gemini Models',
+          family: 'gemini',
+          buckets: [{ bucket_id: 'g-wk', window: 'weekly', remaining_fraction: 0.05, remaining_fraction_known: true, reset_time: reset7d }],
+        },
+      ],
+      models: [
+        { name: 'gemini-3.8-flash', model_id: 'gemini-3.8-flash', family: 'gemini', percentage: 5, percentage_known: true, own_percentage: 5, own_percentage_known: true, own_reset_time: reset7d, reset_time: reset7d },
+        { name: 'gemini-4-neon', model_id: 'gemini-4-neon', disabled: true, percentage: 0, percentage_known: false, reset_time: '' },
+      ],
+    },
+  };
+
+  assert.deepEqual(buildAccountQuotaOverview(ultraWithPooledNeon).standaloneModels, []);
+  assert.equal(resolveEffectiveMonitoredModel(ultraWithPooledNeon, 'gemini-4-neon'), 'gemini');
+  assert.equal(resolveEffectiveMonitoredModel(freeWithoutNeon, 'gemini-4-neon'), 'gemini');
+  assert.equal(computeAccountRemaining(ultraWithPooledNeon, 'gemini-4-neon'), 72);
+  assert.equal(computeAccountRemaining(freeWithoutNeon, 'gemini-4-neon'), null);
+});
+
+test('OPT-03 & OPT-10：错误码透传防超时误判重新授权、PRO 词边界、hydrogen 品牌与未保存层级对称对齐', async (t) => {
+  const { manager, acc } = await createTempManager(t);
+  acc.quota_refresh_error = 'context deadline expired';
+  acc.quota_refresh_error_code = 'network';
+  await manager.saveAccount(acc);
+
+  // 验证 saveAccount -> loadIndex -> listAccounts 全链路保留 quota_refresh_error_code 且不误判 needs_authorization
+  const listed = await manager.listAccounts();
+  const item = listed.accounts.find(a => a.id === acc.id);
+  assert.equal(item?.quota_refresh_error_code, 'network');
+  assert.notEqual(item?.credentialReadiness?.state, 'needs_authorization');
+
+  // 显式鉴权失败码仍判 needs_authorization
+  assert.equal(
+    accountCredentialReadiness({
+      ...acc,
+      quota_refresh_error_code: 'refresh_failed',
+      quota_refresh_error: 'transient text',
+    }).state,
+    'needs_authorization'
+  );
+  // 无结构化错误码时，TLS 证书过期不误判，refresh token 过期正确判 needs_authorization
+  assert.notEqual(
+    accountCredentialReadiness({
+      ...acc,
+      quota_refresh_error_code: null,
+      quota_refresh_error: 'TLS certificate has expired',
+    }).state,
+    'needs_authorization'
+  );
+  assert.equal(
+    accountCredentialReadiness({
+      ...acc,
+      quota_refresh_error_code: null,
+      quota_refresh_error: 'refresh token has expired',
+    }).state,
+    'needs_authorization'
+  );
+
+  // OPT-10：PRO 词边界防护 & hydrogen 品牌映射 & 未保存账号层级对称判定
+  assert.equal(normalizeCatalogTierLabel('Prototype Internal'), '');
+  assert.equal(normalizeCatalogTierLabel('Google AI Pro'), 'PRO');
+  assert.notEqual(subscriptionTierRank({ quota: { subscription_tier: 'Prototype' } }), 3);
+  assert.equal(subscriptionTierRank({ quota: { subscription_tier: 'PRO' } }), 3);
+
+  assert.equal(
+    resolveUnsavedLiveSubscriptionTier(
+      { tier: 'FREE', accountType: 'consumer' },
+      { subscriptionTier: 'FREE', models: [{ name: 'gemini-3.8-flash' }] }
+    ),
+    'FREE'
+  );
+  assert.equal(
+    resolveUnsavedLiveSubscriptionTier(
+      { tier: 'FREE', accountType: 'enterprise_vertex' },
+      { subscriptionTier: 'FREE', models: [{ name: 'gemini-3.8-flash' }] }
+    ),
+    '待确认'
+  );
+});
+
+test('2.34.0 实机污染快照零刷新自愈：Orchestrator (Neon) 与 family:other 的 Gemini 4 Neon 立即收敛为 2 组核心池', async () => {
+  const { computeAccountRevision } = await import('../dist/core/account-quota.js');
+  const nowSec = Math.floor(Date.now() / 1000);
+  const nowMs = nowSec * 1000;
+  const reset5h = new Date(nowMs + 4 * 3600 * 1000 + 25 * 60 * 1000).toISOString();
+  const resetWeekly = new Date(nowMs + 4 * 86400 * 1000).toISOString();
+  const staleOrchReset = new Date(nowMs + 3 * 3600 * 1000 + 48 * 60 * 1000).toISOString();
+  const staleObserved = nowSec - 1200;
+
+  // 精确复现 #5 实机 accounts/<id>.json 污染结构
+  const pollutedAccount = {
+    id: '2e6ef14c-polluted',
+    email: 'ultra-real@example.invalid',
+    disabled: false,
+    protected_models: [],
+    created_at: nowSec - 86400,
+    last_used: nowSec,
+    quota: {
+      subscription_tier: 'ULTRA',
+      source: 'cloud',
+      last_updated: nowSec,
+      is_forbidden: false,
+      model_forwarding_rules: {},
+      quota_groups: [
+        {
+          display_name: 'Gemini Models',
+          description: 'Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Argon, Gemini 4 Hydrogen, Gemini 3.8 Flash',
+          family: 'gemini',
+          observed_at: nowSec,
+          source: 'cloud',
+          buckets: [
+            { bucket_id: 'gemini-5h', window: '5h', remaining_fraction: 0.98, remaining_fraction_known: true, reset_time: reset5h, observed_at: nowSec, source: 'cloud' },
+            { bucket_id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.46, remaining_fraction_known: true, reset_time: resetWeekly, observed_at: nowSec, source: 'cloud' },
+          ],
+        },
+        {
+          display_name: 'Claude and GPT models',
+          description: 'Models within this group: Claude Opus 5.5, Claude Sonnet 5.5, GPT-OSS 120B',
+          family: 'claude',
+          observed_at: nowSec,
+          source: 'cloud',
+          buckets: [
+            { bucket_id: '3p-5h', window: '5h', remaining_fraction: 1, remaining_fraction_known: true, reset_time: reset5h, observed_at: nowSec, source: 'cloud' },
+            { bucket_id: '3p-weekly', window: 'weekly', remaining_fraction: 0.92, remaining_fraction_known: true, reset_time: resetWeekly, observed_at: nowSec, source: 'cloud' },
+          ],
+        },
+      ],
+      models: [
+        {
+          name: 'gemini-pro-orchestrator-neon',
+          model_id: 'gemini-pro-orchestrator-neon',
+          model_or_alias: 'MODEL_PLACEHOLDER_M537',
+          display_name: 'Orchestrator (Neon)',
+          family: 'other',
+          quota_source: 'carried',
+          stale: true,
+          own_stale: true,
+          recommended: false,
+          disabled: null,
+          own_percentage: 100,
+          own_percentage_known: true,
+          percentage: 0,
+          percentage_known: false,
+          own_observed_at: staleObserved,
+          own_reset_time: staleOrchReset,
+          reset_time: '',
+          family_5h: null,
+          family_weekly: null,
+        },
+        {
+          name: 'gemini-4-neon-high',
+          model_id: 'gemini-4-neon-high',
+          model_or_alias: 'MODEL_PLACEHOLDER_M534',
+          display_name: 'Gemini 4 Neon (High)',
+          family: 'other',
+          quota_source: 'cloud',
+          stale: false,
+          own_stale: false,
+          disabled: false,
+          own_percentage: 98,
+          own_percentage_known: true,
+          percentage: 98,
+          percentage_known: true,
+          own_observed_at: nowSec,
+          own_reset_time: reset5h,
+          reset_time: reset5h,
+          family_5h: null,
+          family_weekly: null,
+        },
+        {
+          name: 'gemini-4-argon-high',
+          model_id: 'gemini-4-argon-high',
+          display_name: 'Gemini 4 Argon (High)',
+          family: 'argon',
+          is_argon: true,
+          quota_source: 'cloud',
+          stale: false,
+          own_stale: false,
+          disabled: false,
+          own_percentage: 98,
+          own_percentage_known: true,
+          own_observed_at: nowSec,
+          own_reset_time: reset5h,
+          reset_time: reset5h,
+        },
+        {
+          name: 'gemini-4-carbon-high',
+          model_id: 'gemini-4-carbon-high',
+          display_name: 'Gemini 4 Carbon (High)',
+          family: 'carbon',
+          is_carbon: true,
+          quota_source: 'cloud',
+          stale: false,
+          own_stale: false,
+          disabled: false,
+          own_percentage: 98,
+          own_percentage_known: true,
+          own_observed_at: nowSec,
+          own_reset_time: reset5h,
+          reset_time: reset5h,
+        },
+        {
+          name: 'claude-opus-5-5',
+          model_id: 'claude-opus-5-5',
+          display_name: 'Claude Opus 5.5',
+          family: 'claude',
+          quota_source: 'cloud',
+          stale: false,
+          own_stale: false,
+          disabled: false,
+          own_percentage: 100,
+          own_percentage_known: true,
+          own_observed_at: nowSec,
+          own_reset_time: reset5h,
+          reset_time: reset5h,
+        },
+      ],
+    },
+  };
+
+  // 不经任何刷新直接读取：立即自愈
+  const overview = buildAccountQuotaOverview(pollutedAccount, { nowMs });
+  assert.deepEqual(overview.standaloneModels, []);
+  assert.deepEqual(overview.projectedQuotaGroups.map(g => g.key), ['gemini', 'claude']);
+  assert.match(overview.projectedQuotaGroups[0].description ?? '', /Gemini 4 Neon/);
+  assert.equal(overview.argonStatus.mode, 'unified');
+  assert.equal(overview.carbonStatus.mode, 'unified');
+  const neonModel = overview.models.find(m => m.model_id === 'gemini-4-neon-high');
+  assert.equal(neonModel?.family, 'gemini');
+  assert.equal(neonModel?.family_5h?.remaining, 0.98);
+  assert.equal(neonModel?.family_weekly?.remaining, 0.46);
+  assert.equal(neonModel?.effective_percentage, 46);
+  const rev = computeAccountRevision(pollutedAccount);
+  assert.equal(typeof rev, 'string');
+  assert.equal(rev.length, 16);
+});
+
+test('下次刷新彻底清除已下线编排器僵尸模型与撤销的非核心独立组，且有权威 groups[] 时不探测 :retrieveUserQuota', async t => {
+  const { manager, acc } = await createTempManager(t);
+  const nowSec = Math.floor(Date.now() / 1000);
+  const nowMs = nowSec * 1000;
+  const reset5h = new Date(nowMs + 4 * 3600 * 1000).toISOString();
+  const resetWeekly = new Date(nowMs + 5 * 86400 * 1000).toISOString();
+
+  // 预置带历史僵尸模型与历史非核心组的快照
+  acc.quota = {
+    subscription_tier: 'ULTRA',
+    source: 'cloud',
+    last_updated: nowSec - 600,
+    is_forbidden: false,
+    model_forwarding_rules: {},
+    quota_groups: [
+      {
+        display_name: 'Gemini Models',
+        family: 'gemini',
+        observed_at: nowSec - 600,
+        buckets: [{ bucket_id: 'gemini-5h', window: '5h', remaining_fraction: 0.9, remaining_fraction_known: true, reset_time: reset5h, observed_at: nowSec - 600 }],
+      },
+      {
+        display_name: 'Legacy Promo Models',
+        family: 'other',
+        observed_at: nowSec - 600,
+        buckets: [{ bucket_id: 'promo-weekly', window: 'weekly', remaining_fraction: 0.5, remaining_fraction_known: true, reset_time: resetWeekly, observed_at: nowSec - 600 }],
+      },
+    ],
+    models: [
+      {
+        name: 'gemini-pro-orchestrator-neon',
+        model_id: 'gemini-pro-orchestrator-neon',
+        display_name: 'Orchestrator (Neon)',
+        family: 'other',
+        quota_source: 'carried',
+        stale: true,
+        own_stale: true,
+        own_percentage: 100,
+        own_percentage_known: true,
+        own_observed_at: nowSec - 1200,
+        own_reset_time: reset5h,
+        percentage: 0,
+        percentage_known: false,
+        reset_time: '',
+      },
+      {
+        name: 'legacy-vanished-model',
+        model_id: 'legacy-vanished-model',
+        display_name: 'Legacy Vanished',
+        family: 'other',
+        quota_source: 'carried',
+        stale: true,
+        own_stale: true,
+        own_percentage: 50,
+        own_percentage_known: true,
+        own_observed_at: nowSec - 1200,
+        own_reset_time: resetWeekly,
+        percentage: 0,
+        percentage_known: false,
+        reset_time: '',
+      },
+    ],
+  };
+  await manager.saveAccount(acc);
+
+  manager.probeLiveLanguageServer = async () => buildLiveProbeResultFromRpc(
+    {
+      email: acc.email,
+      paidTier: { id: 'g1-ultra-tier', name: 'Google AI Ultra' },
+      cascadeModelConfigData: {
+        clientModelConfigs: [
+          { modelId: 'gemini-4-neon-high', label: 'Gemini 4 Neon (High)', modelProvider: 'MODEL_PROVIDER_GOOGLE', quotaInfo: { remainingFraction: 0.95, resetTime: reset5h } },
+          { modelId: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash', modelProvider: 'MODEL_PROVIDER_GOOGLE', quotaInfo: { remainingFraction: 0.95, resetTime: reset5h } },
+          { modelId: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5', modelProvider: 'MODEL_PROVIDER_ANTHROPIC', quotaInfo: { remainingFraction: 0.88, resetTime: resetWeekly } },
+          { modelId: 'opaque-unlisted-model', label: 'Opaque Model', quotaInfo: {} },
+        ],
+      },
+    },
+    {
+      groups: [
+        {
+          displayName: 'Gemini Models',
+          description: 'Models within this group: Gemini 4 Neon, Gemini 3.8 Flash',
+          buckets: [
+            { bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.95, resetTime: reset5h },
+            { bucketId: 'gemini-weekly', window: 'weekly', remainingFraction: 0.7, resetTime: resetWeekly },
+          ],
+        },
+        {
+          displayName: 'Claude and GPT models',
+          description: 'Models within this group: Claude Sonnet 5.5',
+          buckets: [
+            { bucketId: '3p-weekly', window: 'weekly', remainingFraction: 0.88, resetTime: resetWeekly },
+          ],
+        },
+      ],
+    },
+  );
+  const refreshed = await manager.refreshQuota(acc.id, async () => { throw new Error('unexpected cloud call'); });
+
+  assert.equal(refreshed.quota.models.some(m => m.model_id === 'gemini-pro-orchestrator-neon'), false);
+  assert.equal(refreshed.quota.models.some(m => m.model_id === 'legacy-vanished-model'), false);
+  assert.equal(refreshed.quota.refresh_state.carriedModels, 0);
+  assert.equal(refreshed.quota.refresh_state.carriedGroups, 0);
+  assert.equal(refreshed.quota.quota_groups.some(g => g.display_name === 'Legacy Promo Models'), false);
+  assert.equal(refreshed.quota.refresh_state.complete, true);
+
+  const overview = manager.getAccountQuotaOverview(refreshed);
+  assert.deepEqual(overview.standaloneModels, []);
+  assert.deepEqual(overview.projectedQuotaGroups.map(g => g.key), ['gemini', 'claude']);
+});
+
+test('未来未知官方 QuotaSummaryGroup 自动适配：保留全部 5h/daily/weekly 窗口、resetTime 与 description，自动跳过全 disabled 组', async () => {
+  const { classifyWindow, normalizeCloudGroups } = await import('../dist/core/quota.js');
+  assert.equal(classifyWindow('daily', 'nova-daily'), 'daily');
+  assert.equal(classifyWindow('24h', 'pool-24h'), 'daily');
+  assert.equal(classifyWindow('1d', 'pool-1d'), 'daily');
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const nowMs = nowSec * 1000;
+  const reset5h = new Date(nowMs + 3 * 3600 * 1000).toISOString();
+  const resetDaily = new Date(nowMs + 18 * 3600 * 1000).toISOString();
+  const resetWeekly = new Date(nowMs + 5 * 86400 * 1000).toISOString();
+
+  const parsedGroups = normalizeCloudGroups({
+    groups: [
+      {
+        groupId: 'gemini-core',
+        displayName: 'Gemini Models',
+        description: 'Models within this group: Gemini 4 Neon, Gemini 3.8 Flash',
+        buckets: [{ bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.9, resetTime: reset5h }],
+      },
+      {
+        groupId: 'nova-pool',
+        displayName: 'Nova Models',
+        description: 'Models within this group: Nova 1 Pro, Nova 1 Flash',
+        buckets: [
+          { bucketId: 'nova-5h', window: '5h', remainingFraction: 0.82, resetTime: reset5h },
+          { bucketId: 'nova-weekly', window: 'weekly', remainingFraction: 0.4, resetTime: resetWeekly },
+          { bucketId: 'nova-disabled', window: 'daily', remainingFraction: 0, disabled: true, resetTime: resetDaily },
+        ],
+      },
+      {
+        groupId: 'pulse-daily',
+        displayName: 'Pulse Daily Pool',
+        description: 'Models within this group: Pulse 2',
+        buckets: [
+          { bucketId: 'pulse-24h', window: 'daily', remainingFraction: 0.65, resetTime: resetDaily },
+        ],
+      },
+      {
+        groupId: 'gemini-orion',
+        displayName: 'Gemini 5 Orion',
+        description: 'Models within this group: Gemini 5 Orion',
+        buckets: [
+          { bucketId: 'orion-weekly', window: 'weekly', remainingFraction: 0.55, resetTime: resetWeekly },
+        ],
+      },
+      {
+        groupId: 'disabled-exp',
+        displayName: 'Disabled Experimental',
+        buckets: [
+          { bucketId: 'exp-weekly', window: 'weekly', remainingFraction: 0, disabled: true, resetTime: resetWeekly },
+        ],
+      },
+    ],
+  }, nowSec);
+
+  assert.equal(parsedGroups.find(g => g.display_name === 'Nova Models')?.group_id, 'nova-pool');
+  assert.equal(parsedGroups.find(g => g.display_name === 'Gemini 5 Orion')?.family, 'other');
+
+  const overview = buildAccountQuotaOverview({
+    quota: {
+      subscription_tier: 'PRO',
+      source: 'cloud',
+      last_updated: nowSec,
+      is_forbidden: false,
+      model_forwarding_rules: {},
+      quota_groups: parsedGroups.map(g => ({
+        group_id: g.group_id,
+        display_name: g.display_name,
+        description: g.description,
+        family: g.family,
+        observed_at: nowSec,
+        source: 'cloud',
+        buckets: g.buckets.map(b => ({
+          bucket_id: b.bucket_id,
+          window: b.window,
+          remaining_fraction: b.remaining_fraction ?? 0,
+          remaining_fraction_known: b.remaining_fraction_known,
+          reset_time: b.reset_time ?? '',
+          disabled: b.disabled,
+          observed_at: nowSec,
+          source: 'cloud',
+        })),
+      })),
+      models: [
+        { name: 'gemini-4-neon', model_id: 'gemini-4-neon', display_name: 'Gemini 4 Neon', family: 'gemini', percentage: 90, percentage_known: true, own_percentage: 90, own_percentage_known: true, own_reset_time: reset5h, reset_time: reset5h },
+        { name: 'nova-1-pro', model_id: 'nova-1-pro', display_name: 'Nova 1 Pro', family: 'other', percentage: 82, percentage_known: true, own_percentage: 82, own_percentage_known: true, own_reset_time: reset5h, reset_time: reset5h },
+        { name: 'pulse-2', model_id: 'pulse-2', display_name: 'Pulse 2', family: 'other', percentage: 65, percentage_known: true, own_percentage: 65, own_percentage_known: true, own_reset_time: resetDaily, reset_time: resetDaily },
+      ],
+    },
+  }, { nowMs });
+
+  const keys = overview.projectedQuotaGroups.map(g => g.key);
+  assert.deepEqual(keys, ['gemini', 'nova-models', 'pulse-daily-pool', 'gemini-5-orion']);
+  assert.equal(keys.includes('disabled-experimental'), false, '全 disabled 桶的官方组应自动跳过');
+
+  const nova = overview.projectedQuotaGroups.find(g => g.key === 'nova-models');
+  assert.equal(nova.isStandalone, true);
+  assert.equal(nova.description, 'Models within this group: Nova 1 Pro, Nova 1 Flash');
+  assert.deepEqual(nova.windows.map(w => w.period), ['5h', 'weekly']);
+  assert.equal(nova.windows[0].remaining, 0.82);
+  assert.equal(nova.windows[0].resetTime, reset5h);
+  assert.equal(nova.windows[1].remaining, 0.4);
+  assert.equal(nova.windows[1].resetTime, resetWeekly);
+
+  const pulse = overview.projectedQuotaGroups.find(g => g.key === 'pulse-daily-pool');
+  assert.deepEqual(pulse.windows.map(w => w.period), ['daily']);
+  assert.equal(pulse.windows[0].remaining, 0.65);
+  assert.equal(pulse.windows[0].resetTime, resetDaily);
+
+  const orion = overview.projectedQuotaGroups.find(g => g.key === 'gemini-5-orion');
+  assert.deepEqual(orion.windows.map(w => w.period), ['weekly']);
+  assert.equal(orion.windows[0].remaining, 0.55);
+  assert.equal(orion.windows[0].resetTime, resetWeekly);
+});
+
+test('上游元数据过滤：isInternal、deprecatedModelIds、非对话专用清单与编排器元模型绝不成为独立池', async () => {
+  const { normalizeIndependentArgonQuota, buildStandaloneModels, familyWindowsFromGroups, applyFamilyWindows } = await import('../dist/core/quota.js');
+  const nowSec = Math.floor(Date.now() / 1000);
+  const nowMs = nowSec * 1000;
+  const reset = new Date(nowMs + 3600 * 1000).toISOString();
+
+  // 1. normalizeIndependentArgonQuota 拒绝所有编排器条目
+  const indRows = normalizeIndependentArgonQuota({
+    buckets: [
+      { modelId: 'gemini-pro-orchestrator-neon', displayName: 'Orchestrator (Neon)', remainingFraction: 1, resetTime: reset },
+      { modelId: 'gemini-pro-orchestrator-argon', displayName: 'Orchestrator (Argon)', remainingFraction: 1, resetTime: reset },
+      { modelId: 'gemini-pro-coordinator', displayName: 'Orchestrator', remainingFraction: 1, resetTime: reset },
+      { modelId: 'gemini-4-neon', displayName: 'Gemini 4 Neon', remainingFraction: 0.9, resetTime: reset },
+      { modelId: 'gemini-4-argon', displayName: 'Gemini 4 Argon', remainingFraction: 0.4, resetTime: reset },
+    ],
+  }, nowSec);
+  assert.deepEqual(indRows.map(r => r.model_id), ['gemini-4-argon']);
+
+  // 2. normalizeCloudModels 提取 isInternal / deprecated / non_chat_specialized / beyondModelInfo / agentModelSorts
+  const cloudModels = normalizeCloudModels({
+    deprecatedModelIds: { 'legacy-dep-1': { newModelId: 'gemini-4-neon' } },
+    tabModelIds: ['tab-autocomplete-v2'],
+    imageGenerationModelIds: ['imagen-special-v1'],
+    webSearchModelIds: ['web-search-helper'],
+    agentModelSorts: [{ groups: [{ modelIds: ['gemini-4-neon', 'custom-user-model'] }] }],
+    models: {
+      'internal-secret-model': { displayName: 'Internal Secret', isInternal: true, quotaBucketName: 'Internal Bucket', quotaInfo: { remainingFraction: 0.5, resetTime: reset } },
+      'legacy-dep-1': { displayName: 'Legacy Dep', quotaBucketName: 'Legacy Bucket', quotaInfo: { remainingFraction: 0.5, resetTime: reset } },
+      'tab-autocomplete-v2': { displayName: 'Tab Complete', quotaBucketName: 'Tab Bucket', quotaInfo: { remainingFraction: 0.5, resetTime: reset } },
+      'imagen-special-v1': { displayName: 'Imagen Special', quotaBucketName: 'Imagen Bucket', quotaInfo: { remainingFraction: 0.5, resetTime: reset } },
+      'web-search-helper': { displayName: 'Web Search', quotaBucketName: 'Search Bucket', quotaInfo: { remainingFraction: 0.5, resetTime: reset } },
+      'gemini-pro-coordinator': { displayName: 'Orchestrator', quotaBucketName: 'Orch Bucket', quotaInfo: { remainingFraction: 1, resetTime: reset } },
+      'gemini-pro-orchestrator-neon': { displayName: 'Orchestrator (Neon)', quotaBucketName: 'Orch Neon Bucket', quotaInfo: { remainingFraction: 1, resetTime: reset } },
+      'custom-user-model': { displayName: 'Custom User Model', beyondModelInfo: { quotaBucketName: 'Custom Beyond Bucket' }, quotaInfo: { remainingFraction: 0.77, resetTime: reset } },
+      'gemini-4-neon': { displayName: 'Gemini 4 Neon', modelProvider: 'MODEL_PROVIDER_GOOGLE', quotaInfo: { remainingFraction: 0.9, resetTime: reset } },
+    },
+  }, nowSec);
+
+  assert.equal(cloudModels.find(m => m.model_id === 'internal-secret-model')?.is_internal, true);
+  assert.equal(cloudModels.find(m => m.model_id === 'legacy-dep-1')?.deprecated, true);
+  assert.equal(cloudModels.find(m => m.model_id === 'tab-autocomplete-v2')?.non_chat_specialized, true);
+  assert.equal(cloudModels.find(m => m.model_id === 'custom-user-model')?.quota_bucket_name, 'Custom Beyond Bucket');
+  assert.equal(cloudModels.find(m => m.model_id === 'custom-user-model')?.in_model_selector, true);
+  assert.equal(cloudModels.find(m => m.model_id === 'internal-secret-model')?.in_model_selector, false);
+
+  // 即使 groups 为空（最宽松的降级模式），上述内部/废弃/非对话/编排器模型也绝不成为独立池，仅 custom-user-model 保留
+  const emptyWin = familyWindowsFromGroups([], nowMs);
+  const standalonesEmpty = buildStandaloneModels(applyFamilyWindows(cloudModels, emptyWin), [], emptyWin, nowMs);
+  assert.deepEqual(standalonesEmpty.map(s => s.key), ['custom-user-model']);
+  assert.equal(standalonesEmpty[0].resetTime, reset);
+
+  // 3. normalizeLiveModels 提取 provider / isInternal / beyondModelInfo / clientModelSorts
+  const liveModels = normalizeLiveModels(
+    [
+      { modelId: 'live-google-m1', label: 'Mystery Google', provider: 'MODEL_PROVIDER_GOOGLE', quotaInfo: { remainingFraction: 0.8, resetTime: reset } },
+      { modelId: 'live-internal', label: 'Internal', isInternal: true, quotaInfo: { remainingFraction: 0.5, resetTime: reset } },
+    ],
+    nowSec,
+    { clientModelSorts: [{ groups: [{ modelIds: ['live-google-m1'] }] }] },
+  );
+  assert.equal(liveModels[0].family, 'gemini');
+  assert.equal(liveModels[0].model_provider, 'MODEL_PROVIDER_GOOGLE');
+  assert.equal(liveModels[0].in_model_selector, true);
+  assert.equal(liveModels[1].is_internal, true);
+  assert.equal(liveModels[1].in_model_selector, false);
+});
+
+test('Argon/Carbon 独立池遵循动态 staleAfterSeconds 阈值，30 分钟刷新周期下 20 分钟采样不误判 stale', async (t) => {
+  const { manager, acc } = await createTempManager(t);
+  const nowMs = Date.now();
+  const observed20mAgoIso = new Date(nowMs - 20 * 60 * 1000).toISOString();
+  const resetIso = new Date(nowMs + 4 * 24 * 3600 * 1000).toISOString();
+
+  acc.subscription_tier = 'PRO';
+  acc.quota = manager.fuseQuota(
+    {
+      models: {
+        'gemini-3.8-flash': { displayName: 'Gemini 3.8 Flash', quotaInfo: { remainingFraction: 0.9, resetTime: resetIso } },
+        'gemini-4-argon': { displayName: 'Gemini 4 Argon', quotaInfo: { remainingFraction: 0.72, resetTime: resetIso } },
+      },
+    },
+    {
+      groups: [
+        {
+          groupId: 'gemini',
+          displayName: 'Gemini',
+          observedAt: observed20mAgoIso,
+          buckets: [{ window: 'five_hour', remainingFraction: 0.9, resetTime: resetIso }],
+        },
+        {
+          groupId: 'argon',
+          displayName: 'Gemini 4 Argon',
+          observedAt: observed20mAgoIso,
+          buckets: [{ window: 'weekly', remainingFraction: 0.72, resetTime: resetIso }],
+        },
+      ],
+    }
+  );
+  await manager.saveAccount(acc);
+
+  // staleAfterSeconds = 1920（对应 30 分钟刷新间隔 + 2 分钟）
+  const overview = buildAccountQuotaOverview(acc, nowMs, { staleAfterSeconds: 1920 });
+  assert.equal(overview.argonStatus?.quotaState, 'known', '20 分钟采样在 1920s 阈值下不得误判为 stale');
+  const argonPool = overview.standaloneModels?.find(m => m.key === 'argon');
+  assert.equal(argonPool?.quotaState, 'known');
+  assert.equal(argonPool?.windows?.[0]?.status?.stale, false);
+  assert.equal((overview.quotaWarningCodes ?? []).includes('ARGON_STALE'), false, '不得误报 ARGON_STALE 警告');
+  assert.equal(computeAccountRemaining(acc, 'argon', nowMs, 1920), 72, 'Argon 监控范围应返回有效剩余百分比 72');
+});
+
+test('P1-8 & P1-9: 独立配额桶移除 argon/carbon 硬编码过滤，未知订阅层级保留清洗后官方原名并确定性排序', async () => {
+  const { normalizeIndependentArgonQuota } = await import('../dist/core/quota.js');
+  const { resolveProbeSubscriptionTier } = await import('../dist/core/account-probe.js');
+  const { normalizeCatalogTierLabel, compareCatalogTiers } = await import('../dist/core/pricing.js');
+  const nowSec = Math.floor(Date.now() / 1000);
+  const reset = new Date((nowSec + 3600) * 1000).toISOString();
+
+  // P1-8: 非 argon/carbon 独立桶（other）自动保留；显式 allowedModelIds 可补充未来独立 Gemini 代号；编排器与默认核心共享桶仍拒绝
+  const defaultRows = normalizeIndependentArgonQuota({
+    buckets: [
+      { modelId: 'gemini-pro-orchestrator-xenon', displayName: 'Orchestrator (Xenon)', remainingFraction: 1, resetTime: reset },
+      { modelId: 'gemini-4-neon', displayName: 'Gemini 4 Neon', remainingFraction: 0.9, resetTime: reset },
+      { modelId: 'claude-sonnet-5-5', displayName: 'Claude Sonnet 5.5', remainingFraction: 0.8, resetTime: reset },
+      { modelId: 'qwen-3-max', displayName: 'Qwen 3 Max', remainingFraction: 0.55, resetTime: reset },
+      { modelId: 'gemini-4-argon', displayName: 'Gemini 4 Argon', remainingFraction: 0.4, resetTime: reset },
+    ],
+  }, nowSec);
+  assert.deepEqual(defaultRows.map(r => r.model_id).sort(), ['gemini-4-argon', 'qwen-3-max']);
+
+  const targetedRows = normalizeIndependentArgonQuota(
+    {
+      buckets: [
+        { modelId: 'gemini-5-xenon', displayName: 'Gemini 5 Xenon', remainingFraction: 0.65, resetTime: reset },
+        { modelId: 'gemini-4-neon', displayName: 'Gemini 4 Neon', remainingFraction: 0.9, resetTime: reset },
+      ],
+    },
+    nowSec,
+    { allowedModelIds: new Set(['gemini-5-xenon']) },
+  );
+  assert.deepEqual(targetedRows.map(r => r.model_id), ['gemini-5-xenon']);
+  assert.equal(targetedRows[0].own_percentage, 65);
+
+  // P1-9: 未知官方层级剥离 g1-/-tier 前后缀保留清洗原名；哨兵/内部词继续返回空串；排序确定性兜底
+  assert.equal(normalizeCatalogTierLabel('g1-max-tier'), 'MAX');
+  assert.equal(normalizeCatalogTierLabel('Google AI Education'), 'EDUCATION');
+  assert.equal(normalizeCatalogTierLabel('unknown-tier'), '');
+  assert.equal(normalizeCatalogTierLabel('Prototype Internal'), '');
+  assert.equal(
+    resolveProbeSubscriptionTier({ userTier: { id: 'g1-max-tier', name: 'Google AI Max' } }),
+    'MAX'
+  );
+  assert.equal(
+    resolveProbeSubscriptionTier({ userTier: { id: 'g1-student-plan', description: 'Includes full access to Gemini models for personal projects' } }),
+    'STUDENT'
+  );
+  assert.deepEqual(
+    ['ZETA', 'FREE', 'MAX', 'ULTRA', 'ALPHA'].sort(compareCatalogTiers),
+    ['ULTRA', 'FREE', 'ALPHA', 'MAX', 'ZETA']
+  );
+});
+
+test('P2-8, P2-9 & P2-17: Live 探针缺独立 other 桶计入 missingFamilies；Ultra 官方独立组不被吞并；daily_known 走双语词条', async () => {
+  const { buildLiveProbeResultFromRpc } = await import('../dist/core/account-probe.js');
+  const { buildArgonStatus, familyWindowsFromGroups, normalizeStoredGroups } = await import('../dist/core/quota.js');
+  const { getActiveLocale, setActiveLocale } = await import('../dist/core/i18n.js');
+  const nowSec = Math.floor(Date.now() / 1000);
+  const nowMs = nowSec * 1000;
+  const resetIso = new Date((nowSec + 3600) * 1000).toISOString();
+
+  // P2-8: 带显式 quotaBucketName 的 other 独立模型缺少配额时，Live 探针 missingFamilies 包含 'other'
+  const liveProbe = buildLiveProbeResultFromRpc(
+    {
+      userStatus: {
+        email: 'probe-other@example.invalid',
+        userTier: { id: 'g1-pro-tier', name: 'Google AI Pro' },
+        cascadeModelConfigData: {
+          clientModelConfigs: [
+            {
+              modelId: 'gemini-3.8-flash',
+              label: 'Gemini 3.8 Flash',
+              modelOrAlias: { model: 'gemini-3.8-flash' },
+              quotaInfo: { remainingFraction: 0.9, resetTime: resetIso },
+            },
+            {
+              modelId: 'qwen-3-max',
+              label: 'Qwen 3 Max',
+              modelOrAlias: { model: 'qwen-3-max' },
+              quotaBucketName: 'Qwen Independent Pool',
+              quotaInfo: {},
+            },
+          ],
+        },
+      },
+    },
+    {
+      groups: [
+        {
+          displayName: 'Gemini Models',
+          buckets: [{ bucketId: 'g-5h', window: '5h', remainingFraction: 0.9, resetTime: resetIso }],
+        },
+      ],
+    },
+  );
+  assert.ok(liveProbe);
+  assert.equal(liveProbe.quota.refresh_state.missingFamilies.includes('other'), true, '带显式独立桶且缺额度的 other 模型应计入 missingFamilies');
+  assert.equal(liveProbe.quota.refresh_state.complete, false);
+
+  // P2-9: Ultra 账号若官方 groups[] 显式返回了独立 Argon 分组，不得被兜底吞并入 Gemini 共享池
+  const ultraWithStandaloneArgonGroups = normalizeStoredGroups(
+    [
+      {
+        display_name: 'Gemini Models',
+        family: 'gemini',
+        buckets: [{ bucket_id: 'g-5h', window: '5h', remaining_fraction: 0.9, remaining_fraction_known: true, reset_time: resetIso, observed_at: nowSec }],
+      },
+      {
+        display_name: 'Gemini 4 Argon',
+        family: 'argon',
+        buckets: [{ bucket_id: 'argon-daily', window: 'daily', remaining_fraction: 0.45, remaining_fraction_known: true, reset_time: resetIso, observed_at: nowSec }],
+      },
+    ],
+    nowSec,
+    'live',
+  );
+  const fw = familyWindowsFromGroups(ultraWithStandaloneArgonGroups, nowMs);
+  const argonModels = [
+    {
+      name: 'gemini-4-argon',
+      model_id: 'gemini-4-argon',
+      display_name: 'Gemini 4 Argon',
+      family: 'argon',
+      is_argon: true,
+      disabled: false,
+      model_or_alias: null,
+      own_percentage: null,
+      own_percentage_known: false,
+      own_reset_time: null,
+      own_observed_at: null,
+      own_stale: false,
+      family_5h: null,
+      family_weekly: null,
+      percentage: 0,
+      percentage_known: false,
+      effective_percentage: null,
+      effective_known: false,
+      reset_time: '',
+      quota_source: 'live',
+      stale: false,
+    },
+  ];
+  const origLocale = getActiveLocale();
+  try {
+    setActiveLocale('zh-Hans');
+    const zhStatus = buildArgonStatus(argonModels, ultraWithStandaloneArgonGroups, fw, nowMs, 'ULTRA');
+    assert.equal(zhStatus.mode, 'standalone', 'Ultra 存在官方独立 Argon 分组时不得被 Gemini 共享池吞并');
+    assert.equal(zhStatus.period, 'daily');
+    assert.match(zhStatus.message, /每日配额已取得（剩余 45%）/);
+
+    setActiveLocale('en');
+    const enStatus = buildArgonStatus(argonModels, ultraWithStandaloneArgonGroups, fw, nowMs, 'ULTRA');
+    assert.match(enStatus.message, /daily quota retrieved \(45% remaining\)/);
+  } finally {
+    setActiveLocale(origLocale);
+  }
+});
+
+test('Ultra 防误降级与防闪降：mergeSubscriptionTier 原始免费串拦截、残缺云端刷新保留 ULTRA、展示融合防 5 秒窗口透出 FREE', async t => {
+  const {
+    isFreeSubscriptionTier,
+    isPaidSubscriptionTier,
+    mergeSubscriptionTier,
+  } = await import('../dist/core/account-probe.js');
+  const {
+    fuseAccountQuotaAcrossEnvironments,
+    mergeLiveQuotaWithSaved,
+    normalizeSubscriptionTier,
+  } = await import('../dist/core/ipc-projections.js');
+  const { buildDashboardAggregate } = await import('../dist/core/ipc/dashboard-aggregate.js');
+
+  const rawFreeVariants = [
+    'FREE',
+    'free-tier',
+    'g1-free-tier',
+    'free_tier',
+    'starter_tier',
+    'SUBSCRIPTION_TIER_FREE',
+    'Antigravity Starter Quota',
+    'Gemini Code Assist Free',
+  ];
+
+  // 1) isFreeSubscriptionTier / isPaidSubscriptionTier / mergeSubscriptionTier 单元契约
+  assert.equal(isPaidSubscriptionTier('ULTRA'), true);
+  assert.equal(isPaidSubscriptionTier('g1-ultra-lite-tier'), true);
+  assert.equal(isPaidSubscriptionTier('Google AI Ultra'), true);
+  for (const rawFree of rawFreeVariants) {
+    assert.equal(isFreeSubscriptionTier(rawFree), true, `${rawFree} 应归类为 FREE`);
+    assert.equal(isPaidSubscriptionTier(rawFree), false, `${rawFree} 不应归类为付费档`);
+    assert.equal(
+      mergeSubscriptionTier(rawFree, 'ULTRA', { allowFreeDowngrade: false }),
+      'ULTRA',
+      `allowFreeDowngrade=false 时必须拦截 ${rawFree} 并保留 ULTRA`
+    );
+    assert.equal(
+      mergeSubscriptionTier(rawFree, 'Google AI Ultra', { allowFreeDowngrade: false }),
+      'Google AI Ultra',
+      `allowFreeDowngrade=false 时必须拦截 ${rawFree} 并保留 Google AI Ultra`
+    );
+    assert.equal(
+      mergeSubscriptionTier(rawFree, 'ULTRA', { allowFreeDowngrade: true }),
+      rawFree,
+      `allowFreeDowngrade=true 时仍允许真实降级 (${rawFree})`
+    );
+  }
+
+  // 2) 残缺 live 探测（例如 RetrieveUserQuotaSummary 超时/失败导致 complete=false）
+  //    遇到 free_tier / Antigravity Starter Quota 时，必须保留已保存的 ULTRA
+  const { manager, acc } = await createTempManager(t);
+  const nowSec = Math.floor(Date.now() / 1000);
+  const nowMs = nowSec * 1000;
+  const reset5h = new Date(nowMs + 3600 * 1000).toISOString();
+  const reset7d = new Date(nowMs + 5 * 86400 * 1000).toISOString();
+  acc.quota = {
+    subscription_tier: 'ULTRA',
+    source: 'live',
+    last_updated: nowSec - 300,
+    is_forbidden: false,
+    model_forwarding_rules: {},
+    quota_groups: [
+      {
+        display_name: 'Gemini Models',
+        family: 'gemini',
+        buckets: [
+          { bucket_id: 'gemini-5h', window: '5h', remaining_fraction: 0.9, remaining_fraction_known: true, reset_time: reset5h, observed_at: nowSec - 300 },
+          { bucket_id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.8, remaining_fraction_known: true, reset_time: reset7d, observed_at: nowSec - 300 },
+        ],
+      },
+    ],
+    models: [
+      { name: 'gemini-3.8-flash', model_id: 'gemini-3.8-flash', family: 'gemini', percentage: 90, percentage_known: true, reset_time: reset5h },
+    ],
+  };
+  await manager.saveAccount(acc);
+
+  manager.probeLiveLanguageServer = async () => buildLiveProbeResultFromRpc(
+    {
+      email: acc.email,
+      userTier: { id: 'free_tier', name: 'Antigravity Starter Quota' },
+      cascadeModelConfigData: {
+        clientModelConfigs: [
+          { modelId: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash', quotaInfo: { remainingFraction: 0.88, resetTime: reset5h } },
+        ],
+      },
+    },
+    null,
+  );
+  const partialRefreshed = await manager.refreshQuota(acc.id, async () => { throw new Error('unexpected cloud call'); });
+  assert.equal(partialRefreshed.quota?.refresh_state?.complete, false);
+  assert.equal(partialRefreshed.quota?.subscription_tier, 'ULTRA', '残缺探测不得把 ULTRA 误降为 FREE');
+
+  // 3) fuseAccountQuotaAcrossEnvironments 与 mergeLiveQuotaWithSaved 防 5 秒缓存窗口闪现 FREE
+  const savedCloudPolluted = {
+    models: [{ name: 'gemini-3.8-flash', percentage: 90, percentage_known: true, reset_time: reset5h }],
+    quota_groups: [
+      {
+        display_name: 'Gemini Models',
+        family: 'gemini',
+        buckets: [{ bucket_id: 'gemini-5h', window: '5h', remaining_fraction: 0.9, remaining_fraction_known: true, reset_time: reset5h, observed_at: nowSec }],
+      },
+    ],
+    last_updated: nowSec,
+    is_forbidden: false,
+    subscription_tier: 'Antigravity Starter Quota',
+    model_forwarding_rules: {},
+    source: 'cloud',
+    refresh_state: { complete: true },
+  };
+  const slightlyOlderLiveUltra = {
+    models: [{ name: 'gemini-3.8-flash', percentage: 91, percentage_known: true, reset_time: reset5h }],
+    quota_groups: [
+      {
+        display_name: 'Gemini Models',
+        family: 'gemini',
+        buckets: [{ bucket_id: 'gemini-5h', window: '5h', remaining_fraction: 0.91, remaining_fraction_known: true, reset_time: reset5h, observed_at: nowSec - 3 }],
+      },
+    ],
+    last_updated: nowSec - 3,
+    is_forbidden: false,
+    subscription_tier: 'ULTRA',
+    model_forwarding_rules: {},
+    source: 'live',
+    refresh_state: { complete: true },
+  };
+  const fused = fuseAccountQuotaAcrossEnvironments({
+    email: acc.email,
+    savedQuota: savedCloudPolluted,
+    liveLocalQuota: slightlyOlderLiveUltra,
+    remoteSessions: [],
+    nowMs,
+  });
+  assert.equal(fused.quota?.subscription_tier, 'ULTRA', '本机 live 为 ULTRA 而云端 saved 略新且为 Starter 时展示层不得透出 FREE');
+
+  const incompleteLiveFree = {
+    ...slightlyOlderLiveUltra,
+    subscription_tier: 'Antigravity Starter Quota',
+    refresh_state: { complete: false },
+  };
+  const mergedIncomplete = mergeLiveQuotaWithSaved(
+    { ...slightlyOlderLiveUltra, subscription_tier: 'ULTRA' },
+    incompleteLiveFree,
+    nowMs
+  );
+  assert.equal(mergedIncomplete?.subscription_tier, 'ULTRA', 'liveComplete=false 时 mergeLiveQuotaWithSaved 不得覆写 ULTRA');
+
+  // 4) buildDashboardAggregate 无账号 / quotaOverview 为 null 时回落待确认，不得返回 FREE
+  const emptyAgg = await buildDashboardAggregate({
+    listAccounts: async () => ({ active_account_id: null, active_account: null, accounts: [], revision: 'empty' }),
+    getAutoSwitchConfig: async () => ({ enabled: false }),
+    probeLiveLanguageServer: async () => null,
+    getAccount: async () => null,
+    getAccountQuotaOverview: () => null,
+    getUsageSummary: async () => { throw new Error('isolated'); },
+    getPricingTable: async () => ({}),
+  });
+  assert.equal(emptyAgg.accounts?.activeTier, normalizeSubscriptionTier(''), '无账号/无概览时应返回待确认而非硬编码 FREE');
+});
+
+test('第三方核心配额池自适应：按实际活跃模型与组描述成员动态输出 Claude / Claude/GPT / GPT 名称与品牌图标', async t => {
+  const { manager, acc } = await createTempManager(t);
+  const nowMs = Date.now();
+  const reset5h = new Date(nowMs + 3 * 3600 * 1000).toISOString();
+  const resetWeekly = new Date(nowMs + 5 * 86400 * 1000).toISOString();
+
+  // 1) Antigravity 2.38.0 真实场景：组标题仍为旧名 "Claude and GPT models"，但成员与模型列表中仅有 Claude
+  manager.probeLiveLanguageServer = async () => buildLiveProbeResultFromRpc(
+    {
+      email: acc.email,
+      userTier: { id: 'g1-ultra-tier', name: 'Google AI Ultra' },
+      cascadeModelConfigData: {
+        clientModelConfigs: [
+          { modelId: 'gemini-4-neon-high', label: 'Gemini 4 Neon (High)', quotaBucketName: 'Gemini Models', quotaInfo: { remainingFraction: 0.9, resetTime: reset5h } },
+          { modelId: 'claude-opus-5-5-high', label: 'Claude Opus 5.5 (High)', quotaBucketName: 'Claude and GPT models', quotaInfo: { remainingFraction: 0.85, resetTime: reset5h } },
+          { modelId: 'claude-sonnet-5-5-medium', label: 'Claude Sonnet 5.5 (Medium)', quotaBucketName: 'Claude and GPT models', quotaInfo: { remainingFraction: 0.85, resetTime: reset5h } },
+        ],
+      },
+    },
+    {
+      groups: [
+        {
+          displayName: 'Gemini Models',
+          description: 'Models within this group: Gemini 4 Neon',
+          buckets: [{ bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.9, resetTime: reset5h }],
+        },
+        {
+          displayName: 'Claude and GPT models',
+          description: 'Models within this group: Claude Opus 5.5, Claude Sonnet 5.5',
+          buckets: [
+            { bucketId: 'claude-5h', window: '5h', remainingFraction: 0.85, resetTime: reset5h },
+            { bucketId: 'claude-weekly', window: 'weekly', remainingFraction: 0.72, resetTime: resetWeekly },
+          ],
+        },
+      ],
+    },
+  );
+  const refreshedClaudeOnly = await manager.refreshQuota(acc.id, async () => { throw new Error('unexpected cloud call'); });
+  const ipcClaudeOnly = projectAccountForIpcNormalized(refreshedClaudeOnly, manager, { includeOverviewFields: true });
+  const claudeOnlyGroup = ipcClaudeOnly.quotaGroups.find(g => g.key === 'claude');
+  assert.equal(claudeOnlyGroup?.displayName, 'Claude');
+  assert.equal(claudeOnlyGroup?.summaryLabel, 'Claude');
+  assert.deepEqual(claudeOnlyGroup?.brands, ['claude']);
+
+  // 2) 同时包含 Claude 与 GPT-OSS 模型：自动展示 Claude/GPT 与双品牌图标
+  manager.probeLiveLanguageServer = async () => buildLiveProbeResultFromRpc(
+    {
+      email: acc.email,
+      userTier: { id: 'g1-pro-tier', name: 'Google AI Pro' },
+      cascadeModelConfigData: {
+        clientModelConfigs: [
+          { modelId: 'gemini-4-hydrogen-high', label: 'Gemini 4 Hydrogen (High)', quotaBucketName: 'Gemini Models', quotaInfo: { remainingFraction: 0.9, resetTime: reset5h } },
+          { modelId: 'claude-sonnet-4-6', label: 'Claude Sonnet 4.6 (Thinking)', quotaBucketName: 'Claude and GPT models', quotaInfo: { remainingFraction: 0.8, resetTime: reset5h } },
+          { modelId: 'gpt-oss-120b-medium', label: 'GPT-OSS 120B (Medium)', quotaBucketName: 'Claude and GPT models', quotaInfo: { remainingFraction: 0.8, resetTime: reset5h } },
+        ],
+      },
+    },
+    {
+      groups: [
+        {
+          displayName: 'Claude and GPT models',
+          description: 'Models within this group: Claude Sonnet 4.6, GPT-OSS 120B',
+          buckets: [{ bucketId: 'claude-5h', window: '5h', remainingFraction: 0.8, resetTime: reset5h }],
+        },
+      ],
+    },
+  );
+  const refreshedDual = await manager.refreshQuota(acc.id, async () => { throw new Error('unexpected cloud call'); });
+  const ipcDual = projectAccountForIpcNormalized(refreshedDual, manager, { includeOverviewFields: true });
+  const dualGroup = ipcDual.quotaGroups.find(g => g.key === 'claude');
+  assert.equal(dualGroup?.displayName, 'Claude/GPT');
+  assert.equal(dualGroup?.summaryLabel, 'Claude/GPT');
+  assert.deepEqual(dualGroup?.brands, ['claude', 'gpt']);
+
+  // 3) 仅含 GPT 模型：自动展示 GPT 与单 OpenAI 品牌
+  manager.probeLiveLanguageServer = async () => buildLiveProbeResultFromRpc(
+    {
+      email: acc.email,
+      userTier: { id: 'g1-pro-tier', name: 'Google AI Pro' },
+      cascadeModelConfigData: {
+        clientModelConfigs: [
+          { modelId: 'gpt-5-high', label: 'GPT-5 (High)', quotaBucketName: 'Third-party Models', quotaInfo: { remainingFraction: 0.75, resetTime: reset5h } },
+        ],
+      },
+    },
+    {
+      groups: [
+        {
+          displayName: 'Third-party Models',
+          description: 'Models within this group: GPT-5',
+          buckets: [{ bucketId: 'claude-5h', window: '5h', remainingFraction: 0.75, resetTime: reset5h }],
+        },
+      ],
+    },
+  );
+  const refreshedGptOnly = await manager.refreshQuota(acc.id, async () => { throw new Error('unexpected cloud call'); });
+  const ipcGptOnly = projectAccountForIpcNormalized(refreshedGptOnly, manager, { includeOverviewFields: true });
+  const gptOnlyGroup = ipcGptOnly.quotaGroups.find(g => g.key === 'claude');
+  assert.equal(gptOnlyGroup?.displayName, 'GPT');
+  assert.equal(gptOnlyGroup?.summaryLabel, 'GPT');
+  assert.deepEqual(gptOnlyGroup?.brands, ['gpt']);
+});
+
+
 
 
 

@@ -1,14 +1,16 @@
-// Ported from Enzoo404/gravitybox (MIT License) v1.1.2 — https://github.com/Enzoo404/gravitybox
-// Windows adaptation: AntigravityBox project.
-import { lstat, mkdir, rename, readFile, open } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { createHash } from 'node:crypto';
+import { lstat, mkdir, readFile, readdir, open } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { atomicJson } from './files.js';
 import { bt } from './i18n.js';
-import { isRegularUserFile } from '../windows/paths.js';
+import { atomicRenameWithRetry, isOwnedByCurrentUser } from './platform/index.js';
 export interface JournalMove {
     from: string;
     to: string;
     identity?: string;
+    destIdentity?: string;
+    size?: number;
+    digest?: string;
 }
 interface MoveTransaction {
     phase: 'prepared' | 'committed' | 'rolled-back' | 'recovery-required';
@@ -18,9 +20,110 @@ interface MoveTransaction {
 export type MaintenanceManifest = Record<string, any> & {
     transaction?: MoveTransaction;
 };
+export type JournalMoveFn = (from: string, to: string) => Promise<void>;
+
+const MAX_FULL_HASH_BYTES = 4 * 1024 * 1024;
+const SAMPLE_CHUNK_BYTES = 64 * 1024;
+const MAX_DIR_FINGERPRINT_ENTRIES = 5000;
+
+async function defaultMovePath(from: string, to: string): Promise<void> {
+    await atomicRenameWithRetry(from, to, { allowCrossDevice: true });
+}
+
+async function hashFileContent(filePath: string, size: number): Promise<string> {
+    const hash = createHash('sha256');
+    hash.update(`file:${size}:`);
+    if (size === 0) {
+        return hash.digest('hex');
+    }
+    if (size <= MAX_FULL_HASH_BYTES) {
+        hash.update(await readFile(filePath));
+        return hash.digest('hex');
+    }
+    const fh = await open(filePath, 'r');
+    try {
+        const headBuf = Buffer.allocUnsafe(SAMPLE_CHUNK_BYTES);
+        const headRead = await fh.read(headBuf, 0, SAMPLE_CHUNK_BYTES, 0);
+        hash.update(headBuf.subarray(0, headRead.bytesRead));
+        const midOffset = Math.max(0, Math.floor((size - SAMPLE_CHUNK_BYTES) / 2));
+        const midBuf = Buffer.allocUnsafe(SAMPLE_CHUNK_BYTES);
+        const midRead = await fh.read(midBuf, 0, SAMPLE_CHUNK_BYTES, midOffset);
+        hash.update(midBuf.subarray(0, midRead.bytesRead));
+        const tailOffset = Math.max(0, size - SAMPLE_CHUNK_BYTES);
+        const tailBuf = Buffer.allocUnsafe(SAMPLE_CHUNK_BYTES);
+        const tailRead = await fh.read(tailBuf, 0, SAMPLE_CHUNK_BYTES, tailOffset);
+        hash.update(tailBuf.subarray(0, tailRead.bytesRead));
+    } finally {
+        await fh.close().catch(() => {});
+    }
+    return hash.digest('hex');
+}
+
+async function computePathFingerprint(targetPath: string): Promise<{ size: number; digest: string } | null> {
+    let rootStat;
+    try {
+        rootStat = await lstat(targetPath);
+    } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+        throw error;
+    }
+    if (rootStat.isSymbolicLink()) {
+        throw Error(bt('maintenance.journal.err.symlink'));
+    }
+    if (rootStat.isFile()) {
+        return {
+            size: rootStat.size,
+            digest: await hashFileContent(targetPath, rootStat.size),
+        };
+    }
+    if (!rootStat.isDirectory()) {
+        return null;
+    }
+    let totalBytes = 0;
+    let hashedBytes = 0;
+    let count = 0;
+    const entries: string[] = [];
+    const walk = async (dir: string, relPrefix: string): Promise<boolean> => {
+        const names = (await readdir(dir)).sort();
+        for (const name of names) {
+            if (++count > MAX_DIR_FINGERPRINT_ENTRIES) return false;
+            const full = join(dir, name);
+            const rel = relPrefix ? `${relPrefix}/${name}` : name;
+            const st = await lstat(full);
+            if (st.isSymbolicLink()) {
+                throw Error(bt('maintenance.journal.err.symlink'));
+            }
+            if (st.isDirectory()) {
+                entries.push(`d:${rel}`);
+                const ok = await walk(full, rel);
+                if (!ok) return false;
+            } else if (st.isFile()) {
+                totalBytes += st.size;
+                let filePart = '';
+                if (hashedBytes + st.size <= MAX_FULL_HASH_BYTES) {
+                    hashedBytes += st.size;
+                    filePart = `:${await hashFileContent(full, st.size)}`;
+                }
+                entries.push(`f:${rel}:${st.size}${filePart}`);
+            } else {
+                entries.push(`o:${rel}`);
+            }
+        }
+        return true;
+    };
+    const complete = await walk(targetPath, '');
+    if (!complete) return null;
+    const hash = createHash('sha256');
+    hash.update(`dir:${totalBytes}:${entries.length}:`);
+    for (const line of entries) {
+        hash.update(line).update('\n');
+    }
+    return { size: totalBytes, digest: hash.digest('hex') };
+}
+
 async function identity(path: string): Promise<string | null> {
     try {
-        const stat = await lstat(path);
+        const stat = await (process.platform === 'win32' ? lstat(path, { bigint: true }) : lstat(path));
         if (stat.isSymbolicLink())
             throw Error(bt('maintenance.journal.err.symlink'));
         return `${stat.dev}:${stat.ino}`;
@@ -49,7 +152,12 @@ async function persistDirectories(...paths: string[]) {
     }
 }
 /** Roll back only exact objects moved by this transaction; never overwrite a regenerated path. */
-export async function reconcileMoves(path: string, manifest: MaintenanceManifest, guard: (move: JournalMove) => Promise<void>): Promise<void> {
+export async function reconcileMoves(
+    path: string,
+    manifest: MaintenanceManifest,
+    guard: (move: JournalMove) => Promise<void>,
+    moveImpl: JournalMoveFn = defaultMovePath
+): Promise<void> {
     const transaction = manifest.transaction;
     if (!transaction || ['committed', 'rolled-back'].includes(transaction.phase))
         return;
@@ -58,14 +166,76 @@ export async function reconcileMoves(path: string, manifest: MaintenanceManifest
         try {
             await guard(move);
             const [from, to] = await Promise.all([identity(move.from), identity(move.to)]);
-            if (from === move.identity)
+            if (from === move.identity && to === null)
                 continue;
-            if (from !== null || to !== move.identity) {
+            if (from !== null && to !== null) {
+                // 7-02: 跨盘移动已落盘目的副本但删源中途失败时，源目录根 inode 可能未变但内部已残缺。
+                // 仅当源对象 identity 未变、完整内容指纹严格匹配且目的端不是本次移动副本（如移动前已有外部占位文件）时，
+                // 才说明源端从未受损可安全跳过；否则必须标记 recovery-required 并保留副本。
+                const fromFp = (typeof move.size === 'number' && typeof move.digest === 'string')
+                    ? await computePathFingerprint(move.from)
+                    : null;
+                const sourceIntact = Boolean(
+                    from === move.identity &&
+                    fromFp &&
+                    fromFp.size === move.size &&
+                    fromFp.digest === move.digest
+                );
+                if (sourceIntact) {
+                    const toFp = (typeof move.size === 'number' && typeof move.digest === 'string')
+                        ? await computePathFingerprint(move.to)
+                        : null;
+                    const toLooksLikeOurCopy = Boolean(
+                        (typeof move.destIdentity === 'string' && to === move.destIdentity) ||
+                        (toFp && toFp.size === move.size && toFp.digest === move.digest)
+                    );
+                    if (!toLooksLikeOurCopy) {
+                        continue;
+                    }
+                }
+                complete = false;
+                continue;
+            }
+            if (
+                from !== null &&
+                to === null &&
+                typeof move.size === 'number' &&
+                typeof move.digest === 'string'
+            ) {
+                const fromFp = await computePathFingerprint(move.from);
+                if (fromFp && fromFp.size === move.size && fromFp.digest === move.digest) {
+                    move.identity = from;
+                    continue;
+                }
+            }
+            let matchesDest = to !== null && (
+                to === move.identity ||
+                (typeof move.destIdentity === 'string' && to === move.destIdentity)
+            );
+            if (
+                !matchesDest &&
+                from === null &&
+                to !== null &&
+                move.destIdentity === undefined &&
+                typeof move.size === 'number' &&
+                typeof move.digest === 'string'
+            ) {
+                const toFp = await computePathFingerprint(move.to);
+                if (toFp && toFp.size === move.size && toFp.digest === move.digest) {
+                    move.destIdentity = to;
+                    matchesDest = true;
+                }
+            }
+            if (from !== null || !matchesDest) {
                 complete = false;
                 continue;
             }
             await mkdir(dirname(move.from), { recursive: true });
-            await rename(move.to, move.from);
+            await moveImpl(move.to, move.from);
+            const restoredFromId = await identity(move.from);
+            if (restoredFromId && restoredFromId !== move.identity) {
+                move.identity = restoredFromId;
+            }
             await persistDirectories(move.to, move.from);
         }
         catch {
@@ -77,7 +247,15 @@ export async function reconcileMoves(path: string, manifest: MaintenanceManifest
     if (!complete)
         throw Error(bt('maintenance.journal.err.reconcile_blocked'));
 }
-export async function executeMoves(path: string, manifest: MaintenanceManifest, moves: JournalMove[], guard: (move: JournalMove) => Promise<void>, committedPatch: Record<string, unknown> = {}, persist = atomicJson): Promise<void> {
+export async function executeMoves(
+    path: string,
+    manifest: MaintenanceManifest,
+    moves: JournalMove[],
+    guard: (move: JournalMove) => Promise<void>,
+    committedPatch: Record<string, unknown> = {},
+    persist = atomicJson,
+    moveImpl: JournalMoveFn = defaultMovePath
+): Promise<void> {
     const simulated = new Map<string, string | null>();
     for (const move of moves)
         for (const targetPath of [move.from, move.to]) {
@@ -90,6 +268,11 @@ export async function executeMoves(path: string, manifest: MaintenanceManifest, 
         if (!source || simulated.get(move.to) !== null)
             throw Error(bt('maintenance.journal.err.path_changed_before'));
         move.identity = source;
+        const fp = await computePathFingerprint(move.from);
+        if (fp) {
+            move.size = fp.size;
+            move.digest = fp.digest;
+        }
         simulated.set(move.from, null);
         simulated.set(move.to, source);
     }
@@ -102,14 +285,19 @@ export async function executeMoves(path: string, manifest: MaintenanceManifest, 
             if (await identity(move.from) !== move.identity || await identity(move.to) !== null)
                 throw Error(bt('maintenance.journal.err.path_changed_during'));
             await mkdir(dirname(move.to), { recursive: true, mode: 0o700 });
-            await rename(move.from, move.to);
+            await moveImpl(move.from, move.to);
+            const movedDestId = await identity(move.to);
+            if (movedDestId && movedDestId !== move.identity) {
+                move.destIdentity = movedDestId;
+                await persist(path, manifest);
+            }
             await persistDirectories(move.from, move.to);
         }
         await persist(path, { ...manifest, ...committedPatch, transaction: { ...manifest.transaction, phase: 'committed' } });
     }
     catch (error) {
         try {
-            await reconcileMoves(path, manifest, guard);
+            await reconcileMoves(path, manifest, guard, moveImpl);
         }
         catch {
             throw Error(bt('maintenance.journal.err.incomplete_recovery'));
@@ -119,11 +307,18 @@ export async function executeMoves(path: string, manifest: MaintenanceManifest, 
 }
 export async function readMaintenanceManifest(path: string): Promise<MaintenanceManifest> {
     const stat = await lstat(path);
-    if (!isRegularUserFile(stat))
+    if (!stat.isFile() || stat.isSymbolicLink() || !isOwnedByCurrentUser(stat))
         throw Error(bt('maintenance.journal.err.manifest_identity'));
     const manifest = JSON.parse(await readFile(path, 'utf8')) as MaintenanceManifest;
     if (manifest.transaction && (!Array.isArray(manifest.transaction.moves) || !['prepared', 'committed', 'rolled-back', 'recovery-required'].includes(manifest.transaction.phase)
-        || manifest.transaction.moves.some(move => typeof move.from !== 'string' || typeof move.to !== 'string' || !/^\d+:\d+$/.test(move.identity ?? ''))))
+        || manifest.transaction.moves.some(move =>
+            typeof move.from !== 'string'
+            || typeof move.to !== 'string'
+            || !/^\d+:\d+$/.test(move.identity ?? '')
+            || (move.destIdentity !== undefined && (typeof move.destIdentity !== 'string' || !/^\d+:\d+$/.test(move.destIdentity)))
+            || (move.size !== undefined && (typeof move.size !== 'number' || !Number.isSafeInteger(move.size) || move.size < 0))
+            || (move.digest !== undefined && (typeof move.digest !== 'string' || !/^[a-f0-9]{64}$/.test(move.digest)))
+        )))
         throw Error(bt('maintenance.journal.err.manifest_invalid'));
     return manifest;
 }

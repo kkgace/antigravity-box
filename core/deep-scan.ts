@@ -1,5 +1,3 @@
-// Ported from Enzoo404/gravitybox (MIT License) v1.1.2 — https://github.com/Enzoo404/gravitybox
-// Windows adaptation: AntigravityBox project.
 import type { PluginCatalog } from './plugin-catalog.js';
 import { bt } from './i18n.js';
 export const DEEP_STEPS = [
@@ -15,19 +13,25 @@ export type DeepReport = { schema:1;scope?:'metadata'|'navigation';startedAt:str
 export interface DeepPage {
   invoke(method:string,...args:unknown[]):Promise<any>;
 }
+function userInterventionError(): Error {
+  const err = new Error(bt('deep_scan.err.user_intervened'));
+  err.name = 'UserIntervention';
+  return err;
+}
+
 export async function traverseDeep(page:DeepPage, signal:AbortSignal, onSample:(view:any)=>Promise<void>, onStep:(step:DeepStep,index:number)=>void,onRestored:(value:any)=>void=()=>{}) {
   const steps:DeepStep[]=[];let restoration:any;
   const ready=await page.invoke('begin');if(!ready?.ok)throw new Error(ready?.message??bt('deep_scan.err.begin_failed'));
   try {
     for(const [index,step]of DEEP_STEPS.entries()) {
       signal.throwIfAborted();const result=await page.invoke('step',step.id);signal.throwIfAborted();
-      if(result?.userIntervened)throw new Error(bt('deep_scan.err.user_intervened'));
+      if(result?.userIntervened)throw userInterventionError();
       const row:DeepStep={...step,name:bt(`deep_scan.step.${step.id}`,undefined,step.name),state:result?.limited?'limited':result?.ok?'visited':'unavailable',message:result?.message??bt('deep_scan.msg.entry_unavailable'),samples:0};
       if(result?.ok){
         for(let scroll=0;scroll<12;scroll++){
-          signal.throwIfAborted();const view=await page.invoke('sample');if(view?.userIntervened)throw new Error(bt('deep_scan.err.user_intervened'));await onSample(view);row.samples++;
+          signal.throwIfAborted();const view=await page.invoke('sample');if(view?.userIntervened)throw userInterventionError();await onSample(view);row.samples++;
           if(!['marketplace','installed','history','settings-general','settings-app','settings-appearance','settings-shortcuts','model-usage'].includes(step.id))break;
-          const moved=await page.invoke('scroll');if(moved?.userIntervened)throw new Error(bt('deep_scan.err.user_intervened'));if(!moved?.more)break;
+          const moved=await page.invoke('scroll');if(moved?.userIntervened)throw userInterventionError();if(!moved?.more)break;
           if(scroll===11){row.state='limited';row.message=bt('deep_scan.msg.scroll_limit');}
         }
       }

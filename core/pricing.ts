@@ -1,11 +1,16 @@
-// Ported from Enzoo404/gravitybox (MIT License) v1.1.2 — https://github.com/Enzoo404/gravitybox
-// Windows adaptation: AntigravityBox project.
-import { normalizeModelId, stripModelProviderPrefix } from './model-identity.js';
+import {
+  normalizeModelId,
+  stripModelProviderPrefix,
+  THINKING_EFFORT_DISPLAY_TOKENS,
+  THINKING_EFFORT_SUFFIX_TOKENS,
+  TIERED_OR_THINKING_EFFORT_SUFFIX_RE,
+} from './model-identity.js';
 import {
   MODEL_PRICES,
   getEffectiveModelPriceAlias,
-  FEED_MODEL_KEYS,
+  getEffectiveFeedModelKeys,
   CATALOG_PRICING_VERSION,
+  CATALOG_PRICING_UPDATED_AT,
   getEffectiveActiveModelKeys,
   getEffectiveModelDisplayName,
 } from './model-catalog.js';
@@ -71,12 +76,14 @@ export type ApiPricingEntry = ApiPricing | ApiPricingInterval[];
 export const DEFAULT_PRICING_FEED_URLS = [
   'https://raw.githubusercontent.com/Enzoo404/gravitybox/main/assets/pricing-feed.json',
   'https://cdn.jsdelivr.net/gh/Enzoo404/gravitybox@main/assets/pricing-feed.json',
+  'https://api.github.com/repos/Enzoo404/gravitybox/contents/assets/pricing-feed.json?ref=main',
 ];
 
 export const PRICING_METADATA = {
   version: CATALOG_PRICING_VERSION || '2026-11-13',
+  updatedAt: CATALOG_PRICING_UPDATED_AT || '',
   sourceUrl: 'https://cloud.google.com/vertex-ai/pricing',
-  effectiveDate: '2026-11-01',
+  effectiveDate: '2026-12-01',
   currency: 'USD',
   conditions: 'List prices for standard context tier, input caching enabled, per million tokens',
 };
@@ -87,7 +94,13 @@ function mergeIntervalProvenance(
   iv: ApiPricingInterval,
   baseProv?: ApiPricing['provenance']
 ): ApiPricing['provenance'] | undefined {
-  if (!baseProv) return iv.provenance;
+  if (!baseProv) {
+    if (!iv.provenance && !iv.validFrom && !iv.validUntil) return undefined;
+    const prov: NonNullable<ApiPricing['provenance']> = { ...(iv.provenance ?? {}) };
+    if (!prov.validUntil && iv.validUntil) prov.validUntil = iv.validUntil;
+    if (!prov.validFrom && iv.validFrom) prov.validFrom = iv.validFrom;
+    return prov;
+  }
   const mergedProv: NonNullable<ApiPricing['provenance']> = {
     ...baseProv,
     ...(iv.provenance ?? {}),
@@ -101,6 +114,62 @@ function mergeIntervalProvenance(
     else delete mergedProv.validFrom;
   }
   return mergedProv;
+}
+
+/**
+ * 计算当前时刻下价格表中所有时序条目的有效窗口指纹。
+ * 用于在跨越 UTC 零点调价/促销到期边界时自动触发 pricingRevision 与多层汇总缓存失效。
+ */
+export function computeActivePricingWindowSignature(
+  rawTable: Record<string, ApiPricingEntry> | null | undefined,
+  timestampSeconds = Math.floor(Date.now() / 1000)
+): string {
+  if (!rawTable || typeof rawTable !== 'object') return '';
+  const eventMs = timestampSeconds * 1000;
+  const parts: string[] = [];
+  const keys = Object.keys(rawTable).sort();
+  for (const key of keys) {
+    const entry = rawTable[key];
+    if (!entry || !isTemporalPricingEntry(entry)) continue;
+    const intervals = Array.isArray(entry)
+      ? entry
+      : (Array.isArray(entry.intervals) && entry.intervals.length > 0 ? entry.intervals : null);
+    if (intervals) {
+      let matchedIdx = -1;
+      for (let i = 0; i < intervals.length; i += 1) {
+        const iv = intervals[i]!;
+        const fromMs = iv.validFrom ? Date.parse(iv.validFrom) : Number.NEGATIVE_INFINITY;
+        const untilMs = iv.validUntil ? Date.parse(iv.validUntil) : Number.POSITIVE_INFINITY;
+        if (eventMs >= fromMs && eventMs < untilMs) {
+          matchedIdx = i;
+          break;
+        }
+      }
+      if (matchedIdx < 0) {
+        for (let i = 0; i < intervals.length; i += 1) {
+          const iv = intervals[i]!;
+          if (!iv.validUntil) continue;
+          const untilMs = Date.parse(iv.validUntil);
+          const fromMs = iv.validFrom ? Date.parse(iv.validFrom) : Number.NEGATIVE_INFINITY;
+          if (eventMs >= fromMs && eventMs >= untilMs && eventMs <= untilMs + 1000) {
+            matchedIdx = i;
+            break;
+          }
+        }
+      }
+      const matched = matchedIdx >= 0 ? intervals[matchedIdx] : null;
+      const untilRaw = matched?.provenance?.validUntil ?? matched?.validUntil ?? null;
+      const expired = Boolean(untilRaw && Date.parse(untilRaw) < eventMs);
+      parts.push(`${key}:${matchedIdx}:${expired ? 'e' : 'a'}`);
+    } else if (!Array.isArray(entry)) {
+      const untilRaw = entry.provenance?.validUntil ?? null;
+      const fromRaw = entry.provenance?.validFrom ?? null;
+      const beforeFrom = Boolean(fromRaw && eventMs < Date.parse(fromRaw));
+      const expired = Boolean(untilRaw && Date.parse(untilRaw) < eventMs);
+      parts.push(`${key}:${beforeFrom ? 'p' : expired ? 'e' : 'a'}`);
+    }
+  }
+  return parts.join(';');
 }
 
 export function isTemporalPricingEntry(entry: ApiPricingEntry | undefined): boolean {
@@ -134,6 +203,23 @@ export function resolveContextTierPricing(pricing: ApiPricing, promptTokens: num
   };
 }
 
+const intervalBoundsCache = new WeakMap<
+  ApiPricingInterval,
+  { validFrom?: string | null; validUntil?: string | null; fromMs: number; untilMs: number }
+>();
+
+function getIntervalBoundsMs(interval: ApiPricingInterval): { fromMs: number; untilMs: number } {
+  const hit = intervalBoundsCache.get(interval);
+  if (hit && hit.validFrom === interval.validFrom && hit.validUntil === interval.validUntil) {
+    return hit;
+  }
+  const fromMs = interval.validFrom ? Date.parse(interval.validFrom) : Number.NEGATIVE_INFINITY;
+  const untilMs = interval.validUntil ? Date.parse(interval.validUntil) : Number.POSITIVE_INFINITY;
+  const next = { validFrom: interval.validFrom, validUntil: interval.validUntil, fromMs, untilMs };
+  intervalBoundsCache.set(interval, next);
+  return next;
+}
+
 export function resolvePricingForTimestamp(
   entry: ApiPricingEntry | undefined,
   timestampSeconds: number,
@@ -156,8 +242,7 @@ export function resolvePricingForTimestamp(
 
   let match: ApiPricingInterval | null = null;
   for (const interval of intervals) {
-    const fromMs = interval.validFrom ? Date.parse(interval.validFrom) : Number.NEGATIVE_INFINITY;
-    const untilMs = interval.validUntil ? Date.parse(interval.validUntil) : Number.POSITIVE_INFINITY;
+    const { fromMs, untilMs } = getIntervalBoundsMs(interval);
     if (eventMs >= fromMs && eventMs < untilMs) {
       match = interval;
       break;
@@ -168,8 +253,7 @@ export function resolvePricingForTimestamp(
   if (!match) {
     for (const interval of intervals) {
       if (interval.validUntil) {
-        const untilMs = Date.parse(interval.validUntil);
-        const fromMs = interval.validFrom ? Date.parse(interval.validFrom) : Number.NEGATIVE_INFINITY;
+        const { fromMs, untilMs } = getIntervalBoundsMs(interval);
         if (eventMs >= fromMs && eventMs >= untilMs && eventMs <= untilMs + 1000) {
           match = interval;
           break;
@@ -182,6 +266,11 @@ export function resolvePricingForTimestamp(
 
   const baseProv = !Array.isArray(entry) ? entry.provenance : undefined;
   const mergedProvenance = mergeIntervalProvenance(match, baseProv);
+  const cwSource = match.cacheWrite !== undefined
+    ? match.cacheWrite
+    : !Array.isArray(entry) && entry.cacheWrite !== undefined
+      ? entry.cacheWrite
+      : undefined;
   const tierSource = match.contextTiers !== undefined
     ? match.contextTiers
     : !Array.isArray(entry) && entry.contextTiers !== undefined
@@ -189,19 +278,19 @@ export function resolvePricingForTimestamp(
       : undefined;
 
   return {
-    model: match.model ?? fallbackModelName ?? (!Array.isArray(entry) ? entry.model : ''),
+    model: match.model?.trim() || fallbackModelName?.trim() || (!Array.isArray(entry) ? entry.model : ''),
     input: match.input,
     output: match.output,
     cached: match.cached,
-    ...(match.cacheWrite !== undefined ? { cacheWrite: match.cacheWrite } : {}),
+    ...(cwSource !== undefined ? { cacheWrite: cwSource } : {}),
     ...(tierSource !== undefined ? { contextTiers: tierSource } : {}),
     provenance: mergedProvenance,
-    ...(entry && !Array.isArray(entry) && entry.intervals ? { intervals: entry.intervals } : {}),
   };
 }
 
 export function priceStatus(price: ApiPricing | ApiPricingInterval[], now = Date.now()) {
-  const p = Array.isArray(price) ? resolvePricingForTimestamp(price, Math.floor(now / 1000)) : price;
+  const hasIntervals = Array.isArray(price) || (Array.isArray(price?.intervals) && price.intervals.length > 0);
+  const p = hasIntervals ? resolvePricingForTimestamp(price, Math.floor(now / 1000)) : (price as ApiPricing);
   if (!p) return 'historical';
   if (p.provenance?.validUntil && Date.parse(p.provenance.validUntil) < now) return 'expired';
   return p.provenance?.verification === 'confirmed' ? 'confirmed' : p.provenance?.verification === 'user' ? 'user' : 'historical';
@@ -209,7 +298,9 @@ export function priceStatus(price: ApiPricing | ApiPricingInterval[], now = Date
 
 const SORTED_DEFAULT_PRICE_KEYS = Object.keys(DEFAULT_API_PRICES).sort((a, b) => b.length - a.length);
 const PRICING_TABLE_SORTED_KEYS_CACHE = new WeakMap<object, readonly string[]>();
-const SUFFIX_VARIANT_RE = /^(?:xhigh|extra-high|extra-low|high|medium|low|thinking|latest|preview|trial|\d{8}|\d{4}-\d{2}-\d{2}|\d{3})(?:-thinking)?(?:-(?:\d{8}|\d{4}-\d{2}-\d{2}|\d{2}-\d{2}))?$/;
+const SUFFIX_VARIANT_RE = new RegExp(
+  `^(?:tiered(?:-(?:${THINKING_EFFORT_SUFFIX_TOKENS}|latest|preview|trial))?|(?:${THINKING_EFFORT_SUFFIX_TOKENS}|latest|preview|trial|\\d{8}|\\d{4}-\\d{2}-\\d{2}|\\d{3}))(?:-thinking)?(?:-(?:\\d{8}|\\d{4}-\\d{2}-\\d{2}|\\d{2}-\\d{2}))?$`
+);
 
 function getSortedPricingTableKeys(pricingTable: Record<string, ApiPricingEntry>): readonly string[] {
   if (pricingTable === DEFAULT_API_PRICES) return SORTED_DEFAULT_PRICE_KEYS;
@@ -290,21 +381,30 @@ export function calculateEstimatedUsd(
   cacheWriteTokens = 0
 ): number {
   let resolvedPricing: ApiPricing;
-  if (Array.isArray(pricing)) {
+  if (Array.isArray(pricing) || (Array.isArray(pricing.intervals) && pricing.intervals.length > 0)) {
     const r = resolvePricingForTimestamp(pricing, Math.floor(Date.now() / 1000));
     if (!r) throw Error(bt('pricing.err.usage_or_rate_invalid'));
     resolvedPricing = r;
   } else {
     resolvedPricing = pricing;
   }
-  if (![inputTokens, outputTokens, cachedTokens, cacheWriteTokens].every(n => Number.isFinite(n) && n >= 0)) {
+  if (
+    !Number.isFinite(inputTokens) || inputTokens < 0 ||
+    !Number.isFinite(outputTokens) || outputTokens < 0 ||
+    !Number.isFinite(cachedTokens) || cachedTokens < 0 ||
+    !Number.isFinite(cacheWriteTokens) || cacheWriteTokens < 0
+  ) {
     throw Error(bt('pricing.err.usage_or_rate_invalid'));
   }
   const effectivePricing = resolveContextTierPricing(resolvedPricing, inputTokens + cachedTokens + cacheWriteTokens);
   if (cacheWriteTokens > 0 && (!Number.isFinite(effectivePricing.cacheWrite) || effectivePricing.cacheWrite! < 0)) {
     throw new Error(bt('pricing.err.cache_write_unconfigured'));
   }
-  if (![effectivePricing.input, effectivePricing.output, effectivePricing.cached].every(n => Number.isFinite(n) && n >= 0)) {
+  if (
+    !Number.isFinite(effectivePricing.input) || effectivePricing.input < 0 ||
+    !Number.isFinite(effectivePricing.output) || effectivePricing.output < 0 ||
+    !Number.isFinite(effectivePricing.cached) || effectivePricing.cached < 0
+  ) {
     throw Error(bt('pricing.err.usage_or_rate_invalid'));
   }
   const cost =
@@ -339,7 +439,7 @@ export function validatePricingIntervals(value: ApiPricingInterval[], key: strin
 
 export function validateRawPrices(table: unknown): Record<string, ApiPricingEntry> {
   if (!table || typeof table !== 'object' || Array.isArray(table)) throw Error(bt('pricing.err.table_invalid'));
-  const result: Record<string, ApiPricingEntry> = {};
+  const result: Record<string, ApiPricingEntry> = Object.create(null);
   for (const [key, value] of Object.entries(table)) {
     if (['__proto__', 'constructor', 'prototype'].includes(key)) throw Error(bt('pricing.err.illegal_entry_name', { key }));
     if (Array.isArray(value)) {
@@ -378,27 +478,50 @@ export function mergePricingEntries(
     try {
       const validated = validateRawPrices({ [key]: value });
       const incoming = validated[key];
-      const base = merged[key];
+      const base = Object.hasOwn(merged, key) ? merged[key] : undefined;
       const baseProv = base && !Array.isArray(base) ? base.provenance : undefined;
+      let nextEntry: ApiPricingEntry | undefined = incoming;
       if (incoming && baseProv) {
         if (Array.isArray(incoming)) {
-          for (const iv of incoming) {
-            iv.provenance = mergeIntervalProvenance(iv, baseProv);
-          }
+          nextEntry = incoming.map((iv) => ({
+            ...iv,
+            provenance: mergeIntervalProvenance(iv, baseProv),
+          }));
         } else {
-          if (incoming.provenance) {
-            incoming.provenance = { ...baseProv, ...incoming.provenance };
-          } else {
-            incoming.provenance = { ...baseProv };
+          const hasIncomingIntervals = Array.isArray(incoming.intervals) && incoming.intervals.length > 0;
+          const sanitizedBaseProv: NonNullable<ApiPricing['provenance']> = { ...baseProv };
+          if (!hasIncomingIntervals) {
+            delete sanitizedBaseProv.validFrom;
+            delete sanitizedBaseProv.validUntil;
           }
-          if (Array.isArray(incoming.intervals)) {
-            for (const iv of incoming.intervals) {
-              iv.provenance = mergeIntervalProvenance(iv, baseProv);
-            }
-          }
+          nextEntry = {
+            ...incoming,
+            provenance: incoming.provenance
+              ? { ...sanitizedBaseProv, ...incoming.provenance }
+              : sanitizedBaseProv,
+            ...(hasIncomingIntervals
+              ? {
+                  intervals: incoming.intervals!.map((iv) => ({
+                    ...iv,
+                    provenance: mergeIntervalProvenance(iv, baseProv),
+                  })),
+                }
+              : {}),
+          };
         }
+      } else if (incoming) {
+        nextEntry = Array.isArray(incoming)
+          ? incoming.map((iv) => ({ ...iv }))
+          : {
+              ...incoming,
+              ...(Array.isArray(incoming.intervals)
+                ? { intervals: incoming.intervals.map((iv) => ({ ...iv })) }
+                : {}),
+            };
       }
-      Object.assign(merged, validated);
+      if (nextEntry) {
+        merged[key] = nextEntry;
+      }
       if (acceptedKeys) acceptedKeys.add(key);
     } catch {
       warnings.push(warningPrefix + key);
@@ -416,7 +539,7 @@ function buildKnownPricedKeys(
   extraPricingKeys?: Iterable<string>
 ): Set<string> {
   const known = new Set<string>();
-  for (const k of FEED_MODEL_KEYS) {
+  for (const k of getEffectiveFeedModelKeys()) {
     const norm = normalizeModelId(k);
     if (norm) known.add(norm);
   }
@@ -463,6 +586,18 @@ function isPricedCatalogFlashLiteModel(
   return knownPricedKeys.has(normId) || (Boolean(normKey) && knownPricedKeys.has(normKey));
 }
 
+function isTieredVariantModelId(rawId: string): boolean {
+  const id = stripModelProviderPrefix(String(rawId ?? '')).trim();
+  if (!id) return false;
+  if (
+    /^(?:chat_|tab_)/i.test(id) ||
+    /(?:^|[-_])(?:image|flash[-_]lite|safety[-_]le|control|exp[-_][a-z0-9]+|trial)(?:$|[-_])/i.test(id)
+  ) {
+    return false;
+  }
+  return /(?:^|[-_])tiered(?:$|[-_])/i.test(id);
+}
+
 export function isInternalNonChatModelId(rawId: string): boolean {
   const id = stripModelProviderPrefix(String(rawId ?? '')).trim();
   if (!id) return false;
@@ -487,7 +622,8 @@ export function canonicalActivePricingKeys(
     const normBase = normalizeModelId(baseId);
     const matched = matchPricingKeys(baseId, extraPricingKeys);
     const isPricedFlashLite = isPricedCatalogFlashLiteModel(baseId, matched, knownPricedKeys);
-    if (!baseId || (!effectiveActive.has(normBase) && !isPricedFlashLite && isInternalNonChatModelId(baseId))) continue;
+    const isActiveTieredVariant = isTieredVariantModelId(baseId) && effectiveActive.has(matched);
+    if (!baseId || (!effectiveActive.has(normBase) && !isActiveTieredVariant && !isPricedFlashLite && isInternalNonChatModelId(baseId))) continue;
     if (matched) keys.add(matched);
   }
   if (keys.size === 0) {
@@ -506,6 +642,7 @@ export type ModelAvailabilityKind =
 export interface ModelCatalogEntryMeta {
   availability: ModelAvailabilityKind;
   displayName: string;
+  hostOrder?: number;
   availableInTiers?: string[];
   activeTier?: string;
 }
@@ -528,13 +665,30 @@ export interface PricingCatalogModelInput {
   disabled?: boolean | null;
   stale?: boolean | null;
   quota_source?: string | null;
+  is_internal?: boolean | null;
+  isInternal?: boolean | null;
+  deprecated?: boolean | null;
+  non_chat_specialized?: boolean | null;
+  nonChatSpecialized?: boolean | null;
+  in_model_selector?: boolean | null;
+  inModelSelector?: boolean | null;
+  model_provider?: string | null;
+  modelProvider?: string | null;
+  max_tokens?: number | null;
+  maxTokens?: number | null;
+  max_output_tokens?: number | null;
+  maxOutputTokens?: number | null;
 }
 
 export interface PricingCatalogSourceInput {
   tier?: string | null;
   source?: string | null;
+  lastUpdated?: number | null;
   models?: readonly PricingCatalogModelInput[] | null;
 }
+
+export const POOL_ACCOUNT_LIVE_MAX_AGE_SEC = 12 * 3600;
+export const POOL_ACCOUNT_CLOUD_MAX_AGE_SEC = 24 * 3600;
 
 export interface ResolvePricingCatalogSnapshotInput {
   rawPricingTable?: Record<string, ApiPricingEntry>;
@@ -567,19 +721,42 @@ const CATALOG_TIER_ORDER: Record<string, number> = {
   FREE: 5,
 };
 
+const NON_COMMERCIAL_TIER_SENTINELS_RE =
+  /^(?:unknown|none|null|undefined|unspecified|default|n\/a|na|empty|other)$/i;
+const INTERNAL_NON_TIER_WORD_RE = /\b(?:prototype|internal|debug|test)\b/i;
+
+export function sanitizeFallbackTierLabel(rawTier: unknown): string {
+  const raw = typeof rawTier === 'string' ? rawTier.trim() : '';
+  if (!raw || raw.length > 48) return '';
+  if (INTERNAL_NON_TIER_WORD_RE.test(raw)) return '';
+  const cleaned = raw
+    .replace(/^(?:g1|agy|google[\s_-]*ai|google[\s_-]*one|antigravity)[\s_-]+/i, '')
+    .replace(/[\s_-]+(?:tier|plan)$/i, '')
+    .replace(/[_-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned || cleaned.length > 32 || !/[a-z]/i.test(cleaned)) return '';
+  if (cleaned.split(' ').length > 3) return '';
+  if (NON_COMMERCIAL_TIER_SENTINELS_RE.test(cleaned) || INTERNAL_NON_TIER_WORD_RE.test(cleaned)) {
+    return '';
+  }
+  return cleaned.toUpperCase();
+}
+
 export function normalizeCatalogTierLabel(rawTier: unknown): string {
   const text = typeof rawTier === 'string' ? rawTier.trim() : '';
   if (!text) return '';
+  const tokenized = text.replace(/[_-]+/g, ' ');
   if (/ultra/i.test(text)) return 'ULTRA';
   if (/enterprise/i.test(text)) return 'ENTERPRISE';
-  if (/\b(?:team|teams|business|workspace)\b/i.test(text)) return 'TEAM';
-  if (/\bplus\b/i.test(text)) return 'PLUS';
-  if (/pro/i.test(text)) return 'PRO';
-  if (/\b(?:free|starter|trial)\b/i.test(text)) return 'FREE';
-  return '';
+  if (/\b(?:team|teams|business|workspace)\b/i.test(tokenized)) return 'TEAM';
+  if (/\bplus\b/i.test(tokenized)) return 'PLUS';
+  if (/\b(?:pro|ai\s+premium)\b/i.test(tokenized)) return 'PRO';
+  if (/\b(?:free|starter|trial)\b/i.test(tokenized)) return 'FREE';
+  return sanitizeFallbackTierLabel(text);
 }
 
-function compareCatalogTiers(a: string, b: string): number {
+export function compareCatalogTiers(a: string, b: string): number {
   const ra = CATALOG_TIER_ORDER[a] ?? 99;
   const rb = CATALOG_TIER_ORDER[b] ?? 99;
   return ra !== rb ? ra - rb : a.localeCompare(b);
@@ -611,30 +788,54 @@ interface ExtractedCatalogCandidate {
 }
 
 const UNPRICED_THINKING_SUFFIX_LABELS: Record<string, string> = {
+  minimal: 'Minimal',
+  'extra-low': 'Extra Low',
+  extralow: 'Extra Low',
+  'x-low': 'Extra Low',
+  xlow: 'Extra Low',
   low: 'Low',
   medium: 'Medium',
   high: 'High',
   xhigh: 'XHigh',
+  'x-high': 'XHigh',
+  extrahigh: 'XHigh',
+  extra: 'Extra',
   'extra-high': 'Extra High',
-  'extra-low': 'Extra Low',
+  max: 'Max',
   thinking: 'Thinking',
 };
 
 const UNPRICED_VARIANT_ORDER: Record<string, number> = {
+  Minimal: -1,
   Low: 0,
   Medium: 1,
   High: 2,
   XHigh: 3,
-  'Extra High': 4,
-  'Extra Low': 5,
-  Thinking: 6,
-  Orchestrator: 7,
+  Extra: 4,
+  'Extra High': 5,
+  'Extra Low': 6,
+  Max: 7,
+  Thinking: 8,
+  Orchestrator: 9,
 };
+
+const DISPLAY_TIER_PAREN_RE = new RegExp(
+  `\\s*[（(]\\s*(?:${THINKING_EFFORT_DISPLAY_TOKENS})\\s*[）)]\\s*$`,
+  'i',
+);
+const DISPLAY_TIER_SPACE_RE = new RegExp(
+  `\\s+(?:${THINKING_EFFORT_DISPLAY_TOKENS})\\s*$`,
+  'i',
+);
+const UNPRICED_THINKING_SUFFIX_RE = new RegExp(
+  `^(.+?)(?:-tiered)?-(${THINKING_EFFORT_SUFFIX_TOKENS})$`,
+  'i',
+);
 
 function stripDisplayTierSuffix(displayName: string): string {
   const cleaned = displayName
-    .replace(/\s*[（(]\s*(?:extra[\s-]*high|extra[\s-]*low|xhigh|high|medium|low|thinking)\s*[）)]\s*$/i, '')
-    .replace(/\s+(?:extra[\s-]*high|extra[\s-]*low|xhigh|high|medium|low|thinking)\s*$/i, '')
+    .replace(DISPLAY_TIER_PAREN_RE, '')
+    .replace(DISPLAY_TIER_SPACE_RE, '')
     .trim();
   return cleaned || displayName;
 }
@@ -647,7 +848,9 @@ function foldUnpricedLiveCandidate(
 ): { canonicalKey: string; displayName: string; variantLabel?: string; isOrchestratorVariant?: boolean } {
   const orchestratorTarget = resolveDynamicOrchestratorModel(baseId, rawDisplayName, siblingNormIds);
   if (orchestratorTarget) {
-    const isOrchLabel = /^Orchestrator\s*\(/i.test(rawDisplayName);
+    const isOrchLabel =
+      /^(?:Orchestrator\s*[(\uFF08]|Orchestrator\s+)/i.test(rawDisplayName) ||
+      /[(\uFF08]\s*Orchestrator\s*[)\uFF09]$/i.test(rawDisplayName);
     return {
       canonicalKey: orchestratorTarget,
       displayName: isOrchLabel ? '' : stripDisplayTierSuffix(rawDisplayName),
@@ -655,15 +858,24 @@ function foldUnpricedLiveCandidate(
       isOrchestratorVariant: true,
     };
   }
-  if (/^(?:gemini|claude|gpt|o[1-9])/.test(canonicalKey)) {
-    const suffixMatch = canonicalKey.match(/^(.+)-(extra-high|extra-low|xhigh|high|medium|low|thinking)$/i);
+  if (canonicalKey && !/^(?:chat_|tab_|model_placeholder_)/i.test(canonicalKey)) {
+    const suffixMatch = canonicalKey.match(UNPRICED_THINKING_SUFFIX_RE);
     if (suffixMatch) {
       const baseKey = suffixMatch[1]!;
-      const rawSuffix = suffixMatch[2]!.toLowerCase();
+      if (baseKey.length >= 2 && /[a-z0-9]/i.test(baseKey)) {
+        const rawSuffix = suffixMatch[2]!.toLowerCase();
+        return {
+          canonicalKey: baseKey,
+          displayName: stripDisplayTierSuffix(rawDisplayName),
+          variantLabel: UNPRICED_THINKING_SUFFIX_LABELS[rawSuffix] ?? rawSuffix,
+        };
+      }
+    }
+    const bareTieredMatch = canonicalKey.match(/^(.+)-tiered$/i);
+    if (bareTieredMatch && bareTieredMatch[1]!.length >= 2 && /[a-z0-9]/i.test(bareTieredMatch[1]!)) {
       return {
-        canonicalKey: baseKey,
+        canonicalKey: bareTieredMatch[1]!,
         displayName: stripDisplayTierSuffix(rawDisplayName),
-        variantLabel: UNPRICED_THINKING_SUFFIX_LABELS[rawSuffix] ?? rawSuffix,
       };
     }
   }
@@ -698,6 +910,23 @@ function isUserVisiblePreviewChatModel(
   return /(?:^|[-_])(?:flash[-_]lite|trial)(?:$|[-_])/i.test(id);
 }
 
+function isOrchestratorCatalogEntry(
+  baseId: string,
+  rawDisplayName: string,
+  siblingNormIds: ReadonlySet<string>
+): boolean {
+  if (resolveDynamicOrchestratorModel(baseId, rawDisplayName, siblingNormIds)) return true;
+  const strippedId = stripModelProviderPrefix(baseId).trim();
+  if (/^gemini-pro-orchestrator(?:[-_].*)?$/i.test(strippedId) || /^orchestrator$/i.test(strippedId)) {
+    return true;
+  }
+  const label = rawDisplayName.trim();
+  return (
+    /^orchestrator(?:\s*[(\uFF08]|\s+|$)/i.test(label) ||
+    /[(\uFF08]\s*orchestrator\s*[)\uFF09]$/i.test(label)
+  );
+}
+
 function extractCatalogModels(
   sourceKind: CatalogSourceKind,
   rawModels: readonly PricingCatalogModelInput[] | null | undefined,
@@ -706,23 +935,34 @@ function extractCatalogModels(
   effectiveActiveSet: Set<string>,
   feedModelSet: Set<string>,
   knownPricedKeys: ReadonlySet<string>,
-  timestampSeconds: number
+  timestampSeconds: number,
+  options?: { applyFamilySupersedeFilter?: boolean }
 ): ExtractedCatalogCandidate[] {
   if (!Array.isArray(rawModels) || rawModels.length === 0) return [];
   const siblingNormIds = new Set<string>();
   for (const m of rawModels) {
     if (!m || typeof m !== 'object') continue;
     if (m.stale === true || m.quota_source === 'carried') continue;
+    if (m.is_internal === true || m.isInternal === true || m.deprecated === true || m.non_chat_specialized === true || m.nonChatSpecialized === true) {
+      continue;
+    }
     const rawId = String(m.model_id ?? m.id ?? m.name ?? m.model_or_alias ?? m.modelOrAlias ?? '').trim();
     if (!rawId) continue;
     const cleaned = normalizeModelId(rawId.replace(/(?:^|[-_])disabled$/i, '').trim())
-      .replace(/-(?:extra-high|extra-low|xhigh|high|medium|low|thinking)$/i, '');
+      .replace(TIERED_OR_THINKING_EFFORT_SUFFIX_RE, '');
     if (cleaned) siblingNormIds.add(cleaned);
   }
   const parsed: ExtractedCatalogCandidate[] = [];
   for (const m of rawModels) {
     if (!m || typeof m !== 'object') continue;
     if (m.stale === true || m.quota_source === 'carried') continue;
+    const isUpstreamInternal = m.is_internal === true || m.isInternal === true;
+    const isUpstreamDeprecated = m.deprecated === true;
+    const isUpstreamNonChat = m.non_chat_specialized === true || m.nonChatSpecialized === true;
+    if (isUpstreamInternal || isUpstreamDeprecated || isUpstreamNonChat) continue;
+    const rawInSelector = m.in_model_selector ?? m.inModelSelector;
+    const explicitlyExcludedFromSelector = rawInSelector === false;
+    const explicitlyInSelector = rawInSelector === true;
     const rawId = String(m.model_id ?? m.id ?? m.name ?? m.model_or_alias ?? m.modelOrAlias ?? '').trim();
     if (!rawId) continue;
     const hasDisabledSuffix = /(?:^|[-_])disabled$/i.test(rawId);
@@ -738,9 +978,26 @@ function extractCatalogModels(
       : null;
     const initialKey = foundPricing?.key || matchPricingKeys(baseId, extraKeys) || normBase;
     if (!initialKey || FORBIDDEN_CATALOG_KEYS.has(initialKey)) continue;
+    if (explicitlyExcludedFromSelector && !resolvedPricing && !effectiveActiveSet.has(initialKey)) {
+      continue;
+    }
     const isPricedFlashLite = isPricedCatalogFlashLiteModel(baseId, initialKey, knownPricedKeys);
+    const nonTieredBaseId = stripModelProviderPrefix(baseId)
+      .trim()
+      .replace(/[-_]tiered(?=$|[-_])/gi, '');
+    const isFallbackTieredChatModel =
+      (rawInSelector === undefined || rawInSelector === null) &&
+      Boolean(nonTieredBaseId) &&
+      !isInternalNonChatModelId(nonTieredBaseId);
+    const isActiveTieredVariant = isTieredVariantModelId(baseId) && (
+      effectiveActiveSet.has(initialKey) ||
+      Boolean(resolvedPricing) ||
+      explicitlyInSelector ||
+      isFallbackTieredChatModel
+    );
     if (
       !effectiveActiveSet.has(normBase) &&
+      !isActiveTieredVariant &&
       !isPricedFlashLite &&
       isInternalNonChatModelId(baseId) &&
       !isUserVisiblePreviewChatModel(sourceKind, baseId, normBase, rawDisplayName, feedModelSet)
@@ -748,8 +1005,13 @@ function extractCatalogModels(
       continue;
     }
     const disabled = m.disabled === true || hasDisabledSuffix;
+    const isOrchestratorEntry = isOrchestratorCatalogEntry(baseId, rawDisplayName, siblingNormIds);
     const folded = resolvedPricing
-      ? { canonicalKey: initialKey, displayName: rawDisplayName }
+      ? {
+          canonicalKey: initialKey,
+          displayName: rawDisplayName,
+          ...(isOrchestratorEntry ? { isOrchestratorVariant: true } : {}),
+        }
       : foldUnpricedLiveCandidate(baseId, initialKey, rawDisplayName, siblingNormIds);
     if (!folded.canonicalKey || FORBIDDEN_CATALOG_KEYS.has(folded.canonicalKey)) continue;
 
@@ -763,23 +1025,35 @@ function extractCatalogModels(
     });
   }
 
-  if (sourceKind !== 'account_cloud') {
-    return parsed;
+  // 剔除已下架模型的孤立 Orchestrator 包装残留（如 language_server 残留 Orchestrator (Argon)，但同源无独立 gemini-4-argon 条目且不在 activeModels 中）
+  const standaloneCanonicalKeys = new Set<string>();
+  for (const c of parsed) {
+    if (!c.isOrchestratorVariant) {
+      standaloneCanonicalKeys.add(c.canonicalKey);
+    }
+  }
+  const withoutOrphanRetiredOrchestrators = parsed.filter((c) => {
+    if (!c.isOrchestratorVariant) return true;
+    return effectiveActiveSet.has(c.canonicalKey) || standaloneCanonicalKeys.has(c.canonicalKey);
+  });
+
+  if (sourceKind !== 'account_cloud' && options?.applyFamilySupersedeFilter !== true) {
+    return withoutOrphanRetiredOrchestrators;
   }
 
   const isOpenAiFamily = (key: string): boolean =>
-    key.startsWith('gpt-') || /^o[1-9](?:$|[-_])/.test(key);
-  const hasEnabledActiveClaude = parsed.some(
+    key.startsWith('gpt-') || /^o(?:[1-9]|[1-9]\d+)(?:$|[-_])/.test(key);
+  const hasEnabledActiveClaude = withoutOrphanRetiredOrchestrators.some(
     (c) => !c.disabled && c.canonicalKey.startsWith('claude-') && effectiveActiveSet.has(c.canonicalKey)
   );
-  const hasEnabledActiveGemini = parsed.some(
+  const hasEnabledActiveGemini = withoutOrphanRetiredOrchestrators.some(
     (c) => !c.disabled && c.canonicalKey.startsWith('gemini-') && effectiveActiveSet.has(c.canonicalKey)
   );
-  const hasEnabledActiveOpenAi = parsed.some(
+  const hasEnabledActiveOpenAi = withoutOrphanRetiredOrchestrators.some(
     (c) => !c.disabled && isOpenAiFamily(c.canonicalKey) && effectiveActiveSet.has(c.canonicalKey)
   );
 
-  return parsed.filter((c) => {
+  return withoutOrphanRetiredOrchestrators.filter((c) => {
     if (effectiveActiveSet.has(c.canonicalKey)) return true;
     // 未出现在官方历史下架名录中的全新模型（如未来新增的 gemini-* / claude-* / gpt-*）在非禁用时直接放行，避免被历史前缀过滤误杀
     if (!feedModelSet.has(c.canonicalKey)) {
@@ -806,7 +1080,8 @@ export function resolvePricingCatalogSnapshot(
   const timestampSeconds = input.timestampSeconds ?? Math.floor(effectiveNowMs / 1000);
   const locale = input.locale ?? getActiveLocale();
 
-  const publicCandidateKeys = new Set<string>(FEED_MODEL_KEYS);
+  const effectiveFeedKeys = getEffectiveFeedModelKeys();
+  const publicCandidateKeys = new Set<string>(effectiveFeedKeys);
   if (input.publicPricingKeys) {
     for (const rawKey of input.publicPricingKeys) {
       const k = String(rawKey).trim();
@@ -823,7 +1098,7 @@ export function resolvePricingCatalogSnapshot(
     .map((k) => String(k).trim())
     .filter((k) => Boolean(k) && !FORBIDDEN_CATALOG_KEYS.has(k));
   const effectiveActiveSet = new Set<string>(effectiveActiveList);
-  const feedModelSet = new Set<string>(FEED_MODEL_KEYS);
+  const feedModelSet = new Set<string>(effectiveFeedKeys);
   const knownPricedKeys = buildKnownPricedKeys(rawPricingTable);
 
   let primaryKind: CatalogSourceKind | null = null;
@@ -888,7 +1163,7 @@ export function resolvePricingCatalogSnapshot(
     }
   }
 
-  const primaryPricedMap = new Map<string, { pricing: ApiPricing; enabled: boolean; displayName: string }>();
+  const primaryPricedMap = new Map<string, { pricing: ApiPricing; enabled: boolean; displayName: string; hostOrder?: number }>();
   const unpricedMap = new Map<string, {
     key: string;
     displayName: string;
@@ -913,15 +1188,22 @@ export function resolvePricingCatalogSnapshot(
     });
   };
 
+  const isHostMenuOrdered = primaryKind === 'live' || primaryKind === 'snapshot' || primaryKind === 'account_live';
   if (primaryKind) {
-    const allowUnpricedLive = primaryKind === 'live' || primaryKind === 'snapshot' || primaryKind === 'account_live';
-    for (const c of primaryCandidates) {
+    const allowUnpricedLive = isHostMenuOrdered;
+    for (let idx = 0; idx < primaryCandidates.length; idx += 1) {
+      const c = primaryCandidates[idx]!;
       if (c.resolvedPricing) {
         const existing = primaryPricedMap.get(c.canonicalKey);
         primaryPricedMap.set(c.canonicalKey, {
           pricing: existing?.pricing ?? c.resolvedPricing,
           enabled: (existing?.enabled ?? false) || !c.disabled,
           displayName: resolveCatalogDisplayName(c.canonicalKey, c.displayName, existing?.displayName),
+          ...(existing?.hostOrder !== undefined
+            ? { hostOrder: existing.hostOrder }
+            : isHostMenuOrdered
+              ? { hostOrder: idx }
+              : {}),
         });
         unpricedMap.delete(c.canonicalKey);
       } else if (
@@ -955,6 +1237,14 @@ export function resolvePricingCatalogSnapshot(
     const accKind: CatalogSourceKind = acc.source === 'live' || acc.source === 'account_live'
       ? 'account_live'
       : 'account_cloud';
+    if (typeof acc.lastUpdated === 'number' && Number.isFinite(acc.lastUpdated)) {
+      const maxAgeSec = accKind === 'account_live'
+        ? POOL_ACCOUNT_LIVE_MAX_AGE_SEC
+        : POOL_ACCOUNT_CLOUD_MAX_AGE_SEC;
+      if (acc.lastUpdated <= 0 || timestampSeconds - acc.lastUpdated > maxAgeSec) {
+        continue;
+      }
+    }
     const accTier = normalizeCatalogTierLabel(acc.tier);
     const extracted = extractCatalogModels(
       accKind,
@@ -964,7 +1254,8 @@ export function resolvePricingCatalogSnapshot(
       effectiveActiveSet,
       feedModelSet,
       knownPricedKeys,
-      timestampSeconds
+      timestampSeconds,
+      { applyFamilySupersedeFilter: true }
     );
     for (const c of extracted) {
       if (c.disabled || primaryPricedMap.has(c.canonicalKey)) continue;
@@ -1013,6 +1304,7 @@ export function resolvePricingCatalogSnapshot(
     modelCatalogState[key] = {
       availability: info.enabled ? 'available' : 'tier_locked',
       displayName: info.displayName,
+      ...(info.hostOrder !== undefined ? { hostOrder: info.hostOrder } : {}),
       ...(primaryTier ? { activeTier: primaryTier } : {}),
     };
   }
@@ -1081,15 +1373,18 @@ export function lookupPricingEntry(
   if (!modelName || modelName.includes('未知模型') || modelName.toLowerCase().includes('unknown')) {
     return null;
   }
-  const direct = pricingTable[modelName];
-  if (direct) return { key: modelName, entry: direct };
+  if (Object.hasOwn(pricingTable, modelName)) {
+    const direct = pricingTable[modelName];
+    if (direct) return { key: modelName, entry: direct };
+  }
   const normalizedDirect = normalizeModelId(modelName);
-  if (normalizedDirect && pricingTable[normalizedDirect]) {
+  if (normalizedDirect && Object.hasOwn(pricingTable, normalizedDirect) && pricingTable[normalizedDirect]) {
     return { key: normalizedDirect, entry: pricingTable[normalizedDirect]! };
   }
   const canonicalKey = matchPricingKeysWithCandidates(modelName, getSortedPricingTableKeys(pricingTable));
-  const matched = pricingTable[canonicalKey];
-  if (matched) return { key: canonicalKey, entry: matched };
+  if (canonicalKey && Object.hasOwn(pricingTable, canonicalKey) && pricingTable[canonicalKey]) {
+    return { key: canonicalKey, entry: pricingTable[canonicalKey]! };
+  }
   return null;
 }
 
@@ -1132,6 +1427,7 @@ function translateProvenanceConditionsToEn(text: string): string {
     .replace(/基础 ([A-Za-z0-9 ._-]+) 文本参考价；内部 -n 标识按同系列 Flash 基准估算/g, 'Base $1 text reference rate; internal -n variant estimated from Flash series benchmark')
     .replace(/基础 ([A-Za-z0-9 ._-]+) 标准全量定价/g, 'Base $1 standard list pricing')
     .replace(/Google Cloud 标准文本参考价；(\d{4}-\d{2}-\d{2})为本地核价起点，不代表官方调价日期/g, 'Google Cloud standard text reference rate; $1 marks local audit baseline rather than an official price-change date')
+    .replace(/Google Cloud 标准文本参考价（([A-Za-z0-9 ._-]+) 历史基准）/g, 'Google Cloud standard text reference rate ($1 historical benchmark)')
     .replace(/沿用历史基准；不代表所有区域、长上下文或缓存写入单价；需按来源逐项核对/g, 'Historical benchmark; excludes regional, long-context, or cache-write surcharges; verify against official source')
     .replace(/沿用历史基准；缓存读取 (\$[0-9.]+\/MTok)，缓存写入 (\$[0-9.]+\/MTok)/g, 'Historical benchmark; cache read $1, cache write $2')
     .replace(/文本基准；缓存读取 (\$[0-9.]+\/MTok)，缓存写入 (\$[0-9.]+\/MTok)；不含工具费用/g, 'Text benchmark; cache read $1, cache write $2; excludes tool charges')

@@ -1,51 +1,187 @@
-// Ported from Enzoo404/gravitybox (MIT License) v1.1.2 — https://github.com/Enzoo404/gravitybox
-// Windows adaptation: AntigravityBox project.
 import { existsSync } from 'node:fs';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import * as https from 'node:https';
 import * as http from 'node:http';
-import { applicationTarget, matchingTargetForLanguageServerCommand, type ApplicationTarget } from './application-target.js';
-import { resolveVerifiedLanguageServerPorts } from './discovery.js';
+import {
+  applicationTarget,
+  isLanguageServerCommandForTarget,
+  matchingTargetForLanguageServerCommand,
+  resolveBundleLayout,
+  type ApplicationTarget,
+} from './application-target.js';
+import { inspectBundle, resolveVerifiedLanguageServerPorts } from './discovery.js';
+import { isWindows, lsInspect, pathsEqual, type Win32LsProcess } from './platform/index.js';
 import { SqliteReadSnapshot } from './sqlite-read.js';
 import {
   applyFamilyWindows,
-  buildArgonStatus,
-  buildCarbonStatus,
-  familyWindowsFromGroups,
   mergeGroupSets,
-  mergeModelCatalogues,
-  normalizeLiveGroups,
-  normalizeLiveModels,
 } from './quota.js';
-import type { LiveLanguageServerStatus, ModelQuota, QuotaData, QuotaGroup } from './accounts.js';
+import type { LiveLanguageServerStatus, ModelQuota, QuotaGroup } from './accounts.js';
 import { bt } from './i18n.js';
+import { LS_CSRF_HEADER, LS_RPC_METHODS, lsRpcPath } from './upstream/ls-protocol.js';
+import {
+  isEnterpriseVertexUserStatus,
+  classifySubscriptionTierCandidate,
+  isFreeSubscriptionTier,
+  isPaidSubscriptionTier,
+  resolveProbeSubscriptionTier,
+  mergeSubscriptionTier,
+  buildLiveProbeResultFromRpc,
+} from './upstream/user-status-decoder.js';
+
+export {
+  isEnterpriseVertexUserStatus,
+  classifySubscriptionTierCandidate,
+  isFreeSubscriptionTier,
+  isPaidSubscriptionTier,
+  resolveProbeSubscriptionTier,
+  mergeSubscriptionTier,
+  buildLiveProbeResultFromRpc,
+};
 
 const execFileAsync = promisify(execFile);
+
+export type ExecFileLike = (
+  file: string,
+  args: readonly string[],
+  options?: { timeout?: number; maxBuffer?: number }
+) => Promise<{ stdout: string; stderr?: string }>;
+
+export type ProbeLiveLanguageServerOptions = {
+  forceRefresh?: boolean;
+  identityOnly?: boolean;
+  execFileImpl?: ExecFileLike;
+  lsInspectImpl?: () => Promise<Win32LsProcess[]>;
+};
+
+export type LanguageServerCandidate = {
+  pid: number;
+  cmd: string;
+  appPath: string;
+};
+
+const defaultExecFile: ExecFileLike = (file, args, options) =>
+  execFileAsync(file, args, { encoding: 'utf8', ...options });
+
+/** Collect all running language_server candidates matching the supported application target. */
+export function collectLanguageServerCandidates(
+  psOut: string,
+  target: ApplicationTarget = applicationTarget()
+): LanguageServerCandidate[] {
+  const candidates: LanguageServerCandidate[] = [];
+  for (const line of psOut.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const mPid = trimmed.match(/^(\d+)\s+(.+)$/);
+    if (!mPid) continue;
+    const pidText = mPid[1];
+    const cmd = mPid[2];
+    if (!pidText || !cmd) continue;
+    const pid = Number.parseInt(pidText, 10);
+    if (!Number.isSafeInteger(pid) || pid <= 0) continue;
+    const matchedTarget = matchingTargetForLanguageServerCommand(cmd, target);
+    if (!matchedTarget) continue;
+    candidates.push({ pid, cmd, appPath: matchedTarget.appPath });
+  }
+  return candidates;
+}
+
+/** Extract legacy (<= 2.33.0) `--csrf_token` from language_server CLI arguments. */
+export function extractCsrfTokenFromCommand(cmd: string): string | null {
+  const match = cmd.match(/(?:^|\s)--csrf_token(?:=|\s+)([^\s]+)/);
+  return match?.[1] ?? null;
+}
+
+/**
+ * Extract `ANTIGRAVITY_SERVER_CSRF_TOKEN` (>= 2.34.0) from `ps -E -p <pid> -ww -o args=` output.
+ * Strips the leading command-line prefix when present so args or spaces in preceding env vars do not interfere.
+ */
+export function extractCsrfTokenFromPsEnv(psEnvOutput: string, cmd = ''): string | null {
+  const trimmedOut = psEnvOutput.trim();
+  if (!trimmedOut) return null;
+  const trimmedCmd = cmd.trim();
+  let envSection = trimmedOut;
+  if (trimmedCmd && trimmedOut.startsWith(trimmedCmd)) {
+    const rest = trimmedOut.slice(trimmedCmd.length);
+    if (rest.length === 0 || /^\s/.test(rest)) {
+      envSection = rest;
+    }
+  }
+  const match = envSection.match(/(?:^|\s)ANTIGRAVITY_SERVER_CSRF_TOKEN=([^\s]+)/);
+  return match?.[1] ?? null;
+}
+
+/** Parse unique loopback IPv4 listening ports from `lsof -Fn` output. */
+export function parseLoopbackListenPorts(lsofOut: string): number[] {
+  const ports: number[] = [];
+  for (const match of lsofOut.matchAll(/n127\.0\.0\.1:(\d+)/g)) {
+    const portText = match[1];
+    if (!portText) continue;
+    const port = Number.parseInt(portText, 10);
+    if (Number.isInteger(port) && port >= 1 && port <= 65535) {
+      ports.push(port);
+    }
+  }
+  return Array.from(new Set(ports));
+}
+
+async function resolveCandidateCsrfToken(
+  candidate: LanguageServerCandidate,
+  execFileFn: ExecFileLike
+): Promise<string | null> {
+  const cliToken = extractCsrfTokenFromCommand(candidate.cmd);
+  if (cliToken) return cliToken;
+  try {
+    const { stdout: psEnvOut } = await execFileFn(
+      '/bin/ps',
+      ['-E', '-p', String(candidate.pid), '-ww', '-o', 'args='],
+      { timeout: 3000, maxBuffer: 16 * 1024 * 1024 }
+    );
+    return extractCsrfTokenFromPsEnv(psEnvOut, candidate.cmd);
+  } catch {
+    return null;
+  }
+}
+
+async function resolveCandidatePorts(
+  candidate: LanguageServerCandidate,
+  useVerifiedBundlePorts: boolean,
+  execFileFn: ExecFileLike
+): Promise<number[]> {
+  if (useVerifiedBundlePorts) {
+    const verifiedPorts = await resolveVerifiedLanguageServerPorts(candidate.pid, candidate.appPath);
+    return verifiedPorts ?? [];
+  }
+  try {
+    const { stdout: lsofOut } = await execFileFn(
+      '/usr/sbin/lsof',
+      ['-nP', '-a', '-p', String(candidate.pid), '-iTCP', '-sTCP:LISTEN', '-Fn'],
+      { timeout: 3000 }
+    );
+    return parseLoopbackListenPorts(lsofOut);
+  } catch {
+    return [];
+  }
+}
 
 export type CloudProviderContext = { origin: string; userAgent: string; appVersion: string; clientSubType?: string; identityVersion?: 2 };
 const CLOUD_ORIGINS = new Set(['https://cloudcode-pa.googleapis.com', 'https://daily-cloudcode-pa.googleapis.com', 'https://daily-cloudcode-pa.sandbox.googleapis.com']);
 
-function isLanguageServerCommand(command: string, target = applicationTarget()): boolean {
-  // Windows: forward or backward slashes, case-insensitive; macOS: the original Contents layout.
-  const normalized = command.replace(/\//g, '\\').toLowerCase();
-  const winPrefix = (target.appPath + '\\resources\\bin\\language_server.exe').replace(/\//g, '\\').toLowerCase();
-  if (normalized.startsWith(winPrefix)) return true;
-  return command.startsWith(target.appPath + '/Contents/Resources/bin/language_server ');
-}
-
 export function cloudOriginFromCommand(command: string, target = applicationTarget()): string | null {
-  if (!isLanguageServerCommand(command, target)) return null;
-  const dataDirectory = command.match(/(?:^|\s)--app_data_dir(?:=|\s+)([^\s"]+)/)?.[1];
-  if (dataDirectory && dataDirectory !== target.dataDirectoryName) return null;
-  const value = command.match(/(?:^|\s)--cloud_code_endpoint(?:=|\s+)([^\s"]+)/)?.[1];
-  return value && CLOUD_ORIGINS.has(value.replace(/\/$/, '')) ? value.replace(/\/$/, '') : null;
+  if (!isLanguageServerCommandForTarget(command, target)) return null;
+  const value = command.match(/(?:^|\s)--cloud_code_endpoint(?:=|\s+)(?:"([^"]+)"|([^\s"]+))/);
+  const raw = value?.[1] ?? value?.[2];
+  return raw && CLOUD_ORIGINS.has(raw.replace(/\/$/, '')) ? raw.replace(/\/$/, '') : null;
 }
 
 /** The hub component is significant: omitting it makes CCPA return a different model/quota catalogue. */
 export function cloudProviderContextFromCommand(command: string, appVersion: string, target = applicationTarget()): CloudProviderContext | null {
   const origin = cloudOriginFromCommand(command, target);
-  const option = (name: string) => command.match(new RegExp('(?:^|\\s)--' + name + '(?:=|\\s+)([^\\s"]+)'))?.[1];
+  const option = (name: string) => {
+    const m = command.match(new RegExp('(?:^|\\s)--' + name + '(?:=|\\s+)(?:"([^"]+)"|([^\\s"]+))'));
+    return m?.[1] ?? m?.[2];
+  };
   const clientSubType = option('subclient_type') ?? '';
   if (!origin || !/^\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/.test(appVersion)
     || (clientSubType !== '' && !/^[a-z][a-z0-9_-]{0,31}$/.test(clientSubType))
@@ -64,10 +200,9 @@ export function validCachedCloudProviderContext(value: any, appVersion: string, 
   if (!value || value.identityVersion !== 2 || !CLOUD_ORIGINS.has(value.origin)
     || typeof value.clientSubType !== 'string'
     || (value.clientSubType !== '' && !/^[a-z][a-z0-9_-]{0,31}$/.test(value.clientSubType))) return false;
-  const syntheticCommand = (process.platform === 'win32')
-    ? target.appPath + '\\resources\\bin\\language_server.exe --cloud_code_endpoint '
-    : target.appPath + '/Contents/Resources/bin/language_server --cloud_code_endpoint ';
-  const expected = cloudProviderContextFromCommand(syntheticCommand
+  const lsPath = resolveBundleLayout(target.appPath).languageServerPath;
+  const commandPrefix = /\s/.test(lsPath) ? `"${lsPath}"` : lsPath;
+  const expected = cloudProviderContextFromCommand(commandPrefix + ' --cloud_code_endpoint '
     + value.origin + (value.clientSubType ? ' --subclient_type ' + value.clientSubType : ''), appVersion, target);
   return !!expected && value.appVersion === expected.appVersion && value.userAgent === expected.userAgent;
 }
@@ -181,15 +316,7 @@ export async function readAntigravityStateDb(vscdbPath: string, keys: readonly s
   return out;
 }
 
-export function extractTopicDataString(rawValue: string | undefined): string {
-  if (!rawValue) return '';
-  try {
-    const parsed = JSON.parse(rawValue);
-    return typeof parsed?.data === 'string' ? parsed.data : rawValue;
-  } catch {
-    return rawValue;
-  }
-}
+export { extractTopicDataString } from './upstream/state-vscdb-schema.js';
 
 let cachedLiveEndpoint: {
   targetAppPath: string;
@@ -213,102 +340,10 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
-export function isEnterpriseVertexUserStatus(userStatus: any): boolean {
-  const userTierId = typeof userStatus?.userTier?.id === 'string' ? userStatus.userTier.id : null;
-  const userTierName = typeof userStatus?.userTier?.name === 'string' ? userStatus.userTier.name : null;
-  return Boolean(
-    userTierId === 'agy-business-paygo-tier' ||
-    userStatus?.userTier?.usesGcpTos === true ||
-    userStatus?.userTier?.userDefinedCloudaicompanionProject === true ||
-    /agent platform|business|enterprise/i.test(userTierName || '')
-  );
-}
-
-function classifySubscriptionTierCandidate(raw: unknown): string {
-  if (typeof raw !== 'string') return '';
-  const text = raw.trim();
-  if (!text) return '';
-  if (/ultra/i.test(text)) return 'ULTRA';
-  if (/enterprise/i.test(text)) return 'ENTERPRISE';
-  if (/\b(?:business|team|teams|workspace)\b/i.test(text)) return 'TEAM';
-  if (/\bplus\b/i.test(text)) return 'PLUS';
-  if (/\b(?:pro|ai\s+premium)\b/i.test(text)) return 'PRO';
-  if (/\b(?:free|starter|trial)\b/i.test(text)) return 'FREE';
-  return '';
-}
-
-/**
- * 解析 GetUserStatus 返回的订阅等级：
- * Google AI Ultra 消费级账号在 planStatus.planInfo.planName 中同样返回 "Pro"，
- * 真实 Ultra 身份位于 userStatus.userTier (id: "g1-ultra-tier", name: "Google AI Ultra") 或 g1Tier。
- */
-export function resolveProbeSubscriptionTier(
-  userStatus: any,
-  isEnterpriseVertex = isEnterpriseVertexUserStatus(userStatus)
-): string {
-  if (!userStatus || typeof userStatus !== 'object') return '';
-  const primaryCandidates = isEnterpriseVertex
-    ? [
-        userStatus.planStatus?.planInfo?.planName,
-        userStatus.planStatus?.planInfo?.teamsTier,
-        userStatus.paidTier?.id,
-        userStatus.paidTier?.name,
-      ]
-    : [
-        userStatus.userTier?.id,
-        userStatus.userTier?.name,
-        userStatus.userTier?.description,
-        userStatus.g1Tier,
-        userStatus.g1_tier,
-        userStatus.paidTier?.id,
-        userStatus.paidTier?.name,
-      ];
-  const fallbackCandidates = isEnterpriseVertex
-    ? []
-    : [
-        userStatus.planStatus?.planInfo?.planName,
-        userStatus.planStatus?.planInfo?.teamsTier,
-      ];
-  const allCandidates = [...primaryCandidates, ...fallbackCandidates];
-  if (allCandidates.some(v => typeof v === 'string' && /ultra/i.test(v))) {
-    return 'ULTRA';
-  }
-  for (const candidate of primaryCandidates) {
-    const resolved = classifySubscriptionTierCandidate(candidate);
-    if (resolved) return resolved;
-  }
-  for (const candidate of fallbackCandidates) {
-    const resolved = classifySubscriptionTierCandidate(candidate);
-    if (resolved) return resolved;
-  }
-  return '';
-}
-
-/**
- * 合并实时/新探测到的套餐等级与历史落盘套餐：
- * - 新探测为空串/缺失（如瞬态未返回或企业 Vertex AI 缺省）时保留已保存的高阶套餐；
- * - 新探测明确返回 FREE 且本次刷新具备完整可信依据（allowFreeDowngrade !== false）时，允许从 PRO/ULTRA 正常降级为 FREE。
- */
-export function mergeSubscriptionTier(
-  freshTier: string | null | undefined,
-  savedTier: string | null | undefined,
-  options?: boolean | { allowFreeDowngrade?: boolean }
-): string | null | undefined {
-  const fresh = typeof freshTier === 'string' ? freshTier.trim() : '';
-  const saved = typeof savedTier === 'string' ? savedTier.trim() : '';
-  if (!fresh) return saved || freshTier;
-  const allowFreeDowngrade =
-    typeof options === 'boolean' ? options : options?.allowFreeDowngrade !== false;
-  if (/^(?:FREE|STARTER|TRIAL)$/i.test(fresh) && !allowFreeDowngrade) {
-    return saved || 'FREE';
-  }
-  return fresh;
-}
-
 export async function probeLiveLanguageServerOnce(
   target: ApplicationTarget,
   fetchImpl: typeof fetch,
-  options: { forceRefresh?: boolean },
+  options: ProbeLiveLanguageServerOptions,
   mappers: {
     modelQuotaFromNormalized: (model: ReturnType<typeof applyFamilyWindows>[number]) => ModelQuota;
     groupToQuotaGroup: (group: ReturnType<typeof mergeGroupSets>[number]) => QuotaGroup;
@@ -323,9 +358,9 @@ export async function probeLiveLanguageServerOnce(
     const probeSinglePortStatus = async (port: number): Promise<{ port: number; userStatusData: any; activeProtocol: 'https' | 'http' } | null> => {
       if (fetchImpl !== globalThis.fetch) {
         try {
-          const resp = await fetchImpl(`http://127.0.0.1:${port}/exa.language_server_pb.LanguageServerService/GetUserStatus`, {
+          const resp = await fetchImpl(`http://127.0.0.1:${port}${lsRpcPath(LS_RPC_METHODS.GET_USER_STATUS)}`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'x-codeium-csrf-token': csrfToken },
+            headers: { 'Content-Type': 'application/json', [LS_CSRF_HEADER]: csrfToken },
             body: '{}',
           });
           if (resp.ok) {
@@ -338,11 +373,11 @@ export async function probeLiveLanguageServerOnce(
       const firstProto: 'https' | 'http' = preferredProtocol ?? 'https';
       const secondProto: 'https' | 'http' = firstProto === 'https' ? 'http' : 'https';
       try {
-        const data = await localRpcFetch(firstProto, port, '/exa.language_server_pb.LanguageServerService/GetUserStatus', csrfToken, '{}', 1200);
+        const data = await localRpcFetch(firstProto, port, lsRpcPath(LS_RPC_METHODS.GET_USER_STATUS), csrfToken, '{}', 1200);
         if (data?.userStatus?.email) return { port, userStatusData: data, activeProtocol: firstProto };
       } catch {
         try {
-          const data = await localRpcFetch(secondProto, port, '/exa.language_server_pb.LanguageServerService/GetUserStatus', csrfToken, '{}', 1000);
+          const data = await localRpcFetch(secondProto, port, lsRpcPath(LS_RPC_METHODS.GET_USER_STATUS), csrfToken, '{}', 1000);
           if (data?.userStatus?.email) return { port, userStatusData: data, activeProtocol: secondProto };
         } catch {}
       }
@@ -388,84 +423,31 @@ export async function probeLiveLanguageServerOnce(
     }
 
     let quotaSummaryData: any = null;
-    if (fetchImpl !== globalThis.fetch) {
-      try {
-        const respQ = await fetchImpl(`http://127.0.0.1:${port}/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'x-codeium-csrf-token': csrfToken },
-          body: '{}',
-        });
-        if (respQ.ok) {
-          const qRes = await respQ.json() as any;
-          quotaSummaryData = qRes.response || qRes;
-        }
-      } catch {}
-    } else {
-      const reqBody = JSON.stringify({ forceRefresh: options.forceRefresh === true });
-      // GetUserStatus 已验证端口传输协议，严禁反向协议重试以免超时翻倍；被动探测收紧预算防止拖慢冷启动
-      const summaryTimeoutMs = options.forceRefresh === true ? 4500 : 2200;
-      try {
-        const qRes = await localRpcFetch(activeProtocol, port, '/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary', csrfToken, reqBody, summaryTimeoutMs);
-        quotaSummaryData = qRes?.response || qRes;
-      } catch {}
+    if (options?.identityOnly !== true) {
+      if (fetchImpl !== globalThis.fetch) {
+        try {
+          const respQ = await fetchImpl(`http://127.0.0.1:${port}${lsRpcPath(LS_RPC_METHODS.RETRIEVE_USER_QUOTA_SUMMARY)}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', [LS_CSRF_HEADER]: csrfToken },
+            body: '{}',
+          });
+          if (respQ.ok) {
+            const qRes = await respQ.json() as any;
+            quotaSummaryData = qRes.response || qRes;
+          }
+        } catch {}
+      } else {
+        const reqBody = JSON.stringify({ forceRefresh: options?.forceRefresh === true });
+        // GetUserStatus 已验证端口传输协议，严禁反向协议重试以免超时翻倍；被动探测收紧预算防止拖慢冷启动
+        const summaryTimeoutMs = options?.forceRefresh === true ? 4500 : 2200;
+        try {
+          const qRes = await localRpcFetch(activeProtocol, port, lsRpcPath(LS_RPC_METHODS.RETRIEVE_USER_QUOTA_SUMMARY), csrfToken, reqBody, summaryTimeoutMs);
+          quotaSummaryData = qRes?.response || qRes;
+        } catch {}
+      }
     }
 
-    try {
-      const email = String(userStatus.email);
-      const name = userStatus.name ? String(userStatus.name) : null;
-      const userTierId = typeof userStatus.userTier?.id === 'string' ? userStatus.userTier.id : null;
-      const userTierName = typeof userStatus.userTier?.name === 'string' ? userStatus.userTier.name : null;
-      const isEnterpriseVertex = isEnterpriseVertexUserStatus(userStatus);
-      const accountType: 'consumer' | 'enterprise_vertex' = isEnterpriseVertex ? 'enterprise_vertex' : 'consumer';
-      const tier = resolveProbeSubscriptionTier(userStatus, isEnterpriseVertex);
-
-      const observedAt = Math.floor(Date.now() / 1000);
-      const clientConfigs = userStatus.cascadeModelConfigData?.clientModelConfigs || [];
-      const models = mergeModelCatalogues([normalizeLiveModels(clientConfigs, observedAt)]);
-      const groups = mergeGroupSets([normalizeLiveGroups(quotaSummaryData, observedAt)]);
-      const windows = familyWindowsFromGroups(groups, Date.now());
-      const applied = applyFamilyWindows(models, windows);
-      const liveArgon = buildArgonStatus(applied, groups, windows, Date.now(), tier);
-      const liveCarbon = buildCarbonStatus(applied, groups, windows, Date.now(), liveArgon, tier);
-      const isIgnoredStandalone = (family: 'gemini' | 'claude' | 'argon' | 'carbon'): boolean =>
-        (family === 'argon' && (liveArgon.mode === 'unified' || liveArgon.mode === 'disabled'))
-        || (family === 'carbon' && (liveCarbon.mode === 'unified' || liveCarbon.mode === 'disabled'));
-      const missingFamilies = (['gemini', 'claude', 'argon', 'carbon'] as const).filter(family =>
-        !isIgnoredStandalone(family)
-        && models.some(model => model.family === family && model.disabled !== true)
-        && !groups.some(group => group.family === family && group.buckets.some(bucket => bucket.remaining_fraction_known))
-        && !((family === 'argon' || family === 'carbon') && models.some(m => m.family === family && m.own_percentage_known && !m.own_stale)));
-      const quotaData: QuotaData = {
-        models: applied.map(mappers.modelQuotaFromNormalized),
-        quota_groups: groups.map(mappers.groupToQuotaGroup),
-        is_forbidden: false,
-        subscription_tier: tier,
-        last_updated: observedAt,
-        model_forwarding_rules: {},
-        source: 'live',
-        refresh_state: {
-          complete: models.length > 0 && groups.length > 0 && missingFamilies.length === 0,
-          endpointsAttempted: ['live:GetUserStatus', 'live:RetrieveUserQuotaSummary'],
-          endpointsSucceeded: ['live:GetUserStatus', ...(quotaSummaryData ? ['live:RetrieveUserQuotaSummary'] : [])],
-          missingFamilies,
-          missingWindows: [],
-          carriedGroups: 0,
-          refreshedAt: observedAt,
-        },
-        quota_warnings: models.length === 0 ? [bt('account_probe.warn.no_model_records')] : undefined,
-      };
-
-      return {
-        email,
-        name,
-        tier,
-        accountType,
-        userTierId,
-        userTierName,
-        quota: quotaData,
-      };
-    } catch {}
-    return null;
+    return buildLiveProbeResultFromRpc(userStatusData, quotaSummaryData, mappers);
   };
 
   try {
@@ -485,56 +467,72 @@ export async function probeLiveLanguageServerOnce(
       cachedLiveEndpoint = null;
     }
 
-    const { listProcessCommands } = await import('../windows/processes.js');
-    const procs = await listProcessCommands();
-    const lines = procs.map(p => `${p.pid} ${p.command}`);
-    let targetPid = 0;
-    let csrfToken = '';
-    let matchedAppPath = target.appPath;
+    const useVerifiedBundlePorts = fetchImpl === globalThis.fetch;
 
-    for (const line of lines) {
-      if (line.includes('--csrf_token')) {
-        const trimmed = line.trim();
-        const mPid = trimmed.match(/^(\d+)\s+(.+)$/);
-        if (mPid) {
-          const pid = parseInt(mPid[1]!, 10);
-          const cmd = mPid[2]!;
-          const matchedTarget = matchingTargetForLanguageServerCommand(cmd, target);
-          if (matchedTarget) {
-            const mCsrf = cmd.match(/--csrf_token[=\s]+([^\s]+)/);
-            if (mCsrf) {
-              targetPid = pid;
-              csrfToken = mCsrf[1]!;
-              matchedAppPath = matchedTarget.appPath;
-              break;
+    if (options?.lsInspectImpl || (isWindows() && !options?.execFileImpl)) {
+      const inspectFn = options?.lsInspectImpl ?? (() => lsInspect());
+      const layout = resolveBundleLayout(target.appPath);
+      const processes = await inspectFn();
+      const verifiedApps = new Set<string>();
+      for (const proc of processes) {
+        if (!Number.isSafeInteger(proc.pid) || proc.pid <= 0) continue;
+        let matchedTarget: ApplicationTarget | null = null;
+        if (proc.exePath && pathsEqual(proc.exePath, layout.languageServerPath, 'win32')) {
+          const dataDirMatch = proc.cmdLine?.match(/(?:^|\s)--app_data_dir(?:=|\s+)(?:"([^"]+)"|([^\s"]+))/);
+          const dataDirectory = dataDirMatch?.[1] ?? dataDirMatch?.[2];
+          if (!dataDirectory || dataDirectory === target.dataDirectoryName) {
+            matchedTarget = target;
+          }
+        }
+        if (!matchedTarget && proc.cmdLine) {
+          const cmdMatched = matchingTargetForLanguageServerCommand(proc.cmdLine, target);
+          if (cmdMatched) {
+            const matchedLayout = resolveBundleLayout(cmdMatched.appPath);
+            if (!proc.exePath || pathsEqual(proc.exePath, matchedLayout.languageServerPath, 'win32')) {
+              matchedTarget = cmdMatched;
             }
           }
         }
+        if (!matchedTarget) continue;
+        if (useVerifiedBundlePorts && !verifiedApps.has(matchedTarget.appPath)) {
+          try {
+            await inspectBundle(matchedTarget.appPath);
+            verifiedApps.add(matchedTarget.appPath);
+          } catch {
+            continue;
+          }
+        }
+        const csrfToken = proc.csrfToken?.trim() || extractCsrfTokenFromCommand(proc.cmdLine || '');
+        if (!csrfToken) continue;
+        const ports = Array.from(
+          new Set((proc.ports ?? []).filter((p) => Number.isInteger(p) && p >= 1 && p <= 65535)),
+        );
+        if (ports.length === 0) continue;
+        const liveStatus = await tryPortList(proc.pid, csrfToken, ports);
+        if (liveStatus) return liveStatus;
       }
+      return null;
     }
 
-    if (!targetPid || !csrfToken) return null;
+    const execFileFn = options?.execFileImpl ?? defaultExecFile;
+    const { stdout: psOut } = await execFileFn('/bin/ps', ['-ax', '-ww', '-o', 'pid=,args='], {
+      timeout: 3000,
+      maxBuffer: 16 * 1024 * 1024,
+    });
+    const candidates = collectLanguageServerCandidates(psOut, target);
 
-    let ports: number[] = [];
-    if (fetchImpl === globalThis.fetch) {
-      const verifiedPorts = await resolveVerifiedLanguageServerPorts(targetPid, matchedAppPath);
-      if (!verifiedPorts || verifiedPorts.length === 0) return null;
-      ports = verifiedPorts;
-    } else {
-      // Windows (test/fixture fetch path): list listening loopback ports for the PID via PowerShell.
-      const script = `
-$ErrorActionPreference='SilentlyContinue'
-$c = Get-NetTCPConnection -OwningProcess ${targetPid} -State Listen
-foreach ($x in $c) { [Console]::Out.Write("PORT=127.0.0.1:$($x.LocalPort)\`n") }
-`.trim();
-      const { requirePowerShell } = await import('../windows/shell.js');
-      const stdout = await requirePowerShell(script, { timeoutMs: 5000 });
-      const portMatches = Array.from(stdout.matchAll(/PORT=127\.0\.0\.1:(\d+)/g)).map(m => parseInt(m[1]!, 10));
-      ports = Array.from(new Set(portMatches));
-      if (ports.length === 0) return null;
+    for (const candidate of candidates) {
+      const csrfToken = await resolveCandidateCsrfToken(candidate, execFileFn);
+      if (!csrfToken) continue;
+
+      const ports = await resolveCandidatePorts(candidate, useVerifiedBundlePorts, execFileFn);
+      if (ports.length === 0) continue;
+
+      const liveStatus = await tryPortList(candidate.pid, csrfToken, ports);
+      if (liveStatus) return liveStatus;
     }
 
-    return await tryPortList(targetPid, csrfToken, ports);
+    return null;
   } catch {}
   return null;
 }

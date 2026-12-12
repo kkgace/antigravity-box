@@ -1,10 +1,9 @@
-// Ported from Enzoo404/gravitybox (MIT License) v1.1.2 — https://github.com/Enzoo404/gravitybox
-// Windows adaptation: AntigravityBox project.
 import { createServer, type Server } from 'node:http';
 import { randomBytes, randomUUID, createHash, timingSafeEqual } from 'node:crypto';
 import { getGoogleClientId, getGoogleClientSecret } from './accounts.js';
 import { accountErrorCode, CodedAccountError } from './account-quota.js';
 import { bt } from './i18n.js';
+import { resolveOutboundFetch } from './proxy.js';
 
 type LoginPhase = 'waiting' | 'exchanging' | 'saving' | 'succeeded' | 'failed' | 'cancelled' | 'expired';
 type Tokens = { access_token: string; refresh_token: string; expires_in?: number; id_token?: string };
@@ -15,8 +14,10 @@ export class GoogleAccountLogin {
   async begin(): Promise<{ id: string; url: string }> {
     const clientId = getGoogleClientId(), clientSecret = getGoogleClientSecret();
     if (!clientId || !clientSecret) throw new Error(bt('oauth.err.missing_client'));
+    if ([...this.sessions.values()].some(s => s.phase === 'saving')) {
+      throw new Error(bt('oauth.err.saving_in_progress'));
+    }
     for (const s of this.sessions.values()) {
-      if (s.phase === 'saving') throw new Error(bt('oauth.err.saving_in_progress'));
       this.cancel(s.id);
     }
     while (this.sessions.size >= 8) this.sessions.delete(this.sessions.keys().next().value!);
@@ -31,7 +32,9 @@ export class GoogleAccountLogin {
     const s: Session = { id: randomUUID(), phase: 'waiting', state, verifier, redirect, url: url.href, server, controller: new AbortController(), timer: undefined!, message: '', expiresAt: Date.now() + this.timeoutMs };
     s.timer = setTimeout(() => { if (s.phase !== 'saving') this.finish(s, 'expired', bt('oauth.err.expired')); }, this.timeoutMs); s.timer.unref();
     this.sessions.set(s.id, s);
-    server.on('error', () => this.finish(s, 'failed', bt('oauth.err.callback_unavailable')));
+    server.on('error', () => {
+      if (s.phase === 'waiting') this.finish(s, 'failed', bt('oauth.err.callback_unavailable'));
+    });
     server.on('request', (req, res) => {
       const escapeHtml = (val: string) => val.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
       const respond = (code: number, message: string) => { res.writeHead(code, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer', 'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'", 'Connection': 'close' }); res.end(`<!doctype html><meta charset="utf-8"><title>GravityBox</title><p>${escapeHtml(message)}</p>`); };
@@ -65,7 +68,8 @@ export class GoogleAccountLogin {
   }
   private async exchange(s: Session, code: string) {
     try {
-      const reply = await this.fetchImpl('https://oauth2.googleapis.com/token', { method: 'POST', signal: AbortSignal.any([s.controller.signal, AbortSignal.timeout(15000)]), headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ client_id: getGoogleClientId(), client_secret: getGoogleClientSecret(), code, code_verifier: s.verifier, redirect_uri: s.redirect, grant_type: 'authorization_code' }).toString() });
+      const outboundFetch = resolveOutboundFetch(this.fetchImpl);
+      const reply = await outboundFetch('https://oauth2.googleapis.com/token', { method: 'POST', signal: AbortSignal.any([s.controller.signal, AbortSignal.timeout(15000)]), headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ client_id: getGoogleClientId(), client_secret: getGoogleClientSecret(), code, code_verifier: s.verifier, redirect_uri: s.redirect, grant_type: 'authorization_code' }).toString() });
       if (!reply.ok) throw new CodedAccountError('oauth_incomplete', bt('oauth.err.incomplete'));
       const token = await reply.json() as Tokens;
       if (!token.access_token || !token.refresh_token || typeof token.access_token !== 'string' || typeof token.refresh_token !== 'string') throw new CodedAccountError('oauth_no_credentials', bt('oauth.err.no_credentials'));

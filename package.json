@@ -1,6 +1,6 @@
 {
   "name": "antigravitybox",
-  "version": "0.1.0",
+  "version": "0.2.2",
   "private": true,
   "type": "module",
   "description": "AntigravityBox: Windows companion workbench for Google Antigravity · Antigravity Windows 工作台 (port of Enzoo404/gravitybox, MIT)",
@@ -50,7 +50,9 @@
       "target": [
         {
           "target": "nsis",
-          "arch": ["x64"]
+          "arch": [
+            "x64"
+          ]
         }
       ],
       "icon": "renderer/icon.ico",

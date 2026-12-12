@@ -1,5 +1,3 @@
-// Ported from Enzoo404/gravitybox (MIT License) v1.1.2 — https://github.com/Enzoo404/gravitybox
-// Windows adaptation: AntigravityBox project.
 import { randomUUID } from 'node:crypto';
 import { readFile, open, stat } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -41,8 +39,7 @@ export class Tasks {
               await atomicText(historyPath,lines.slice(-Math.max(200,Math.floor(lines.length/2))).join('\n')+'\n').catch(()=>{});
             }
           }
-          await atomicJson(join(this.stateDir,'activity.json'),snapshot); } } finally {this.writing=false;} });
-      this.chain.catch(()=>{});
+          await atomicJson(join(this.stateDir,'activity.json'),snapshot); } } finally {this.writing=false;} }).catch(()=>{});
     }
     this.changed();
   }
@@ -76,8 +73,8 @@ export class Tasks {
     if (!current) return false;
     if (id && id !== current.task.id) return false;
     if (current.task.cancellable === false) return false;
-    current.abort.abort(new Error(bt('tasks.abort_reason')));
+    current.abort.abort(new DOMException(bt('tasks.abort_reason'), 'AbortError'));
     return true;
   }
-  async stop() { this.cancel(); await this.current?.work; await this.chain; }
+  async stop() { this.cancel(); await this.current?.work?.catch(() => {}); await this.chain.catch(() => {}); }
 }

@@ -1,5 +1,17 @@
-// AntigravityBox — tray quick panel (配额 / 用量 / 账号 三页签 + ··· 快捷菜单).
-import { invoke, fmtTokens, fmtUsd, fmtPct, barClass, tierBadge, escapeHtml } from './common.js';
+// AntigravityBox — 托盘快捷面板（配额 / 用量 / 账号 三页签 + ··· 快捷菜单 + 隐私脱敏）。
+import {
+  invoke,
+  fmtTokens,
+  fmtUsd,
+  fmtTps,
+  fmtPct,
+  barClass,
+  tierBadge,
+  escapeHtml,
+  maskEmail,
+  isPrivacyMasked,
+  setPrivacyMasked,
+} from './common.js';
 import { t, setLanguage, getLanguage } from './i18n.js';
 
 const el = id => document.getElementById(id);
@@ -7,7 +19,8 @@ let mode = 'quota';
 let accounts = null;
 let usage = null;
 let config = null;
-let trendMetric = 'tokens'; // 趋势柱状图维度:tokens | requests
+let hudStatus = null;
+let trendMetric = 'tokens';
 let trayLang = 'zh-Hans';
 
 function applyLang() {
@@ -25,23 +38,55 @@ function applyLang() {
     btn.textContent = pref === 'system' ? t('跟随系统') : pref === 'zh-Hans' ? t('简体中文') : t('English');
     btn.classList.toggle('active', pref === (config?.language ?? 'system'));
   }
+  const transCheck = el('menu-translation');
+  transCheck.checked = hudStatus ? hudStatus.translationEnabled !== false : config?.translationEnabled !== false;
+  el('menu-translation-label').textContent = t('页面汉化');
   const hudCheck = el('menu-hud');
-  hudCheck.checked = config?.hudEnabled !== false;
-  hudCheck.closest('.menu-row').querySelector('span').textContent = t('对话状态栏');
+  hudCheck.checked = hudStatus ? hudStatus.hudEnabled !== false : config?.hudEnabled !== false;
+  el('menu-hud-label').textContent = t('对话状态栏');
+  const privBtn = el('tray-privacy');
+  privBtn.classList.toggle('active', isPrivacyMasked());
+  privBtn.textContent = isPrivacyMasked() ? '🙈' : '👁';
+  privBtn.title = t('隐私保护 (Ctrl+Shift+M)');
+}
+
+function normalizeTrayGroups(account) {
+  if (Array.isArray(account?.quotaGroups) && account.quotaGroups.length) {
+    return account.quotaGroups.map(g => ({
+      name: g.displayName || g.summaryLabel || g.key || '',
+      windows: (g.windows ?? []).map(w => ({
+        period: w.period,
+        // 投影层 windows[].remaining 已是 0–1 分数,勿再除以 100(与 app.js 同步修复)
+        remainingFraction: w.remaining !== null && w.remaining !== undefined ? Number(w.remaining) : null,
+        known: w.known !== false,
+        resetCountdown: w.resetCountdown ?? '',
+      })),
+    }));
+  }
+  const groups = account?.quota?.quota_groups ?? [];
+  return groups.map(g => ({
+    name: g.display_name || g.family || '',
+    windows: (g.buckets ?? []).map(b => ({
+      period: b.window,
+      remainingFraction: Number.isFinite(b.remaining_fraction) ? b.remaining_fraction : null,
+      known: b.remaining_fraction_known !== false,
+      resetCountdown: b.reset_countdown ?? '',
+    })),
+  }));
 }
 
 function quotaRows(account) {
-  const groups = account?.quota?.quota_groups ?? [];
+  const groups = normalizeTrayGroups(account);
   if (!groups.length) return `<div class="empty">${t('暂无配额数据')}</div>`;
-  return groups.map(g => (g.buckets ?? []).map(b => {
-    const remaining = b.remaining_fraction;
+  return groups.map(g => (g.windows ?? []).map(w => {
+    const remaining = w.remainingFraction;
     const pct = Number.isFinite(remaining) ? Math.round(remaining * 100) : null;
-    const known = b.remaining_fraction_known !== false;
+    const periodLabel = w.period === '5h' ? '5h' : (trayLang === 'en' ? 'Weekly' : '周');
     return `
     <div class="tray-quota q-group">
-      <div class="q-head"><span>${escapeHtml(g.display_name || g.family)} · ${b.window === '5h' ? (trayLang === 'en' ? '5h' : '5h') : (trayLang === 'en' ? 'Weekly' : '周')}</span><span>${pct === null ? '—' : fmtPct(remaining, known)}</span></div>
+      <div class="q-head"><span>${escapeHtml(g.name)} · ${periodLabel}</span><span>${pct === null ? '—' : fmtPct(remaining, w.known)}</span></div>
       <div class="bar"><div class="${barClass(remaining)}" style="width:${pct ?? 0}%"></div></div>
-      ${b.reset_countdown ? `<div class="q-head"><span style="font-size:10px;color:var(--fg-faint)">${escapeHtml(b.reset_countdown)}${trayLang === 'en' ? ' to reset' : '后重置'}</span></div>` : ''}
+      ${w.resetCountdown ? `<div class="q-head"><span style="font-size:10px;color:var(--fg-faint)">${escapeHtml(w.resetCountdown)}${trayLang === 'en' ? ' to reset' : '后重置'}</span></div>` : ''}
     </div>`;
   }).join('')).join('');
 }
@@ -50,7 +95,7 @@ function renderQuota() {
   const active = accounts?.accounts?.find(a => a.id === accounts.activeId) ?? accounts?.accounts?.[0];
   el('content').innerHTML = `
     <div style="display:flex;align-items:center;gap:8px;margin-bottom:10px;">
-      <span style="font-weight:600;font-size:13px">${escapeHtml(active?.email ?? t('未登录'))}</span>
+      <span style="font-weight:600;font-size:13px">${escapeHtml(active?.email ? maskEmail(active.email) : t('未登录'))}</span>
       ${tierBadge(active?.subscription_tier)}
     </div>
     ${quotaRows(active)}`;
@@ -68,15 +113,31 @@ function trendBarsTray(trends) {
   }).join('')}</div>`;
 }
 
+function getTrayPeriodMetrics(raw, key) {
+  const p = raw?.periods?.[key] ?? raw?.[key] ?? raw?.selected ?? raw;
+  if (!p) return null;
+  const s = p.summary ?? p;
+  const tt = s.totals ?? {};
+  return {
+    totalTokens: s.totalTokens ?? s.total_tokens ?? tt.total_tokens ?? 0,
+    estimatedUsd: s.estimatedUsd ?? s.estimated_usd ?? p.estimatedUsd ?? 0,
+    requestCount: s.requestCount ?? s.request_count ?? tt.request_count ?? 0,
+    cacheHitRate: s.cacheHitRate ?? p.cacheHitRate ?? 0,
+    avgOutputTps: s.avgOutputTps ?? s.avg_output_tps ?? tt.avg_output_tps ?? null,
+    dailyTrends: p.dailyTrends ?? s.dailyTrends ?? [],
+    byModel: p.byModel ?? s.byModel ?? s.by_model ?? [],
+  };
+}
+
 function renderUsage() {
-  const today = usage?.today;
-  const week = usage?.['7d'];
+  const today = getTrayPeriodMetrics(usage, 'today');
+  const week = getTrayPeriodMetrics(usage, '7d');
   const byModel = (today?.byModel ?? []).slice(0, 5);
   el('content').innerHTML = `
     <div class="grid" style="grid-template-columns:1fr 1fr;gap:8px;">
-      <div class="card metric" style="margin:0;padding:10px 12px;"><div class="label">${t('今日 Token')}</div><div class="value" style="font-size:18px">${fmtTokens(today?.totals?.total_tokens)}</div></div>
+      <div class="card metric" style="margin:0;padding:10px 12px;"><div class="label">${t('今日 Token')}</div><div class="value" style="font-size:18px">${fmtTokens(today?.totalTokens)}</div><div class="hint">${fmtTps(today?.avgOutputTps)}</div></div>
       <div class="card metric" style="margin:0;padding:10px 12px;"><div class="label">${t('今日费用')}</div><div class="value" style="font-size:18px">${fmtUsd(today?.estimatedUsd)}</div></div>
-      <div class="card metric" style="margin:0;padding:10px 12px;"><div class="label">${t('今日请求')}</div><div class="value" style="font-size:18px">${fmtTokens(today?.totals?.request_count)}</div></div>
+      <div class="card metric" style="margin:0;padding:10px 12px;"><div class="label">${t('今日请求')}</div><div class="value" style="font-size:18px">${fmtTokens(today?.requestCount)}</div></div>
       <div class="card metric" style="margin:0;padding:10px 12px;"><div class="label">${t('缓存命中')}</div><div class="value" style="font-size:18px">${today ? today.cacheHitRate + '%' : '—'}</div></div>
     </div>
     <div style="display:flex;align-items:center;gap:8px;margin-top:10px;">
@@ -89,7 +150,7 @@ function renderUsage() {
     ${trendBarsTray(week?.dailyTrends)}
     <div style="font-size:12px;color:var(--fg-muted);margin:10px 0 4px;">${t('今日活跃模型')}</div>
     ${byModel.length ? `<table style="font-size:12px"><tbody>
-      ${byModel.map(m => `<tr><td class="mono" style="padding:4px 6px">${escapeHtml(m.model)}</td><td style="padding:4px 6px">${fmtTokens(m.total_tokens)}</td><td style="padding:4px 6px">${fmtUsd(m.estimated_usd)}</td></tr>`).join('')}
+      ${byModel.map(m => `<tr><td class="mono" style="padding:4px 6px">${escapeHtml(m.model)}</td><td style="padding:4px 6px">${fmtTokens(m.total_tokens ?? m.totalTokens)}</td><td style="padding:4px 6px">${fmtUsd(m.estimated_usd ?? m.estimatedUsd)}</td></tr>`).join('')}
     </tbody></table>` : `<div class="empty" style="padding:10px 0">${t('今日暂无调用')}</div>`}`;
   for (const btn of el('content').querySelectorAll('[data-metric]')) {
     btn.onclick = () => { trendMetric = btn.dataset.metric; renderUsage(); };
@@ -100,13 +161,12 @@ function renderAccounts() {
   const list = accounts?.accounts ?? [];
   if (!list.length) return void (el('content').innerHTML = `<div class="empty">${t('暂无已保存账号')}</div>`);
   el('content').innerHTML = list.map(a => {
-    // 0-100 整数刻度(core/quota.ts pct())，不再乘 100。
     const pct = Number.isFinite(a.fiveHourRemaining) ? Math.round(a.fiveHourRemaining) : null;
     const weekly = Number.isFinite(a.weeklyRemaining) ? Math.round(a.weeklyRemaining) : null;
     return `
     <div class="card" style="margin-bottom:8px;padding:10px 12px;${a.id === accounts.activeId ? 'border-color:var(--accent)' : ''}">
       <div style="display:flex;align-items:center;gap:8px;">
-        <span style="font-size:12px;font-weight:600;flex:1;overflow:hidden;text-overflow:ellipsis">${escapeHtml(a.email)}</span>
+        <span style="font-size:12px;font-weight:600;flex:1;overflow:hidden;text-overflow:ellipsis">${escapeHtml(maskEmail(a.email))}</span>
         ${a.id === accounts.activeId ? `<span class="badge">${t('当前')}</span>` : `<button class="btn small" data-switch="${escapeHtml(a.id)}">${t('切换')}</button>`}
       </div>
       <div class="bar" style="margin-top:6px"><div class="${barClass(a.fiveHourRemaining / 100)}" style="width:${pct ?? 0}%"></div></div>
@@ -137,13 +197,13 @@ async function refresh() {
   } catch (e) {
     el('conn').textContent = `${t('加载失败:')}${e.message}`;
   }
-  try {
-    usage = (await invoke('usage_summary')).summary;
-  } catch { /* keep previous */ }
+  try { usage = (await invoke('usage_summary')).summary; } catch {}
   try {
     config = await invoke('config_get');
+    setPrivacyMasked(config?.privacyMaskEnabled === true);
+    hudStatus = await invoke('hud_status').catch(() => hudStatus);
     applyLang();
-  } catch { /* keep previous */ }
+  } catch {}
 }
 
 async function setMode(m) {
@@ -154,14 +214,28 @@ async function setMode(m) {
   render();
 }
 
-/* ---- ··· 快捷菜单 ---- */
-
 function toggleMenu(show) {
   el('tray-menu').hidden = show === undefined ? !el('tray-menu').hidden : !show;
 }
 
-el('tray-more').onclick = (e) => { e.stopPropagation(); toggleMenu(); };
-document.addEventListener('click', (e) => {
+el('tray-more').onclick = e => { e.stopPropagation(); toggleMenu(); };
+el('tray-privacy').onclick = async () => {
+  const next = !isPrivacyMasked();
+  setPrivacyMasked(next);
+  applyLang();
+  render();
+  await invoke('privacy_mask_set', { enabled: next }).catch(() => {});
+};
+window.agbox.onPrivacyMask?.(enabled => {
+  setPrivacyMasked(enabled);
+  applyLang();
+  render();
+});
+window.agbox.onHudStatus?.(st => {
+  hudStatus = st;
+  applyLang();
+});
+document.addEventListener('click', e => {
   const menu = el('tray-menu');
   if (!menu.hidden && !menu.contains(e.target)) toggleMenu(false);
 });
@@ -183,9 +257,13 @@ for (const btn of document.querySelectorAll('.menu-lang')) {
     render();
   };
 }
+el('menu-translation').onchange = async () => {
+  try { await invoke('translation_set', { enabled: el('menu-translation').checked }); }
+  finally { hudStatus = await invoke('hud_status').catch(() => hudStatus); applyLang(); }
+};
 el('menu-hud').onchange = async () => {
   try { await invoke('hud_set', { enabled: el('menu-hud').checked }); }
-  finally { config = await invoke('config_get').catch(() => config); }
+  finally { hudStatus = await invoke('hud_status').catch(() => hudStatus); applyLang(); }
 };
 el('menu-quit').onclick = async () => {
   await window.agbox.quitApp();

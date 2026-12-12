@@ -1,4 +1,25 @@
-// AntigravityBox — shared renderer helpers.
+// AntigravityBox — 渲染层公共辅助函数与隐私脱敏工具。
+let privacyMasked = false;
+
+export function setPrivacyMasked(enabled) {
+  privacyMasked = Boolean(enabled);
+}
+
+export function isPrivacyMasked() {
+  return privacyMasked;
+}
+
+/** 隐私模式脱敏显示（首字 + •••），仅影响展示，不篡改底层数据与剪贴板原文。 */
+export function maskEmail(email) {
+  const s = String(email ?? '').trim();
+  if (!s || !privacyMasked) return s;
+  const at = s.indexOf('@');
+  if (at > 0) {
+    return `${s[0]}•••${s.slice(at)}`;
+  }
+  return `${s[0]}•••`;
+}
+
 export async function invoke(command, payload = {}) {
   const result = await window.agbox.invoke(command, payload);
   if (!result || result.ok !== true) {
@@ -23,6 +44,11 @@ export function fmtUsd(n) {
   if (n === 0) return '$0.00';
   if (n < 0.01) return `~$${n.toFixed(4)}`;
   return `~$${n.toFixed(2)}`;
+}
+
+export function fmtTps(tps) {
+  if (!Number.isFinite(tps) || tps <= 0) return '—';
+  return `${tps >= 100 ? Math.round(tps) : tps.toFixed(1)} tok/s`;
 }
 
 export function fmtPct(remaining, known = true) {
@@ -60,6 +86,22 @@ export function tierBadge(tier) {
   return `<span class="badge ${cls}">${escapeHtml(t)}</span>`;
 }
 
+export function thinkingEffortBadge(effort) {
+  if (!effort) return '';
+  const key = String(effort).trim().toLowerCase();
+  const labels = {
+    minimal: 'Minimal',
+    low: 'Low',
+    medium: 'Medium',
+    high: 'High',
+    xhigh: 'XHigh',
+    max: 'Max',
+    thinking: 'Thinking',
+  };
+  const label = labels[key] ?? effort;
+  return `<span class="badge effort-badge effort-${escapeHtml(key)}">${escapeHtml(label)}</span>`;
+}
+
 export function escapeHtml(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
@@ -67,6 +109,5 @@ export function escapeHtml(s) {
 export function showPage(name) {
   for (const el of document.querySelectorAll('.page')) el.classList.toggle('active', el.dataset.page === name);
   for (const btn of document.querySelectorAll('.nav-item')) btn.classList.toggle('active', btn.dataset.target === name);
-  const state = document.body.dataset;
-  state.currentPage = name;
+  document.body.dataset.currentPage = name;
 }

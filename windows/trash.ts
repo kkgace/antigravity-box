@@ -26,6 +26,17 @@ $bin.MoveHere($src, 4 + 16 + 512)
   throw new Error(out || result.stderr.trim() || 'recycle bin move failed');
 }
 
+/** 批量投递多个文件或目录至 Windows 回收站。 */
+export async function moveBatchToRecycleBin(paths: string[]): Promise<{ moved: string[] }> {
+  const moved: string[] = [];
+  for (const p of paths) {
+    if (typeof p !== 'string' || !p.trim()) continue;
+    const ok = await moveToRecycleBin(p);
+    if (ok) moved.push(p);
+  }
+  return { moved };
+}
+
 /** Item paths currently visible in the Recycle Bin (for diagnostics). */
 export async function recycleBinPaths(limit = 50): Promise<string[]> {
   const script = `

@@ -1,71 +1,75 @@
 /**
- * AntigravityBox — backend orchestration service.
- * Counterpart of gravitybox's src/main.ts UDS server: instantiates the ported core
- * managers and exposes the same command surface (45 commands) to the UI layer.
- * Runs inside the Electron main process; credentials never cross the IPC boundary.
+ * AntigravityBox — 后台编排服务（Electron 主进程）。
+ * 对应上游 src/main.ts 中的服务端协调逻辑：接入 core 核心管理器，
+ * 向 IPC 路由暴露账号、配额、用量、配额等效估算、代理、词典与维护能力。
+ * 凭证绝不跨 IPC 边界传向渲染进程。
  */
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { readOptionalJson, atomicJson, sanitizeError } from '../core/files.js';
 import { appendQuotaSnapshot, readQuotaHistory } from '../core/quota-history.js';
 import { readPersonalDictionary, writePersonalDictionary, personalDictionaryPath } from '../core/dictionary.js';
-import { applicationTarget, detectInstalledChannels, probeBundleCapabilities, type ApplicationTarget } from '../core/application-target.js';
-import { savedApplicationChannel, applicationChannel } from '../core/application-target.js';
-import { AccountsManager } from '../core/accounts.js';
+import {
+  applicationTarget,
+  detectInstalledChannels,
+  probeBundleCapabilities,
+  type ApplicationTarget,
+} from '../core/application-target.js';
+import { AccountsManager, getGoogleClientId, getGoogleClientSecret, type Account } from '../core/accounts.js';
 import { AccountSwitchService } from '../core/account-switch.js';
 import { UsageStatsManager } from '../core/usage.js';
 import { CacheMaintenance } from '../core/maintenance.js';
 import { GoogleAccountLogin } from '../core/account-oauth.js';
-import { getGoogleClientId, getGoogleClientSecret } from '../core/accounts.js';
 import {
-  projectAccountForIpcNormalized,
+  mergeLiveQuotaWithSaved,
   normalizeSubscriptionTier,
+  projectAccountForIpcNormalized,
+  projectQuotaContract,
+  projectUsagePeriodSummary,
 } from '../core/ipc-projections.js';
+import {
+  buildQuotaCycleOptions,
+  evaluateQuotaPoolEquivalence,
+  type EquivalenceModelInput,
+  type QuotaContractProjection,
+  type QuotaPoolEstimate,
+  type UsageQuotaCycleOption,
+} from '../core/quota-equivalence.js';
+import { parseCustomTimeRange } from '../core/usage-speed.js';
+type CustomDateRange = ReturnType<typeof parseCustomTimeRange>;
+import {
+  getRuntimeProxyConfig,
+  loadProxyConfigFromStateDir,
+  redactProxyUrl,
+  resolveEffectiveProxy,
+  setRuntimeProxyConfig,
+} from '../core/proxy.js';
 import { bt } from '../core/i18n.js';
-import { stateDir as platformStateDir, defaultGeminiDir, cacheDir } from '../windows/paths.js';
-import type { Account } from '../core/accounts.js';
-import type { QuotaData } from '../core/account-quota.js';
+import { cacheDir, defaultGeminiDir, stateDir as platformStateDir } from '../windows/paths.js';
+import { inspectProcessProxies } from '../windows/processes.js';
+import type { LaunchOptions } from '../windows/lifecycle.js';
+import type { RemoteSessionState } from '../core/controller.js';
 
-function formatResetTime(resetTime: number | null | undefined): string {
+function formatResetTime(resetTime: number | string | null | undefined): string {
   if (!resetTime) return '';
-  const tsMs = typeof resetTime === 'number' && resetTime < 1e11 ? resetTime * 1000 : Number(resetTime);
+  if (typeof resetTime === 'string') {
+    const ms = Date.parse(resetTime);
+    if (!Number.isNaN(ms)) {
+      const d = new Date(ms);
+      return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+    }
+    return resetTime;
+  }
+  const tsMs = resetTime < 1e11 ? resetTime * 1000 : Number(resetTime);
   const date = new Date(tsMs);
-  return !isNaN(date.getTime())
+  return !Number.isNaN(date.getTime())
     ? `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
     : String(resetTime);
-}
-
-/** Merge live language-server quota with saved account quota (semantics from gravitybox main.ts). */
-function mergeLiveQuotaWithSaved(
-  savedQuota: QuotaData | null | undefined,
-  liveQuota: QuotaData | null | undefined,
-): QuotaData | null | undefined {
-  if (!liveQuota) return savedQuota;
-  if (!savedQuota) return liveQuota;
-  const hasLiveGroups = Array.isArray(liveQuota.quota_groups) && liveQuota.quota_groups.length > 0;
-  const hasKnownLiveModels = Array.isArray(liveQuota.models) && liveQuota.models.some(m => m?.percentage_known || m?.own_percentage_known);
-  const hasSavedModels = Array.isArray(savedQuota.models) && savedQuota.models.length > 0;
-  const liveComplete = liveQuota.refresh_state?.complete === true;
-  const mergedStaleGroups = liveQuota.stale_groups?.length
-    ? liveQuota.stale_groups
-    : (hasLiveGroups && liveComplete ? undefined : savedQuota.stale_groups);
-  const merged: QuotaData = {
-    ...savedQuota,
-    ...liveQuota,
-    quota_groups: hasLiveGroups ? liveQuota.quota_groups : (savedQuota.quota_groups ?? []),
-    models: (hasLiveGroups || hasKnownLiveModels || !hasSavedModels) ? liveQuota.models : savedQuota.models,
-    subscription_tier: liveQuota.subscription_tier && liveQuota.subscription_tier !== 'FREE'
-      ? liveQuota.subscription_tier
-      : (savedQuota.subscription_tier ?? liveQuota.subscription_tier),
-  };
-  if (mergedStaleGroups?.length) merged.stale_groups = mergedStaleGroups;
-  return merged;
 }
 
 function sanitizeErrorMessage(error: unknown): string {
   const msg = error instanceof Error ? error.message : String(error);
   const redacted = sanitizeError(msg);
-  // Windows path tokenization (counterpart of the /Users|/private|/var sanitizer).
   return redacted
     .replace(/[A-Za-z]:\\(?:[^\\s'"]+\\)*[^\\s'"]+/g, bt('common.path_token'))
     .slice(0, 200);
@@ -76,6 +80,27 @@ export interface BackendOptions {
   geminiDir?: string;
   appPath?: string;
   profile?: string;
+}
+
+export interface UsageQueryOptions {
+  force?: boolean;
+  accountId?: string;
+  environmentId?: string;
+  period?: string;
+  customRange?: CustomDateRange;
+  startDate?: unknown;
+  endDate?: unknown;
+  startSec?: unknown;
+  endExclusiveSec?: unknown;
+  cycleWindow?: unknown;
+  cycleFamily?: unknown;
+  cycleResetTime?: unknown;
+  query?: string;
+  offset?: number;
+  limit?: number;
+  snapshotId?: string;
+  pinSnapshot?: boolean;
+  cursor?: string;
 }
 
 export class Backend {
@@ -89,10 +114,16 @@ export class Backend {
   maintenance: CacheMaintenance;
   oauthLogin: GoogleAccountLogin;
   private probeCache: { at: number; value: Awaited<ReturnType<AccountsManager['probeLiveLanguageServer']>> } | null = null;
+  private identityProbeCache: { at: number; value: Awaited<ReturnType<AccountsManager['probeLiveLanguageServer']>> } | null = null;
   private startedAt = Date.now();
   private cachedAppVersion: string | null = null;
+  private cachedRefreshIntervalMinutes = 0;
 
-  /** Detected Antigravity version (probed once; empty when the bundle is unavailable). */
+  /** 由 Electron 壳层注入的回调函数：实时更新统计或 HUD 刷新。 */
+  onRuntimePreferencesChanged: (() => void) | null = null;
+  remoteSessionsProvider: (() => RemoteSessionState[]) | null = null;
+
+  /** 探测到的 Antigravity 安装版本号（单次懒加载，未安装返回空字符串）。 */
   get appVersion(): string {
     if (this.cachedAppVersion === null) {
       try { this.cachedAppVersion = probeBundleCapabilities(this.target.appPath)?.version ?? ''; }
@@ -108,6 +139,9 @@ export class Backend {
       appPath: options.appPath,
       profile: options.profile,
     });
+    // 启动时从 stateDir 加载已保存的代理配置
+    loadProxyConfigFromStateDir(this.stateDir);
+
     this.accountsManager = new AccountsManager(this.stateDir, { target: this.target });
     this.usageManager = new UsageStatsManager({
       stateDir: this.stateDir,
@@ -126,20 +160,90 @@ export class Backend {
       { stateDir: this.stateDir, geminiDir: this.geminiDir, appPath: this.target.appPath },
     );
     this.oauthLogin = new GoogleAccountLogin((token, signal) => this.accountsManager.addAccountFromOAuth(token, signal));
+
+    // 将实测配额观察回写进配额周期快照库（供等效估算与周期基准参考）
+    this.accountsManager.setOnLiveQuotaObserved((event) => {
+      void (async () => {
+        const idx = await this.accountsManager.loadIndex().catch(() => null);
+        const matched = !event.accountId && event.accountEmail && idx
+          ? idx.accounts.find(a => a.email.toLowerCase() === event.accountEmail!.toLowerCase())?.id ?? null
+          : event.accountId;
+        await this.usageManager.recordQuotaCycleObservation({
+          accountId: matched ?? null,
+          accountEmail: event.accountEmail ?? null,
+          subscriptionTier: event.subscriptionTier ?? null,
+          environmentKind: event.environmentKind,
+          environmentId: event.environmentId ?? (event.environmentKind === 'ssh' ? 'ssh' : 'local'),
+          quota: event.quota,
+          nowMs: event.nowMs,
+          staleAfterSeconds: this.accountsManager.getConfiguredQuotaStaleSeconds(),
+        });
+      })().catch(() => {});
+    });
+
+    // 初始化本地刷新周期与定价偏好
+    void this.syncPreferencesCache().catch(() => {});
   }
 
-  /** Probe the live language server with a short-TTL cache (matches gravitybox probeLiveCached). */
-  async probeLiveCached(force = false) {
+  private async syncPreferencesCache(): Promise<void> {
+    const prefs = await readOptionalJson<{ quotaRefreshIntervalMinutes?: number }>(
+      join(this.stateDir, 'runtime-preferences.json'),
+      'runtime-preferences.json',
+    );
+    this.cachedRefreshIntervalMinutes = Number.isFinite(prefs?.quotaRefreshIntervalMinutes)
+      ? Math.max(0, Number(prefs!.quotaRefreshIntervalMinutes))
+      : 0;
+    const pricePrefs = await readOptionalJson<{ enabled?: boolean }>(
+      join(this.stateDir, 'pricing-preferences.json'),
+      'pricing-preferences.json',
+    );
+    if (pricePrefs) {
+      this.usageManager.setAutoRemotePricingSync(pricePrefs.enabled === true);
+    }
+  }
+
+  /** 清空短周期 probe 缓存（手动刷新配额后调用，确保列表立即可见最新值）。 */
+  invalidateProbeCache(): void {
+    this.probeCache = null;
+    this.identityProbeCache = null;
+  }
+
+  /**
+   * 探测实时 language_server（带短 TTL 缓存）：
+   * 当 identityOnly === true（手动刷新模式下仅查状态时）绝不请求配额 RPC。
+   */
+  async probeLiveCached(force = false, options: { identityOnly?: boolean } = {}) {
     const now = Date.now();
+    const identityOnly = options.identityOnly === true;
+    if (identityOnly) {
+      if (!force && this.probeCache && now - this.probeCache.at < 4500) return this.probeCache.value;
+      if (!force && this.identityProbeCache && now - this.identityProbeCache.at < 4500) {
+        return this.identityProbeCache.value;
+      }
+      const value = await this.accountsManager
+        .probeLiveLanguageServer(globalThis.fetch, { forceRefresh: force, identityOnly: true })
+        .catch(() => null);
+      this.identityProbeCache = { at: now, value };
+      return value;
+    }
     if (!force && this.probeCache && now - this.probeCache.at < 4500) return this.probeCache.value;
-    const value = await this.accountsManager.probeLiveLanguageServer().catch(() => null);
+    const value = await this.accountsManager
+      .probeLiveLanguageServer(globalThis.fetch, { forceRefresh: force, identityOnly: false })
+      .catch(() => null);
     this.probeCache = { at: now, value };
+    this.identityProbeCache = { at: now, value };
     return value;
   }
 
-  async syncAccountContextToUsage() {
+  private getEffectiveProbeIdentityOnly(explicitForce = false): boolean {
+    if (explicitForce) return false;
+    return this.cachedRefreshIntervalMinutes === 0;
+  }
+
+  async syncAccountContextToUsage(options: { forceProbe?: boolean } = {}) {
     try {
-      const live = await this.probeLiveCached().catch(() => null);
+      const identityOnly = this.getEffectiveProbeIdentityOnly(options.forceProbe);
+      const live = await this.probeLiveCached(false, { identityOnly }).catch(() => null);
       const listRes = await this.accountsManager.listAccounts({ liveEmailHint: live?.email ?? null }).catch(() => null);
       if (listRes?.accounts) {
         this.usageManager.setKnownAccounts(listRes.accounts.map(a => ({ id: a.id, email: a.email, name: a.name ?? null })));
@@ -151,45 +255,76 @@ export class Backend {
       } else {
         this.usageManager.setCurrentAccountContext(undefined);
       }
-    } catch { /* usage attribution is best-effort */ }
+    } catch { /* 用量归因尽最大努力，不阻塞主路径 */ }
   }
 
-  async accountList() {
+  private collectRemoteSessions(): RemoteSessionState[] {
+    try {
+      return this.remoteSessionsProvider?.() ?? [];
+    } catch {
+      return [];
+    }
+  }
+
+  async accountList(options: { forceLive?: boolean } = {}) {
     const index = await this.accountsManager.loadIndex();
     const listNowMs = Date.now();
-    const live = await this.probeLiveCached().catch(() => null);
+    const identityOnly = this.getEffectiveProbeIdentityOnly(options.forceLive);
+    const live = await this.probeLiveCached(Boolean(options.forceLive), { identityOnly }).catch(() => null);
     const detectedEmail = live?.email ?? await this.accountsManager.detectCurrentAntigravityEmail({ liveEmailHint: null }).catch(() => null);
     let effectiveActiveId = index.current_account_id;
     if (detectedEmail) {
       const matched = index.accounts.find(a => a.email.toLowerCase() === detectedEmail.toLowerCase());
       effectiveActiveId = matched?.id ?? null;
     }
+
+    const remoteSessions = this.collectRemoteSessions();
     const accountsWithQuota = await Promise.all(index.accounts.map(async (summary): Promise<Record<string, unknown> & { id: string }> => {
       let saved;
       try { saved = await this.accountsManager.getAccount(summary.id); }
       catch {
-        return { id: summary.id, email: summary.email, name: summary.name, disabled: true,
-          validation_blocked: true, quota: null, quota_refresh_error: bt('main.account_unreadable'),
-          credentialReadiness: { state: 'needs_authorization', message: bt('main.account_check_files') } };
+        return {
+          id: summary.id,
+          email: summary.email,
+          name: summary.name,
+          disabled: true,
+          validation_blocked: true,
+          quota: null,
+          quota_refresh_error: bt('main.account_unreadable'),
+          credentialReadiness: { state: 'needs_authorization', message: bt('main.account_check_files') },
+        };
       }
       if (!saved) {
-        return { id: summary.id, email: summary.email, name: summary.name, disabled: true,
-          quota: null, quota_refresh_error: bt('main.account_missing'),
-          credentialReadiness: { state: 'needs_authorization', message: bt('main.account_check_files') } };
+        return {
+          id: summary.id,
+          email: summary.email,
+          name: summary.name,
+          disabled: true,
+          quota: null,
+          quota_refresh_error: bt('main.account_missing'),
+          credentialReadiness: { state: 'needs_authorization', message: bt('main.account_check_files') },
+        };
       }
       const isLiveMatched = live?.email?.toLowerCase() === summary.email.toLowerCase() && live.quota;
-      const acc: Account = {
-        ...saved,
-        quota: isLiveMatched ? mergeLiveQuotaWithSaved(saved.quota, live.quota) : saved.quota,
-      };
+      const mergedQuota = isLiveMatched
+        ? mergeLiveQuotaWithSaved(saved.quota, live.quota, listNowMs)
+        : saved.quota;
+      const activeRemoteEnvIds = remoteSessions
+        .filter(s => s.state === 'connected' && s.email?.toLowerCase() === summary.email.toLowerCase())
+        .map(s => s.environmentId);
+
+      const acc: Account = { ...saved, quota: mergedQuota };
       const projected = projectAccountForIpcNormalized(acc, this.accountsManager, {
         nowMs: listNowMs,
+        isActive: summary.id === effectiveActiveId,
+        activeRemoteEnvIds,
         includeOverviewFields: true,
         formatResetTime,
         revisionWithReadiness: true,
       });
       return { id: acc.id, ...(projected ?? {}) };
     }));
+
     accountsWithQuota.sort((a, b) => {
       const aActive = a.id === effectiveActiveId ? 1 : 0;
       const bActive = b.id === effectiveActiveId ? 1 : 0;
@@ -203,6 +338,7 @@ export class Backend {
       accounts: accountsWithQuota,
       targetIde: index.current_target_ide,
       recovery,
+      remoteSessions,
     };
   }
 
@@ -213,7 +349,8 @@ export class Backend {
     let liveAccountEmail: string | null = null;
     let accountsRevision = '';
     try {
-      const liveLs = await this.probeLiveCached();
+      const identityOnly = this.getEffectiveProbeIdentityOnly(false);
+      const liveLs = await this.probeLiveCached(false, { identityOnly });
       const listRes = await this.accountsManager.listAccounts({ liveEmailHint: liveLs?.email ?? null });
       accountsRevision = listRes.revision;
       this.usageManager.setKnownAccounts(listRes.accounts.map(a => ({ id: a.id, email: a.email, name: a.name ?? null })));
@@ -228,14 +365,19 @@ export class Backend {
         if (matchedSaved) {
           activeAccountEmail = matchedSaved.email;
           const liveQuotaForMatched = liveLs?.email?.toLowerCase() === detectedEmail.toLowerCase() ? liveLs.quota : null;
-          const q = this.accountsManager.getAccountQuotaOverview({ ...matchedSaved, quota: mergeLiveQuotaWithSaved(matchedSaved.quota, liveQuotaForMatched) });
+          const mergedQuota = mergeLiveQuotaWithSaved(matchedSaved.quota, liveQuotaForMatched);
+          const q = this.accountsManager.getAccountQuotaOverview({ ...matchedSaved, quota: mergedQuota });
           activeFiveHourQuota = q.fiveHourRemaining;
           activeSubscriptionTier = normalizeSubscriptionTier(q.subscriptionTier);
         } else if (liveLs?.email) {
           activeAccountEmail = liveLs.email;
           const q = this.accountsManager.getAccountQuotaOverview({ quota: liveLs.quota });
           activeFiveHourQuota = q.fiveHourRemaining;
-          activeSubscriptionTier = normalizeSubscriptionTier((liveLs.tier && !/starter|free/i.test(liveLs.tier)) ? liveLs.tier : (q.subscriptionTier !== 'FREE' ? q.subscriptionTier : bt('quota.tier.pending')));
+          activeSubscriptionTier = normalizeSubscriptionTier(
+            (liveLs.tier && !/starter|free/i.test(liveLs.tier))
+              ? liveLs.tier
+              : (q.subscriptionTier !== 'FREE' ? q.subscriptionTier : bt('quota.tier.pending')),
+          );
         }
       } else if (listRes.active_account) {
         activeAccountEmail = listRes.active_account.email;
@@ -243,15 +385,17 @@ export class Backend {
         activeFiveHourQuota = q.fiveHourRemaining;
         activeSubscriptionTier = normalizeSubscriptionTier(q.subscriptionTier);
       }
-    } catch { /* degraded status is still a status */ }
+    } catch { /* 状态查询失败时返回降级状态，绝不抛错 */ }
+
     const installState = detectInstalledChannels(this.channel);
     const bundleCaps = (() => {
       try {
-        // 本文件以 ESM 运行:不能用 require(会 ReferenceError → 被吞掉 → appVersion 恒空),
-        // 必须静态导入。
         return probeBundleCapabilities(this.target.appPath);
-      } catch { return null; }
+      } catch {
+        return null;
+      }
     })();
+    const remoteSessions = this.collectRemoteSessions();
     return {
       status: {
         schema: 1,
@@ -276,81 +420,407 @@ export class Backend {
         activeSubscriptionTier,
         liveAccountEmail,
         accountsRevision,
+        remoteSessions,
         hudEnabled: false,
         translationEnabled: false,
-        hudSupported: false,
+        hudSupported: true,
       },
     };
   }
 
-  async usageSummary(forceRefresh = false, accountId?: string) {
-    await this.syncAccountContextToUsage();
-    const summary = await this.usageManager.getUsageSummary(forceRefresh, accountId);
-    return projectAccountUsage(summary);
+  private resolveCustomRangeInput(opts: UsageQueryOptions): CustomDateRange | undefined {
+    if (opts.customRange) return opts.customRange;
+    if (opts.period !== 'custom') return undefined;
+    const hasDates = opts.startDate !== undefined || opts.endDate !== undefined
+      || opts.startSec !== undefined || opts.endExclusiveSec !== undefined;
+    if (!hasDates) return undefined;
+    return parseCustomTimeRange({
+      startDate: opts.startDate,
+      endDate: opts.endDate,
+      startSec: opts.startSec,
+      endExclusiveSec: opts.endExclusiveSec,
+      cycleWindow: opts.cycleWindow,
+      cycleFamily: opts.cycleFamily,
+      cycleResetTime: opts.cycleResetTime,
+    });
   }
 
-  async usageEvents(period: string, query = '', offset = 0, limit = 200, accountId?: string) {
-    await this.syncAccountContextToUsage();
-    return this.usageManager.getUsageEvents(period, query, offset, limit, undefined, false, false, accountId);
+  /**
+   * 用量统计汇总：同时兼容旧版 positional 参数 `(force, accountId)` 与新版对象参数。
+   * 返回结构与上游 `projectUsagePeriodSummary(..., { includeAllPeriods: true })` 兼容。
+   */
+  async usageSummary(forceOrOpts: boolean | UsageQueryOptions = false, legacyAccountId?: string) {
+    const opts: UsageQueryOptions = typeof forceOrOpts === 'object' && forceOrOpts !== null
+      ? forceOrOpts
+      : { force: forceOrOpts, accountId: legacyAccountId };
+    const force = Boolean(opts.force);
+    const period = opts.period ?? 'today';
+    const customRange = this.resolveCustomRangeInput(opts);
+    await this.syncAccountContextToUsage({ forceProbe: force });
+    const summary = await this.usageManager.getUsageSummary(
+      force,
+      opts.accountId,
+      opts.environmentId,
+      customRange,
+    );
+    const projected = projectUsagePeriodSummary(summary, period, {
+      includeAllPeriods: (!opts.accountId || opts.accountId === 'all') && (!opts.environmentId || opts.environmentId === 'all'),
+    }) as Record<string, unknown>;
+    // 兼容既有 renderer：若未带 periods（过滤了账号或环境时）仍附带 today/7d/30d/all 映射
+    if (!projected.periods) {
+      return {
+        ...projected,
+        selected: projected,
+        periods: {
+          today: projectUsagePeriodSummary(summary, 'today'),
+          '7d': projectUsagePeriodSummary(summary, '7d'),
+          '30d': projectUsagePeriodSummary(summary, '30d'),
+          all: projectUsagePeriodSummary(summary, 'all'),
+        },
+      };
+    }
+    return { ...projected, selected: projected };
+  }
+
+  /** 请求明细分页查询：兼容旧版 5 参数与新版对象参数。 */
+  async usageEvents(
+    periodOrOpts: string | UsageQueryOptions = 'all',
+    query = '',
+    offset = 0,
+    limit = 200,
+    accountId?: string,
+  ) {
+    const opts: UsageQueryOptions = typeof periodOrOpts === 'object' && periodOrOpts !== null
+      ? periodOrOpts
+      : { period: periodOrOpts, query, offset, limit, accountId };
+    const period = ['today', '7d', '30d', 'all', 'custom'].includes(String(opts.period)) ? String(opts.period) : 'all';
+    const customRange = this.resolveCustomRangeInput({ ...opts, period });
+    await this.syncAccountContextToUsage({ forceProbe: Boolean(opts.force) });
+    return this.usageManager.getUsageEvents(
+      period,
+      String(opts.query ?? ''),
+      Number(opts.offset ?? 0),
+      Math.min(1000, Math.max(1, Number(opts.limit ?? 200))),
+      opts.snapshotId,
+      opts.pinSnapshot === true,
+      Boolean(opts.force),
+      opts.accountId,
+      opts.environmentId,
+      customRange,
+      opts.cursor,
+    );
+  }
+
+  /** 官方额度等效估算：针对指定（或当前活动）账号计算各模型池 5h / 周满额等效用量。 */
+  async quotaEquivalence(options: {
+    accountId?: string;
+    environmentId?: string;
+    separateFamilies?: boolean;
+    force?: boolean;
+  } = {}): Promise<{
+    accountId: string | null;
+    accountEmail: string | null;
+    subscriptionTier: string | null;
+    generatedAt: number;
+    options: UsageQuotaCycleOption[];
+    estimates: QuotaPoolEstimate[];
+  }> {
+    const nowMs = Date.now();
+    const listData = await this.accountList({ forceLive: Boolean(options.force) });
+    const accounts = listData.accounts as Array<Record<string, unknown>>;
+    const targetId = options.accountId && options.accountId !== 'all'
+      ? options.accountId
+      : (listData.activeId ?? (accounts[0]?.id as string | undefined) ?? null);
+    const targetAcc = accounts.find(a => a.id === targetId) ?? null;
+
+    if (!targetAcc) {
+      return {
+        accountId: null,
+        accountEmail: null,
+        subscriptionTier: null,
+        generatedAt: nowMs,
+        options: [],
+        estimates: [],
+      };
+    }
+
+    const contract = (targetAcc.quota_contract ?? targetAcc) as QuotaContractProjection | null;
+    const cycleOptions = buildQuotaCycleOptions(
+      contract,
+      targetId,
+      'zh-Hans',
+      nowMs,
+      { separateFamilies: options.separateFamilies !== false },
+    );
+
+    const estimates: QuotaPoolEstimate[] = [];
+    for (const cycle of cycleOptions) {
+      if (cycle.isAvailable && cycle.startSec && cycle.endExclusiveSec && cycle.endExclusiveSec > cycle.startSec) {
+        try {
+          const customRange = parseCustomTimeRange({
+            startSec: cycle.startSec,
+            endExclusiveSec: cycle.endExclusiveSec,
+            cycleWindow: cycle.window,
+            cycleFamily: cycle.familyKey,
+            cycleResetTime: cycle.resetTimeIso ?? undefined,
+          });
+          const summary = await this.usageManager.getUsageSummary(
+            Boolean(options.force),
+            targetId ?? undefined,
+            options.environmentId,
+            customRange,
+          );
+          const projected = projectUsagePeriodSummary(summary, 'custom') as {
+            models?: EquivalenceModelInput[];
+            by_model?: EquivalenceModelInput[];
+          };
+          const models = (projected.models ?? projected.by_model ?? []) as EquivalenceModelInput[];
+          estimates.push(evaluateQuotaPoolEquivalence(cycle, models, Boolean(summary.has_error)));
+        } catch {
+          estimates.push(evaluateQuotaPoolEquivalence(cycle, [], true));
+        }
+      } else {
+        estimates.push(evaluateQuotaPoolEquivalence(cycle, [], false, !cycle.isAvailable));
+      }
+    }
+
+    return {
+      accountId: targetId,
+      accountEmail: typeof targetAcc.email === 'string' ? targetAcc.email : null,
+      subscriptionTier: typeof targetAcc.subscription_tier === 'string' ? targetAcc.subscription_tier : null,
+      generatedAt: nowMs,
+      options: cycleOptions,
+      estimates,
+    };
+  }
+
+  /** 导入指定 JSON 文件路径中的账号集合（自动去重并校验凭据）。 */
+  async importAccountsFromJson(rawPaths: unknown) {
+    const res = await this.accountsManager.importAccountsFromJson(rawPaths);
+    await this.syncAccountContextToUsage({ forceProbe: false }).catch(() => {});
+    return res;
+  }
+
+  /** 预扫描本地已知第三方客户端目录下的账号备份（dryRun）。 */
+  async scanLocalAccounts(customPaths?: unknown) {
+    return this.accountsManager.importAccountsFromLocalScan(homedir(), {
+      customPaths,
+      dryRun: true,
+    });
+  }
+
+  /** 从本地已知第三方客户端目录导入账号（自动跳过已存在且一致的条目）。 */
+  async importScannedAccounts(customPaths?: unknown) {
+    const res = await this.accountsManager.importAccountsFromLocalScan(homedir(), {
+      customPaths,
+      dryRun: false,
+    });
+    if (res.imported + res.updated > 0) {
+      await this.syncAccountContextToUsage({ forceProbe: false }).catch(() => {});
+    }
+    return res;
+  }
+
+  /** 选择性或全量导出账号备份 JSON（强制 require confirmed === true）。 */
+  async exportAccountsBackup(targetPath: string, confirmed: boolean, accountIds?: string[]) {
+    return this.accountsManager.exportAccountsBackup(targetPath, confirmed, accountIds);
   }
 
   async pricingTable() {
     const table = await this.usageManager.getActivePricingTable();
-    return { count: Object.keys(table).length };
+    return { count: Object.keys(table).length, table };
+  }
+
+  async pricingSyncStatus() {
+    return this.usageManager.getPricingSyncStatus();
+  }
+
+  async pricingSyncNow() {
+    return this.usageManager.syncRemotePricing(undefined, true);
+  }
+
+  /** 读取当前网络代理配置及实际生效 URL（已对口令脱敏）。 */
+  async getProxy(forceRefreshSystem = false) {
+    const resolved = await resolveEffectiveProxy({ forceRefreshSystem });
+    return {
+      mode: resolved.mode,
+      manualUrl: redactProxyUrl(resolved.manualUrl) ?? '',
+      effectiveUrl: redactProxyUrl(resolved.effectiveUrl),
+      source: resolved.source,
+    };
+  }
+
+  /** 更新网络代理模式并持久化至 config.json。 */
+  async setProxy(mode: unknown, manualUrl?: unknown) {
+    const next = setRuntimeProxyConfig({
+      mode,
+      ...(manualUrl !== undefined ? { manualUrl } : {}),
+    });
+    const configPath = join(this.stateDir, 'config.json');
+    const currentCfg = (await readOptionalJson<Record<string, unknown>>(configPath, 'config.json')) ?? {};
+    await atomicJson(configPath, {
+      ...currentCfg,
+      antigravityProxyMode: next.mode,
+      antigravityProxyManualUrl: next.manualUrl,
+    }).catch(() => {});
+
+    this.usageManager.resetRemotePricingFailureCooldown();
+    const resolved = await resolveEffectiveProxy({ forceRefreshSystem: true });
+    return {
+      mode: resolved.mode,
+      manualUrl: redactProxyUrl(resolved.manualUrl) ?? '',
+      effectiveUrl: redactProxyUrl(resolved.effectiveUrl),
+      source: resolved.source,
+    };
+  }
+
+  /** 检查正在运行的 Antigravity 主进程与 language_server 实际承载的代理参数，并与当前设置比对。 */
+  async inspectRunningProxy() {
+    const resolved = await resolveEffectiveProxy({ forceRefreshSystem: true });
+    const processes = await inspectProcessProxies([this.target.appPath]).catch(() => []);
+    const targetUrl = resolved.mode === 'off' ? null : (resolved.httpsUrl ?? resolved.httpUrl ?? null);
+    let anyNeedsRelaunch = false;
+    const summary = processes.map((proc) => {
+      const activeEnvProxy = proc.cliProxyServer ?? proc.httpsProxy ?? proc.httpProxy ?? null;
+      const envUnknown = !proc.envReadable && !proc.cliProxyServer;
+      const mismatch = !envUnknown && ((activeEnvProxy ?? null) !== (targetUrl ?? null));
+      if (mismatch) anyNeedsRelaunch = true;
+      return {
+        pid: proc.pid,
+        kind: proc.kind,
+        envReadable: proc.envReadable,
+        activeProxy: redactProxyUrl(activeEnvProxy),
+        cliProxyServer: redactProxyUrl(proc.cliProxyServer),
+        allProxy: redactProxyUrl(proc.allProxy),
+        mismatch,
+      };
+    });
+    return {
+      configuredMode: resolved.mode,
+      configuredEffectiveUrl: redactProxyUrl(targetUrl),
+      processes: summary,
+      needsRelaunch: anyNeedsRelaunch,
+    };
+  }
+
+  /** 构造用于启动/重启 Antigravity 的代理环境变量和 CLI 参数。 */
+  async buildLaunchProxyOptions(): Promise<LaunchOptions> {
+    const cfg = getRuntimeProxyConfig();
+    if (cfg.mode === 'off') {
+      return {
+        clearProxyAll: true,
+        extraEnv: {
+          HTTP_PROXY: '',
+          HTTPS_PROXY: '',
+          http_proxy: '',
+          https_proxy: '',
+        },
+      };
+    }
+    const resolved = await resolveEffectiveProxy({ forceRefreshSystem: true });
+    const proxyUrl = resolved.httpsUrl ?? resolved.httpUrl;
+    if (!proxyUrl) {
+      return { clearProxyAll: true };
+    }
+    return {
+      clearProxyAll: true,
+      extraArgs: [`--proxy-server=${proxyUrl}`],
+      extraEnv: {
+        HTTP_PROXY: proxyUrl,
+        HTTPS_PROXY: proxyUrl,
+        http_proxy: proxyUrl,
+        https_proxy: proxyUrl,
+        NODE_USE_ENV_PROXY: '1',
+      },
+    };
   }
 
   async config() {
-    const configured = await readOptionalJson<{ language?: string; hudEnabled?: boolean; translationEnabled?: boolean;
-      quotaRefreshIntervalMinutes?: number; followAntigravity?: boolean; updateAutoCheck?: boolean; updateRepo?: string;
-      themeMode?: string; notificationsEnabled?: boolean; hotkeyEnabled?: boolean }>(
-      join(this.stateDir, 'runtime-preferences.json'), 'runtime-preferences.json');
+    const configured = await readOptionalJson<{
+      language?: string;
+      hudEnabled?: boolean;
+      translationEnabled?: boolean;
+      autoDictionarySync?: boolean;
+      quotaRefreshIntervalMinutes?: number;
+      followAntigravity?: boolean;
+      autoLaunchAntigravity?: boolean;
+      privacyMaskEnabled?: boolean;
+      updateAutoCheck?: boolean;
+      updateRepo?: string;
+      themeMode?: string;
+      notificationsEnabled?: boolean;
+      hotkeyEnabled?: boolean;
+    }>(join(this.stateDir, 'runtime-preferences.json'), 'runtime-preferences.json');
     const autoSwitch = await this.accountsManager.getAutoSwitchConfig().catch(() => null);
     const pricePrefs = await readOptionalJson<{ enabled?: boolean }>(join(this.stateDir, 'pricing-preferences.json'), 'pricing-preferences.json');
+    const proxy = await this.getProxy().catch(() => ({ mode: 'off', manualUrl: '', effectiveUrl: null, source: 'off' }));
+    const autoLaunch = typeof configured?.autoLaunchAntigravity === 'boolean'
+      ? configured.autoLaunchAntigravity
+      : configured?.followAntigravity === true;
+    const refreshMins = Number.isFinite(configured?.quotaRefreshIntervalMinutes)
+      ? Math.max(0, Number(configured?.quotaRefreshIntervalMinutes))
+      : 0;
+    this.cachedRefreshIntervalMinutes = refreshMins;
     return {
       language: configured?.language ?? 'system',
       hudEnabled: configured?.hudEnabled ?? true,
       translationEnabled: configured?.translationEnabled ?? true,
-      // 配额自动刷新间隔(分钟);0 = 手动刷新。
-      quotaRefreshIntervalMinutes: Number.isFinite(configured?.quotaRefreshIntervalMinutes) ? Number(configured?.quotaRefreshIntervalMinutes) : 0,
-      // 跟随 Antigravity 启停:检测到 Antigravity 退出后自动退出本应用。
+      autoDictionarySync: configured?.autoDictionarySync === true,
+      quotaRefreshIntervalMinutes: refreshMins,
+      autoLaunchAntigravity: autoLaunch,
       followAntigravity: configured?.followAntigravity === true,
-      // 检查更新(GitHub Releases);SHA-256 校验后提示安装。默认指向本项目仓库,开箱即用。
+      privacyMaskEnabled: configured?.privacyMaskEnabled === true,
       updateAutoCheck: configured?.updateAutoCheck === true,
       updateRepo: typeof configured?.updateRepo === 'string' && configured.updateRepo.trim() ? configured.updateRepo : 'kkgace/antigravity-box',
-      // 界面主题:system(跟随系统)/ light / dark —— 落到 nativeTheme.themeSource。
       themeMode: configured?.themeMode === 'light' || configured?.themeMode === 'dark' ? configured.themeMode : 'system',
-      // Windows 系统通知(配额阈值提醒 / 更新提醒)。
       notificationsEnabled: configured?.notificationsEnabled !== false,
-      // 全局快捷键 Ctrl+Shift+B 呼出快捷面板。
       hotkeyEnabled: configured?.hotkeyEnabled !== false,
       autoSwitch,
       autoRemotePricingSync: pricePrefs?.enabled === true,
+      proxy,
       oauthClientConfigured: Boolean(getGoogleClientId() && getGoogleClientSecret()),
     };
   }
 
-  /** Preference keys whose runtime effects (timers/watchers) live in the electron shell. */
-  static readonly RUNTIME_PREF_KEYS = ['quotaRefreshIntervalMinutes', 'followAntigravity', 'updateAutoCheck', 'updateRepo', 'themeMode', 'notificationsEnabled', 'hotkeyEnabled'] as const;
-  onRuntimePreferencesChanged: (() => void) | null = null;
+  /** 会影响 Electron 主进程定时器、主题或全局快捷键的偏好键列表。 */
+  static readonly RUNTIME_PREF_KEYS = [
+    'quotaRefreshIntervalMinutes',
+    'followAntigravity',
+    'autoLaunchAntigravity',
+    'privacyMaskEnabled',
+    'updateAutoCheck',
+    'updateRepo',
+    'themeMode',
+    'notificationsEnabled',
+    'hotkeyEnabled',
+  ] as const;
 
   async savePreferences(patch: Record<string, unknown>) {
-    const current = await readOptionalJson<Record<string, unknown>>(join(this.stateDir, 'runtime-preferences.json'), 'runtime-preferences.json') ?? {};
+    const current = await readOptionalJson<Record<string, unknown>>(
+      join(this.stateDir, 'runtime-preferences.json'),
+      'runtime-preferences.json',
+    ) ?? {};
     const next = { ...current, ...patch };
     await atomicJson(join(this.stateDir, 'runtime-preferences.json'), next);
+    if (typeof patch.quotaRefreshIntervalMinutes === 'number' && Number.isFinite(patch.quotaRefreshIntervalMinutes)) {
+      this.cachedRefreshIntervalMinutes = Math.max(0, patch.quotaRefreshIntervalMinutes);
+    }
     if (typeof patch.autoRemotePricingSync === 'boolean') {
       this.usageManager.setAutoRemotePricingSync(patch.autoRemotePricingSync === true);
       await atomicJson(join(this.stateDir, 'pricing-preferences.json'), { enabled: patch.autoRemotePricingSync === true });
     }
-    if (Backend.RUNTIME_PREF_KEYS.some(key => key in patch)) this.onRuntimePreferencesChanged?.();
+    if (Backend.RUNTIME_PREF_KEYS.some(key => key in patch)) {
+      this.onRuntimePreferencesChanged?.();
+    }
     return this.config();
   }
 
   /**
-   * 智能切换推荐:复用核心层 selectBestAccount 优先级/轮询算法,
-   * 结合当前活动账号的实时配额(与 account_list 相同的融合语义)。
+   * 智能切换推荐：复用核心层 selectBestAccount 算法，结合当前活动账号的实时配额。
    */
   async autoSwitchRecommend() {
-    const live = await this.probeLiveCached().catch(() => null);
+    const identityOnly = this.getEffectiveProbeIdentityOnly(false);
+    const live = await this.probeLiveCached(false, { identityOnly }).catch(() => null);
     const listRes = await this.accountsManager.listAccounts({ liveEmailHint: live?.email ?? null }).catch(() => null);
     const detectedEmail = live?.email ?? await this.accountsManager.detectCurrentAntigravityEmail({ liveEmailHint: null }).catch(() => null) ?? null;
     const currentSummary = detectedEmail ? listRes?.accounts.find(a => a.email.toLowerCase() === detectedEmail.toLowerCase()) : null;
@@ -380,10 +850,7 @@ export class Backend {
     };
   }
 
-  /**
-   * AntigravityBox 扩展 — 把所有已保存账号的当前配额余量落入本地历史(JSONL),
-   * 供总览页 24h/7d 曲线使用。每次配额刷新后与启动时各记一次。
-   */
+  /** AntigravityBox 扩展 — 把所有已保存账号的当前配额余量落入本地历史（JSONL），供总览页 24h/7d 曲线使用。 */
   async recordQuotaSnapshot(): Promise<{ ok: boolean; accounts: number }> {
     const index = await this.accountsManager.loadIndex().catch(() => null);
     if (!index?.accounts?.length) return { ok: false, accounts: 0 };
@@ -403,27 +870,27 @@ export class Backend {
     return { ok: result.ok, accounts: valid.length };
   }
 
-  /** AntigravityBox 扩展 — 读取配额历史(hours: 24 或 168)。 */
+  /** AntigravityBox 扩展 — 读取配额历史（hours: 24 或 168）。 */
   async quotaHistory(hours: number) {
     return readQuotaHistory(this.stateDir, hours);
   }
 
-  /** AntigravityBox 扩展 — 会话库概览(只读;文件清单 + 账本聚合统计)。 */
+  /** AntigravityBox 扩展 — 会话库概览（只读；文件清单 + 账本聚合统计）。 */
   async conversationOverview() {
     const { conversations } = await this.usageManager.conversationOverview();
     return { conversations, geminiDir: this.geminiDir };
   }
 
-  /** AntigravityBox 扩展 — 单会话库逐请求明细(指标脱敏)。 */
+  /** AntigravityBox 扩展 — 单会话库逐请求明细（指标脱敏）。 */
   async conversationEvents(file: string) {
     return this.usageManager.conversationEvents(file);
   }
 
-  /** AntigravityBox 扩展 — 个人词典层读写(DictionaryStore 的 fs.watch 会在写入后自动重载)。 */
+  /** AntigravityBox 扩展 — 个人词典层读写（DictionaryStore 的 fs.watch 会在写入后自动重载）。 */
   async personalDictionary() {
     const userDir = join(this.stateDir, 'dictionary');
     const entries = await readPersonalDictionary(userDir).catch((error: unknown) => {
-      throw new Error(`个人词典读取失败:${error instanceof Error ? error.message : String(error)}`);
+      throw new Error(`个人词典读取失败：${error instanceof Error ? error.message : String(error)}`);
     });
     return { entries, path: personalDictionaryPath(userDir), count: Object.keys(entries).length };
   }
@@ -434,18 +901,17 @@ export class Backend {
   }
 
   async maintenanceScan(options?: { retentionDays?: number }) {
-    const scan = await this.maintenance.scan(options);
-    return scan;
+    return this.maintenance.scan(options);
   }
 
-  /** 两段式清理:token 来自 120 秒内的 scan;Antigravity 未退出时核心层会安全拒绝。 */
+  /** 两段式清理：token 来自 120 秒内的 scan；Antigravity 未退出时核心层会安全拒绝。 */
   async maintenanceClear(token: unknown, selectedNames?: unknown) {
-    return await this.maintenance.clear(token, selectedNames, { keepLocalSnapshots: 1 });
+    return this.maintenance.clear(token, selectedNames, { keepLocalSnapshots: 1 });
   }
 
-  /** 按快照原样恢复清理过的缓存(Antigravity 未退出时核心层会安全拒绝)。 */
+  /** 按快照原样恢复清理过的缓存（Antigravity 未退出时核心层会安全拒绝）。 */
   async maintenanceRestore(snapshotId: unknown) {
-    return await this.maintenance.restore(snapshotId);
+    return this.maintenance.restore(snapshotId);
   }
 
   async dashboardSummary() {
@@ -466,66 +932,61 @@ export class Backend {
       usage,
       accountsError: errors.accounts ?? null,
       usageError: errors.usage ?? null,
+      remoteSessions: this.collectRemoteSessions(),
       generatedAt: new Date().toISOString(),
     };
   }
 
   private async buildDashboardAggregate() {
-    const livePromise = this.probeLiveCached().catch(() => null);
-    let accounts: unknown = null, accountsError: unknown = null;
-    let usage: unknown = null, usageError: unknown = null;
+    const identityOnly = this.getEffectiveProbeIdentityOnly(false);
+    const livePromise = this.probeLiveCached(false, { identityOnly }).catch(() => null);
+    let accounts: unknown = null;
+    let accountsError: unknown = null;
+    let usage: unknown = null;
+    let usageError: unknown = null;
     try {
-      const listRes = await this.accountsManager.listAccounts({ liveEmailHint: (await livePromise)?.email ?? null });
       const live = await livePromise;
+      const listRes = await this.accountsManager.listAccounts({ liveEmailHint: live?.email ?? null });
       const detectedEmail = live?.email ?? await this.accountsManager.detectCurrentAntigravityEmail({ liveEmailHint: null }).catch(() => null);
       const active = detectedEmail
         ? listRes.accounts.find(a => a.email.toLowerCase() === detectedEmail.toLowerCase())
         : listRes.active_account;
       const activeSaved = active ? await this.accountsManager.getAccount(active.id).catch(() => null) : null;
       const liveQuotaForMatched = activeSaved && active && live?.email?.toLowerCase() === active.email?.toLowerCase() ? live.quota : null;
-      const acc = activeSaved ? { ...activeSaved, quota: mergeLiveQuotaWithSaved(activeSaved.quota, liveQuotaForMatched) } : (activeSaved ?? (live?.quota ? { id: 'live', email: live.email, quota: live.quota } : null));
-      const overview = acc ? projectAccountForIpcNormalized(acc as Account, this.accountsManager, {
-        includeOverviewFields: true,
-        formatResetTime,
-        revisionWithReadiness: true,
-      }) : null;
+      const nowMs = Date.now();
+      const acc = activeSaved
+        ? { ...activeSaved, quota: mergeLiveQuotaWithSaved(activeSaved.quota, liveQuotaForMatched, nowMs) }
+        : (live?.quota ? { id: 'live', email: live.email, quota: live.quota } : null);
+      const remoteSessions = this.collectRemoteSessions();
+      const activeRemoteEnvIds = acc?.email
+        ? remoteSessions.filter(s => s.state === 'connected' && s.email?.toLowerCase() === acc.email.toLowerCase()).map(s => s.environmentId)
+        : [];
+      const overview = acc
+        ? projectAccountForIpcNormalized(acc as Account, this.accountsManager, {
+            nowMs,
+            isActive: true,
+            activeRemoteEnvIds,
+            includeOverviewFields: true,
+            formatResetTime,
+            revisionWithReadiness: true,
+          })
+        : null;
       accounts = { active: overview, count: listRes.accounts.length };
     } catch (error) { accountsError = error; }
     try {
-      await this.syncAccountContextToUsage();
-      usage = projectAccountUsage(await this.usageManager.getUsageSummary());
+      await this.syncAccountContextToUsage({ forceProbe: false });
+      const rawUsage = await this.usageManager.getUsageSummary();
+      usage = {
+        ...projectUsagePeriodSummary(rawUsage, 'today', { includeAllPeriods: true }),
+        ...(rawUsage.today ? {} : {}),
+      };
     } catch (error) { usageError = error; }
     return { accounts, usage, accountsError, usageError };
   }
-}
 
-/** Project a TokenUsageSummary into the UI-facing shape (semantics from ipc-projections). */
-function projectAccountUsage(usage: Awaited<ReturnType<UsageStatsManager['getUsageSummary']>>) {
-  const period = (p: 'today' | 'last_7_days' | 'last_30_days' | 'all_time') => {
-    const data = usage[p] ?? usage.all_time;
-    const cacheDenom = data.totals.input_tokens + data.totals.cached_tokens + (data.totals.cache_write_tokens ?? 0);
-    const cacheHitRate = cacheDenom > 0 ? Math.round((data.totals.cached_tokens / cacheDenom) * 1000) / 10 : 0;
-    return {
-      totals: data.totals,
-      byModel: data.by_model,
-      estimatedUsd: data.estimated_usd,
-      cacheSavingsUsd: data.cache_savings_usd ?? 0,
-      requestCount: data.totals.request_count,
-      cacheHitRate,
-      dailyTrends: p === 'today' || p === 'last_7_days' || p === 'last_30_days' ? (usage.daily_trends ?? []).slice(-(p === 'today' ? 1 : p === 'last_7_days' ? 7 : 30)) : usage.daily_trends ?? [],
-      todayHourly: usage.today_hourly ?? [],
-    };
-  };
-  return {
-    today: period('today'),
-    '7d': period('last_7_days'),
-    '30d': period('last_30_days'),
-    all: period('all_time'),
-    availability: usage.availability,
-    lastScannedAt: usage.last_attempt_at ?? usage.generated_at,
-    databasesScanned: usage.databases_scanned,
-    databasesDiscovered: usage.databases_discovered,
-    hasError: usage.has_error === true,
-    snapshotId: usage.snapshot_id,
-  };
+  /** 应用退出前优雅关闭长驻账本和 OAuth 登录回调。 */
+  async shutdown(): Promise<void> {
+    await this.oauthLogin.close().catch(() => {});
+    await this.usageManager.shutdown(3000).catch(() => {});
+  }
 }

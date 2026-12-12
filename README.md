@@ -31,16 +31,17 @@
 
 | 功能 | 说明 |
 | --- | --- |
-| **配额总览** | Gemini 双周期(5 小时/每周)余量条、Claude/GPT 池、独立高阶模型条、重置倒计时;今日 Token/费用/请求三联卡;**配额历史曲线**(24 小时/7 天);可配置后台自动刷新(手动/5/10/15/30/60 分钟) |
-| **按模型用量** | 今日活跃模型含缓存命中%、费用占比条、计价状态;输入/输出/缓存读写**明细分解条**与**缓存节省**等效美元估算 |
-| **用量账单** | 四档时间范围;**费用环图**(按模型)、平均单次 Token、**月费用预测**(按近 7 天外推)、**请求明细检索窗**(按模型搜索 + 分页)、汇总/逐条 **JSON 与 CSV(Excel 友好)导出** |
+| **配额总览与等效估算** | Gemini / Claude / GPT 动态配额池与独立高阶模型条（支持 Antigravity `2.40.0`、`Gemini 4 Argon/Carbon/Neon`、`Claude 5.5` 等）、**官方额度估算**（基于剩余配额百分比 ÷ 本轮账本消费反推满额等效 USD / Token）、**配额历史曲线**(24 小时/7 天)、零打扰后台自动刷新策略 |
+| **按模型 / 思考档用量** | **今日 / 7 天 / 30 天 / 全部 / 自定义 ▾**（内置当前账号`本轮 5 小时`、`本轮一周`周期与`本周/本月/今年`预设及起止日期）、**按模型 \| 按思考档**切换（`Minimal`~`Max`/`Thinking`）、全账本加权 **`tok/s` 吐字速度**、输入/输出/缓存读写分解条 |
+| **账单与导出** | **费用环图**、平均单次 Token、月费用预测、请求明细弹窗（含单次 `tok/s`）、汇总/逐条 **JSON 与 CSV** 导出（遵守全局隐私脱敏且防公式注入） |
 | **会话库** | 本地会话数据库**只读浏览**(文件/大小/请求数/Token/最近活动),按 ID 搜索,逐请求明细与 **Markdown 导出**;指标脱敏,不含对话内容 |
-| **对话状态栏 (HUD)** | 输入框下常驻三胶囊:轮次/耗时/吐字速度、累计 Token/缓存命中、压缩徽章/上下文水位;悬停展开**对话统计**(TTFT/TPS)、**Token 用量**(缓存命中/读写/思维链拆分/估算费用/缓存节省)、**当前上下文**三张明细卡片 |
-| **界面汉化** | 经 CDP 向 Antigravity 的 Isolated World 注入翻译引擎,**零修改官方安装**;**个人词典编辑器**(内置 → 增量 → 个人覆盖三层词典,保存即生效);检测到第三方补丁时自动停用注入 |
-| **常驻托盘面板** | 配额/用量/账号三页签 + Token/请求维度趋势柱状图 + 模型排行;**`···` 快捷菜单**;**Ctrl+Shift+B 全局呼出** |
-| **多账号** | 本地账号档案(凭据存于 Windows 凭据管理器);**智能切换**(排序策略/监测范围/触发阈值/候选准入下限,推荐备用徽章 + **低额度系统通知**);安全切换(日志+可回滚) |
-| **存储维护** | 浏览器缓存/历史日志双桶聚合清理,主对话/归档树/运行树 100% 保护,回收站快照一键恢复 |
-| **系统与更新** | 显示语言(跟随系统/简中/English)、**显示主题**(跟随系统/浅色/深色)、**系统通知**、快捷键(Ctrl+, 主界面 / Ctrl+Q 退出)、登录时启动、**跟随 Antigravity 启停**、**自动更新**(GitHub Releases + SHA-256 校验) |
+| **对话状态栏 (HUD)** | 独立运行时 (`hud-runtime.js`) 与翻译解耦;三胶囊展示轮次/耗时/加权 `tok/s`、累计 Token/缓存命中、上下文水位;悬停展开明细卡片 |
+| **界面汉化与远程词典** | 经 CDP 向 Isolated World 注入翻译引擎(`engine.js`),**零修改官方安装**;支持**独立汉化开关**、**零词典冷启动**、**官方中文 (`native_upstream`) 自动避让**、**词典远程纯数据订阅**(默认关)与**个人词典编辑器** |
+| **常驻托盘面板** | 配额/用量/账号三页签 + 趋势柱状图 + **隐私模式切换** + 独立页面汉化/HUD 开关;**`Ctrl+Shift+B`** 全局呼出 |
+| **多账号与备份流** | Windows 凭据管理器隔离存储;统一「管理账号…」支持保存当前账号、JSON 导入、**扫描导入本机第三方客户端账号**（预览去重）、**选择性导出指定账号**;待机「预计已重置」标记与 3 档智能切换推荐;兼容 `agy accounts sync` 提示 |
+| **代理与进程探测** | HTTP/HTTPS 网络代理配置（关闭/系统/手动 URL）+ **Windows PEB 后代进程与代理实况检测**（不重连即可对比运行进程与配置差异）,用于软件更新、定价拉取及安全重启传递代理 |
+| **存储维护** | 运行缓存(`Cache`/`GPUCache`/`GPUPersistentCache`/`AgentBrowserCache` 等)与历史日志双桶聚合清理,主对话/归档树/运行树 100% 保护,回收站快照一键恢复 |
+| **隐私、系统与更新** | **全局隐私脱敏开关 (`Ctrl+Shift+M`)**、显示语言/主题、系统通知、**随本软件自动启动 Antigravity**、跟随退出、GitHub Releases **双语更新摘要解析**与 SHA-256 校验安装 |
 
 ## 📥 安装 · Install
 
@@ -50,7 +51,7 @@
 2. (推荐)校验完整性:
 
    ```powershell
-   Get-FileHash .\AntigravityBox-Setup-0.1.0-x64.exe -Algorithm SHA256   # 与 .sha256 文件内容比对
+   Get-FileHash .\AntigravityBox-Setup-0.2.0-x64.exe -Algorithm SHA256   # 与 .sha256 文件内容比对
    ```
 
 3. 运行安装(支持自定义安装目录,写入用户目录,无需管理员权限)
@@ -64,8 +65,9 @@
 
 ```powershell
 npm install          # 网络受限可加 --registry=https://registry.npmmirror.com
-npm run build        # tsc + 资源 staging + engine.js + ICO
-npm test             # 132 项单元测试
+npm run build        # tsc + 资源 staging + 双运行时 (engine.js / hud-runtime.js) + ICO
+npm run verify       # 校验打包产物与双运行时签名完整性
+npm test             # 全量单元测试
 npm start            # 启动开发版
 npm run package:win  # 打包 NSIS 安装包到 release/
 ```
@@ -94,15 +96,14 @@ npm run package:win  # 打包 NSIS 安装包到 release/
 
 ```
 Electron 壳(主进程 + 沙箱渲染层,contextIsolation 开启)
-  ├── electron/   Backend 服务 + IPC 路由(50+ 命令)+ HUD 服务 + 通知/更新
-  ├── core/       上游移植的零依赖 TypeScript 核心(账号/配额/用量/切换/维护/CDP)
-  ├── windows/    Windows 适配层(凭据管理器/进程发现/回收站/PowerShell)
-  ├── runtime/    CDP 注入脚本(引擎 + HUD,构建期合并为 engine.js)
-  └── dict/       界面翻译词典(分层:内置 → 增量 → 个人覆盖)
+  ├── electron/   Backend 服务 + IPC 路由 + HUD 服务 + 通知/双语更新
+  ├── core/       同步自 upstream v1.3.2+ (commit b432ba9) 的 TypeScript 核心
+  ├── windows/    原生 Win32 适配层(C# P/Invoke PEB/后代进程探测、凭据管理器、生命周期与回收站)
+  ├── runtime/    CDP 注入脚本(构建为隔离双运行时 engine.js + hud-runtime.js)
+  └── dict/       界面翻译词典(适配至 Antigravity 2.40.0，分层: 内置 → 远端热更新 → 增量 → 个人覆盖)
 ```
 
-上游对应关系:Swift/AppKit 壳 → Electron;UDS → Electron IPC;`/bin/lsof`/`/bin/ps` →
-`Get-NetTCPConnection`/`Get-CimInstance`;Keychain → Windows 凭据管理器;sqlite3 CLI → `node:sqlite`。
+上游对应关系:Swift/AppKit 壳 → Electron;UDS → Electron IPC;Rust/Swift Win32 helper → C# P/Invoke + PowerShell Bridge;`ps`/`lsof` → Toolhelp32/NtQueryInformationProcess/Get-NetTCPConnection;Keychain → Windows 凭据管理器;sqlite3 CLI → `node:sqlite`。
 
 ## 🗂 数据位置
 

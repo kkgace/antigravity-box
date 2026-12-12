@@ -13,19 +13,27 @@ const record = (name, ok, detail) => {
 
 const target = applicationTarget();
 
-// 1. engine 注入包就绪且包含 HUD 运行时契约
+// 1. 双运行时注入包就绪且包含各自运行时契约
 {
   const { readFile } = await import('node:fs/promises');
   const { fileURLToPath } = await import('node:url');
   const { dirname, join } = await import('node:path');
   const here = dirname(fileURLToPath(import.meta.url));
   const enginePath = join(here, '..', 'dist', 'core', 'engine.js');
+  const hudRuntimePath = join(here, '..', 'dist', 'core', 'hud-runtime.js');
   try {
-    const engine = await readFile(enginePath, 'utf8');
+    const [engine, hudRuntime] = await Promise.all([
+      readFile(enginePath, 'utf8'),
+      readFile(hudRuntimePath, 'utf8'),
+    ]);
     const hasEngineKey = engine.includes('__GRAVITYBOX_ENGINE_V1__');
     const hasBoot = engine.includes('__GRAVITYBOX_BOOT__');
-    const hasHud = engine.includes('bootstrapGravityBoxHud') && engine.includes('HUD_I18N');
-    record('engine.bundle', hasEngineKey && hasBoot && hasHud, `bytes=${engine.length} engineKey=${hasEngineKey} boot=${hasBoot} hud=${hasHud}`);
+    const hasHud = hudRuntime.includes('bootstrapGravityBoxHud') && hudRuntime.includes('HUD_I18N');
+    record(
+      'engine.bundle',
+      hasEngineKey && hasBoot && hasHud,
+      `engineBytes=${engine.length} hudBytes=${hudRuntime.length} engineKey=${hasEngineKey} boot=${hasBoot} hud=${hasHud}`,
+    );
   } catch (error) {
     record('engine.bundle', false, error.message);
   }

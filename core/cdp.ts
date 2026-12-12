@@ -1,5 +1,3 @@
-// Ported from Enzoo404/gravitybox (MIT License) v1.1.2 — https://github.com/Enzoo404/gravitybox
-// Windows adaptation: AntigravityBox project.
 import { EventEmitter } from 'node:events';
 import { bt } from './i18n.js';
 
@@ -11,17 +9,37 @@ export function assertLoopback(raw: string, protocols: string[] = ['ws:']): URL 
   return url;
 }
 
+export function isValidExecutionContextId(contextId: unknown): contextId is number {
+  return typeof contextId === 'number' && Number.isSafeInteger(contextId) && contextId > 0;
+}
+
 export class CDP extends EventEmitter {
   private socket?: WebSocket;
+  private cancelConnect?: () => void;
   private sequence = 0;
   private pending = new Map<number, { resolve: (result: any) => void; reject: (error: Error) => void; timer: NodeJS.Timeout }>();
   constructor(readonly url: string) { super(); assertLoopback(url); }
   async connect(): Promise<void> {
     const socket = this.socket = new WebSocket(this.url);
     await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => { socket.close(); reject(new Error(bt('cdp.connect_timeout'))); }, 4000);
-      socket.addEventListener('open', () => { clearTimeout(timer); resolve(); }, { once: true });
-      socket.addEventListener('error', () => { clearTimeout(timer); reject(new Error(bt('cdp.connect_failed'))); }, { once: true });
+      let settled = false;
+      const done = (fn: () => void) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          if (this.cancelConnect === abortHandshake) this.cancelConnect = undefined;
+          fn();
+        }
+      };
+      const abortHandshake = () => done(() => {
+        try { socket.close(); } catch {}
+        reject(new Error(bt('cdp.connection_closed')));
+      });
+      this.cancelConnect = abortHandshake;
+      const timer = setTimeout(() => done(() => { socket.close(); reject(new Error(bt('cdp.connect_timeout'))); }), 4000);
+      socket.addEventListener('open', () => done(resolve), { once: true });
+      socket.addEventListener('error', () => done(() => reject(new Error(bt('cdp.connect_failed')))), { once: true });
+      socket.addEventListener('close', () => done(() => reject(new Error(bt('cdp.connection_closed')))), { once: true });
     });
     socket.addEventListener('message', (event) => {
       try {
@@ -52,14 +70,25 @@ export class CDP extends EventEmitter {
   }
   async evaluate(expression: string, contextId?: number): Promise<any> {
     const params: Record<string, unknown> = { expression, returnByValue: true, awaitPromise: true };
-    if (contextId !== undefined) params.contextId = contextId;
+    if (arguments.length >= 2) {
+      if (!isValidExecutionContextId(contextId)) {
+        throw new Error(bt('cdp.connection_closed'));
+      }
+      params.contextId = contextId;
+    }
     const result = await this.send('Runtime.evaluate', params);
     if (result.exceptionDetails) throw new Error(bt('cdp.eval_failed'));
     return result.result?.value;
+  }
+  async evaluateIsolated(expression: string, contextId: number): Promise<any> {
+    if (!isValidExecutionContextId(contextId)) {
+      throw new Error(bt('cdp.connection_closed'));
+    }
+    return this.evaluate(expression, contextId);
   }
   private rejectAll() {
     for (const waiter of this.pending.values()) { clearTimeout(waiter.timer); waiter.reject(new Error(bt('cdp.connection_closed'))); }
     this.pending.clear();
   }
-  close() { this.rejectAll(); this.socket?.close(); this.removeAllListeners(); }
+  close() { this.cancelConnect?.(); this.rejectAll(); try { this.socket?.close(); } catch {} this.removeAllListeners(); }
 }

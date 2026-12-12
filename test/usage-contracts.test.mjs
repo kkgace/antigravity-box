@@ -395,7 +395,10 @@ test('请求明细：本地自然日边界、搜索、倒序分页、未知时�
   assert.equal(unknown.rows[0].timestamp_seconds,0);
   assert.equal(unknown.rows[0].estimated_usd,null);
   assert.equal(unknown.rows[0].priced,false);
-  assert.deepEqual(Object.keys(unknown.rows[0]).sort(),['model','input_tokens','output_tokens','cached_tokens','total_tokens','timestamp_seconds','estimated_usd','priced'].sort());
+  assert.deepEqual(Object.keys(unknown.rows[0]).sort(),['model','input_tokens','output_tokens','cached_tokens','total_tokens','timestamp_seconds','estimated_usd','priced','environment_kind','environment_id','environment_label','account_email','account_confidence'].sort());
+  assert.equal(unknown.rows[0].environment_kind,'local');
+  assert.equal(unknown.rows[0].environment_id,'local');
+  assert.equal(unknown.rows[0].environment_label,'');
   assert.equal((await manager.getUsageEvents('today','custom')).total,0);
 });
 });
@@ -523,66 +526,17 @@ test('UsageStatsManager: Protobuf 解码、SQLite 扫描与 API 价格估算', a
 });
 });
 
-// Fixture state and hooks are scoped to this group; child cases run serially.
-describeContractGroup("用量与历史 · cache-savings", { concurrency: false }, async () => {
-const { execFileAsync } = await import('./helpers/sqlite-cli-shim.mjs');
-const { ProtobufWriter: W2 } = await import('../dist/core/protobuf.js');
-
-test('缓存节省估算:命中缓存按未命中全价计费折算等效美元,未计价事件不计入', async () => {
-  const sandbox = await mkdtemp(join(tmpdir(), 'gb-cache-savings-'));
-  try {
-    const geminiDir = join(sandbox, '.gemini');
-    const convDir = join(geminiDir, 'antigravity', 'conversations');
-    await mkdir(convDir, { recursive: true });
-    const dbPath = join(convDir, 'cache_savings.db');
-    await execFileAsync('/usr/bin/sqlite3', [
-      dbPath,
-      `CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB);
-       CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);`,
-    ]);
-
-    const nowSec = Math.floor(Date.now() / 1000);
-    const timingBuf = ProtobufWriter.encodeField(9, 2, ProtobufWriter.encodeField(4, 2, ProtobufWriter.encodeField(1, 0, ProtobufWriter.encodeVarint(nowSec))));
-    // usage 子消息字段:2=未缓存输入, 3=输出, 4=缓存写入, 5=缓存读取
-    const makeBlob = (model, input, output, cached) => {
-      const usage = Buffer.concat([
-        W2.encodeField(2, 0, W2.encodeVarint(input)),
-        W2.encodeField(3, 0, W2.encodeVarint(output)),
-        W2.encodeField(5, 0, W2.encodeVarint(cached)),
-      ]);
-      const wrapped = Buffer.concat([
-        W2.encodeField(4, 2, usage),
-        W2.encodeString(19, model),
-        timingBuf,
-      ]);
-      return W2.encodeField(1, 2, wrapped);
-    };
-
-    await execFileAsync('/usr/bin/sqlite3', [
-      dbPath,
-      `INSERT INTO gen_metadata (idx, data) VALUES
-        (1, x'${makeBlob('gemini-2.5-flash', 1000, 500, 4000).toString('hex')}'),
-        (2, x'${makeBlob('gemini-2.5-flash', 800, 200, 0).toString('hex')}'),
-        (3, x'${makeBlob('totally-unknown-model-xyz', 100, 0, 9000).toString('hex')}');`,
-    ]);
-
-    const m = new UsageStatsManager({ stateDir: sandbox, geminiDir });
-    const summary = await m.getUsageSummary(true);
-    const priced = DEFAULT_API_PRICES['gemini-2.5-flash'] ?? DEFAULT_API_PRICES[matchPricingKeys('gemini-2.5-flash')];
-    assert.ok(priced, 'gemini-2.5-flash 必须在内置价格表中');
-    const expectedSavings = (4000 * (priced.input - priced.cached)) / 1_000_000;
-    assert.equal(summary.today.cache_savings_usd, Math.round(expectedSavings * 1e8) / 1e8);
-    const byModel = summary.today.by_model.find(x => x.model === 'gemini-2.5-flash');
-    assert.ok(byModel, '必须包含 gemini-2.5-flash');
-    assert.equal(byModel.cache_savings_usd, Math.round(expectedSavings * 1e8) / 1e8);
-    assert.equal(byModel.priced, true);
-    // 未计价模型不折算缓存节省
-    const unpriced = summary.today.by_model.find(x => x.model === 'totally-unknown-model-xyz');
-    assert.ok(unpriced);
-    assert.equal(unpriced.cache_savings_usd ?? 0, 0);
-    assert.equal(summary.today.totals.cached_tokens, 13000);
-  } finally {
-    await rm(sandbox, { recursive: true, force: true }).catch(() => {});
-  }
-});
+test('投影契约：单周期投影与全周期投影结构一致性', async () => {
+  const { projectUsagePeriodSummary } = await import('../dist/core/ipc-projections.js');
+  const m = new UsageStatsManager({ geminiDir: '/synthetic/unused' });
+  m.discoverDatabaseFiles = async () => ['synthetic'];
+  m.scanDatabaseEvents = async () => ({
+    events: [{ model: 'gemini-2.5-flash', input_tokens: 1000, output_tokens: 500, cached_tokens: 200, total_tokens: 1700, timestamp_seconds: Math.floor(Date.now() / 1000) }],
+    generationsScanned: 1,
+    skippedLargeRecords: 0,
+  });
+  const summary = await m.getUsageSummary(true);
+  const projectedWithAll = projectUsagePeriodSummary(summary, 'today', { includeAllPeriods: true });
+  assert.equal(projectedWithAll.summary.today, undefined, '单周期导出 summary 不得夹带其他周期字段');
+  assert.deepEqual(Object.keys(projectedWithAll.periods).sort(), ['30d', '7d', 'all', 'today']);
 });

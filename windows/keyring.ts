@@ -89,6 +89,9 @@ export interface KeychainAdapter {
   deletePassword(service: string, account: string): Promise<void>;
 }
 
+/** Windows Credential Manager 通用凭据 blob 最大容量（5 * 512 字节）。 */
+export const WIN32_CRED_MAX_BLOB_BYTES = 2560;
+
 function targetName(service: string, account: string): string {
   // go-keyring/wincred convention observed on this machine: `LegacyGeneric:target=gemini:antigravity`.
   return `${service}:${account}`;
@@ -113,6 +116,10 @@ export class WindowsCredentialAdapter implements KeychainAdapter {
   }
 
   async writePassword(service: string, account: string, password: string): Promise<void> {
+    const rawBytes = Buffer.byteLength(password, 'utf8');
+    if (rawBytes > WIN32_CRED_MAX_BLOB_BYTES) {
+      throw new Error(`credman write failed: credential blob ${rawBytes} bytes exceeds ${WIN32_CRED_MAX_BLOB_BYTES}-byte limit`);
+    }
     const stdin = ['write', targetName(service, account),
       Buffer.from(account, 'utf8').toString('base64'),
       Buffer.from(password, 'utf8').toString('base64')].join('\n');
@@ -120,10 +127,15 @@ export class WindowsCredentialAdapter implements KeychainAdapter {
     if (result.stdout.trim() !== 'OK') throw new Error(result.stderr.trim() || 'credman write failed');
   }
 
-  async deletePassword(service: string, account: string): Promise<void> {
+  async deletePasswordWithStatus(service: string, account: string): Promise<{ deleted: boolean }> {
     const out = await invoke(['delete', targetName(service, account)]);
-    if (!out.includes('OK') && !out.includes('FAIL')) throw new Error('credman delete failed');
-    // FAIL means the credential does not exist; deleting a missing credential is a no-op.
+    if (out.includes('OK')) return { deleted: true };
+    if (out.includes('FAIL')) return { deleted: false };
+    throw new Error('credman delete failed');
+  }
+
+  async deletePassword(service: string, account: string): Promise<void> {
+    await this.deletePasswordWithStatus(service, account);
   }
 }
 

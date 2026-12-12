@@ -114,7 +114,15 @@ function validateWithRuntime(items, existing = {}) {
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const args = process.argv.slice(2);
-const option = (name, fallback) => { const i = args.indexOf(name); return i < 0 ? fallback : args[i + 1]; };
+const option = (name, fallback) => {
+  const i = args.indexOf(name);
+  if (i < 0) return fallback;
+  const val = args[i + 1];
+  if (val === undefined || val === '' || val.startsWith('--')) {
+    throw new Error(`参数 ${name} 缺少有效值`);
+  }
+  return val;
+};
 
 // inKeyAsWord 已前置声明并统一忽略大小写匹配
 /** 保留本工具要求的专有名词，沿用现有大小写检查规则。 */

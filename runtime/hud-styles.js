@@ -21,9 +21,9 @@ export const HUD_STYLES_CSS = `
   --hud-text-primary: #0A0A0C;
   --hud-text-secondary: #52525B;
   --hud-text-muted: #71717A;
-  --hud-popover-bg: rgba(255, 255, 255, 0.98);
+  --hud-popover-bg: #FFFFFF;
   --hud-popover-border: rgba(10, 10, 12, 0.085);
-  --hud-popover-shadow: 0 12px 32px -4px rgba(10, 10, 12, 0.12), 0 4px 12px -2px rgba(10, 10, 12, 0.06);
+  --hud-popover-shadow: 0 12px 32px -4px rgba(10, 10, 12, 0.12), 0 4px 12px -2px rgba(10, 10, 12, 0.06), inset 0 0.5px 0 rgba(255, 255, 255, 0.72);
   --hud-badge-bg: rgba(10, 10, 12, 0.045);
   --hud-divider: rgba(10, 10, 12, 0.08);
   --hud-progress-track: rgba(10, 10, 12, 0.065);
@@ -38,18 +38,21 @@ export const HUD_STYLES_CSS = `
   /* 与原生 App / 菜单栏 accessibleWarningColor (#B45309) / accessibleDangerColor (#B91C1C) 同色系 */
   --hud-warn-color: #B45309;
   --hud-danger-color: #B91C1C;
-  --hud-compaction-low-bg: var(--hud-accent-blue);
+  --hud-subagent-fg: #1D64D8;
+  --hud-compaction-low-bg: #1D64D8;
   --hud-compaction-low-fg: #FFFFFF;
   --hud-compaction-low-border: transparent;
-  --hud-compaction-low-shadow: 0 1px 2px rgba(49, 134, 255, 0.28), inset 0 0.5px 0 rgba(255, 255, 255, 0.24);
-  --hud-compaction-warn-bg: linear-gradient(180deg, #D97706 0%, #B45309 100%);
+  --hud-compaction-low-shadow: 0 1px 2px rgba(29, 100, 216, 0.28), inset 0 0.5px 0 rgba(255, 255, 255, 0.24);
+  --hud-compaction-warn-bg: linear-gradient(180deg, #B45309 0%, #92400E 100%);
   --hud-compaction-warn-fg: #FFFFFF;
   --hud-compaction-warn-border: transparent;
-  --hud-compaction-warn-shadow: 0 1px 2px rgba(180, 83, 9, 0.28), inset 0 0.5px 0 rgba(255, 255, 255, 0.24);
+  --hud-compaction-warn-shadow: 0 1px 2px rgba(146, 64, 14, 0.30), inset 0 0.5px 0 rgba(255, 255, 255, 0.24);
   --hud-compaction-danger-bg: linear-gradient(180deg, #DC2626 0%, #B91C1C 100%);
   --hud-compaction-danger-fg: #FFFFFF;
   --hud-compaction-danger-border: transparent;
   --hud-compaction-danger-shadow: 0 1px 2px rgba(185, 28, 28, 0.30), inset 0 0.5px 0 rgba(255, 255, 255, 0.24);
+  --hud-role-badge-bg: rgba(10, 10, 12, 0.055);
+  --hud-role-badge-fg: #52525B;
 
   /* 骨架屏扫描动效 Tokens (Light) */
   --hud-skeleton-base: rgba(10, 10, 12, 0.04);
@@ -83,10 +86,10 @@ export const HUD_STYLES_CSS = `
   --hud-seg-shadow-hover: 0 1px 3px rgba(0, 0, 0, 0.35);
   --hud-text-primary: #F4F4F6;
   --hud-text-secondary: #A1A1AA;
-  --hud-text-muted: #71717A;
+  --hud-text-muted: #8E8E98;
   --hud-popover-bg: #16171B;
   --hud-popover-border: rgba(255, 255, 255, 0.10);
-  --hud-popover-shadow: 0 16px 40px -6px rgba(0, 0, 0, 0.60), 0 6px 16px rgba(0, 0, 0, 0.40);
+  --hud-popover-shadow: 0 16px 40px -6px rgba(0, 0, 0, 0.60), 0 6px 16px rgba(0, 0, 0, 0.40), inset 0 0.5px 0 rgba(255, 255, 255, 0.08);
   --hud-badge-bg: rgba(255, 255, 255, 0.07);
   --hud-divider: rgba(255, 255, 255, 0.09);
   --hud-progress-track: rgba(255, 255, 255, 0.10);
@@ -101,22 +104,127 @@ export const HUD_STYLES_CSS = `
   /* 与原生 App / 菜单栏 Dark systemOrange (#FF9F0A) / systemRed (#FF453A) 同色系 */
   --hud-warn-color: #FF9F0A;
   --hud-danger-color: #FF453A;
-  --hud-compaction-low-bg: var(--hud-accent-blue);
+  --hud-subagent-fg: var(--hud-accent-blue);
+  --hud-compaction-low-bg: #1D64D8;
   --hud-compaction-low-fg: #FFFFFF;
   --hud-compaction-low-border: transparent;
-  --hud-compaction-low-shadow: 0 1px 2px rgba(37, 99, 235, 0.32), inset 0 0.5px 0 rgba(255, 255, 255, 0.24);
-  --hud-compaction-warn-bg: linear-gradient(180deg, #FF9F0A 0%, #D97706 100%);
+  --hud-compaction-low-shadow: 0 1px 2px rgba(29, 100, 216, 0.34), inset 0 0.5px 0 rgba(255, 255, 255, 0.24);
+  --hud-compaction-warn-bg: linear-gradient(180deg, #B45309 0%, #92400E 100%);
   --hud-compaction-warn-fg: #FFFFFF;
   --hud-compaction-warn-border: transparent;
-  --hud-compaction-warn-shadow: 0 1px 2px rgba(217, 119, 6, 0.34), inset 0 0.5px 0 rgba(255, 255, 255, 0.28);
-  --hud-compaction-danger-bg: linear-gradient(180deg, #FF453A 0%, #DC2626 100%);
+  --hud-compaction-warn-shadow: 0 1px 2px rgba(146, 64, 14, 0.36), inset 0 0.5px 0 rgba(255, 255, 255, 0.24);
+  --hud-compaction-danger-bg: linear-gradient(180deg, #DC2626 0%, #B91C1C 100%);
   --hud-compaction-danger-fg: #FFFFFF;
   --hud-compaction-danger-border: transparent;
-  --hud-compaction-danger-shadow: 0 1px 3px rgba(239, 68, 68, 0.36), inset 0 0.5px 0 rgba(255, 255, 255, 0.26);
+  --hud-compaction-danger-shadow: 0 1px 3px rgba(220, 38, 38, 0.36), inset 0 0.5px 0 rgba(255, 255, 255, 0.24);
+  --hud-role-badge-bg: rgba(255, 255, 255, 0.08);
+  --hud-role-badge-fg: #A1A1AA;
 
   /* 骨架屏扫描动效 Tokens (Dark) */
   --hud-skeleton-base: rgba(255, 255, 255, 0.05);
   --hud-skeleton-highlight: rgba(255, 255, 255, 0.13);
+}
+
+/* HR-10 / CE-13: 标准后置显式浅色覆写块（双属性提高特异性至 (0,3,0)，压过 :host-context(html.dark) 的 (0,2,1)） */
+:host([data-theme="light"]),
+:host([data-theme="light"][data-theme="light"]) {
+  --hud-dock-bg: rgba(10, 10, 12, 0.032);
+  --hud-dock-border: rgba(10, 10, 12, 0.075);
+  --hud-dock-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.65);
+  --hud-bg: transparent;
+  --hud-bg-hover: rgba(255, 255, 255, 0.88);
+  --hud-bg-active: #FFFFFF;
+  --hud-border: transparent;
+  --hud-border-hover: rgba(10, 10, 12, 0.07);
+  --hud-seg-shadow-hover: 0 1px 2.5px rgba(10, 10, 12, 0.06);
+  --hud-text-primary: #0A0A0C;
+  --hud-text-secondary: #52525B;
+  --hud-text-muted: #71717A;
+  --hud-popover-bg: #FFFFFF;
+  --hud-popover-border: rgba(10, 10, 12, 0.085);
+  --hud-popover-shadow: 0 12px 32px -4px rgba(10, 10, 12, 0.12), 0 4px 12px -2px rgba(10, 10, 12, 0.06), inset 0 0.5px 0 rgba(255, 255, 255, 0.72);
+  --hud-badge-bg: rgba(10, 10, 12, 0.045);
+  --hud-divider: rgba(10, 10, 12, 0.08);
+  --hud-progress-track: rgba(10, 10, 12, 0.065);
+
+  --hud-accent-blue: #3186FF;
+  --hud-breathe-glow: rgba(49, 134, 255, 0.55);
+  --hud-breathe-glow-end: rgba(49, 134, 255, 0);
+  --hud-seg-sys-color: #3186FF;
+  --hud-seg-tool-color: #38BDF8;
+  --hud-seg-msg-color: #10B981;
+  --hud-warn-color: #B45309;
+  --hud-danger-color: #B91C1C;
+  --hud-subagent-fg: #1D64D8;
+  --hud-compaction-low-bg: #1D64D8;
+  --hud-compaction-low-fg: #FFFFFF;
+  --hud-compaction-low-border: transparent;
+  --hud-compaction-low-shadow: 0 1px 2px rgba(29, 100, 216, 0.28), inset 0 0.5px 0 rgba(255, 255, 255, 0.24);
+  --hud-compaction-warn-bg: linear-gradient(180deg, #B45309 0%, #92400E 100%);
+  --hud-compaction-warn-fg: #FFFFFF;
+  --hud-compaction-warn-border: transparent;
+  --hud-compaction-warn-shadow: 0 1px 2px rgba(146, 64, 14, 0.30), inset 0 0.5px 0 rgba(255, 255, 255, 0.24);
+  --hud-compaction-danger-bg: linear-gradient(180deg, #DC2626 0%, #B91C1C 100%);
+  --hud-compaction-danger-fg: #FFFFFF;
+  --hud-compaction-danger-border: transparent;
+  --hud-compaction-danger-shadow: 0 1px 2px rgba(185, 28, 28, 0.30), inset 0 0.5px 0 rgba(255, 255, 255, 0.24);
+  --hud-role-badge-bg: rgba(10, 10, 12, 0.055);
+  --hud-role-badge-fg: #52525B;
+
+  --hud-skeleton-base: rgba(10, 10, 12, 0.04);
+  --hud-skeleton-highlight: rgba(10, 10, 12, 0.10);
+}
+
+/* 原生主题联动：仅当 syncTheme() 通过极性/实色/对比度守卫后注入 data-theme-sync="native" 激活 */
+:host([data-theme="light"][data-theme-sync="native"]) {
+  --hud-popover-bg: color-mix(in srgb, var(--background, var(--onyx-raised, var(--card, #FFFFFF))) 90%, var(--onyx-raised, var(--card, #FFFFFF)));
+  --hud-popover-border: color-mix(in srgb, var(--foreground, #0A0A0C) 11%, transparent);
+  --hud-popover-shadow: 0 12px 32px -4px rgba(10, 10, 12, 0.13), 0 4px 12px -2px rgba(10, 10, 12, 0.06), inset 0 0.5px 0 color-mix(in srgb, #ffffff 78%, transparent);
+  --hud-text-primary: var(--foreground, #0A0A0C);
+  --hud-text-secondary: var(--secondary-foreground, var(--muted-foreground, #52525B));
+  --hud-text-muted: color-mix(in srgb, var(--muted-foreground, #71717A) 80%, var(--foreground, #0A0A0C) 20%);
+  --hud-dock-bg: color-mix(in srgb, var(--foreground, #0A0A0C) 3.8%, transparent);
+  --hud-dock-border: var(--border, color-mix(in srgb, var(--foreground, #0A0A0C) 7.5%, transparent));
+  --hud-dock-shadow: inset 0 1px 0 color-mix(in srgb, #ffffff 65%, transparent);
+  --hud-bg-hover: color-mix(in srgb, var(--hud-popover-bg) 92%, #ffffff);
+  --hud-bg-active: var(--hud-popover-bg);
+  --hud-border-hover: color-mix(in srgb, var(--foreground, #0A0A0C) 11%, transparent);
+  --hud-badge-bg: color-mix(in srgb, var(--foreground, #0A0A0C) 5%, transparent);
+  --hud-divider: var(--border, color-mix(in srgb, var(--foreground, #0A0A0C) 8%, transparent));
+  --hud-progress-track: color-mix(in srgb, var(--foreground, #0A0A0C) 7%, transparent);
+  --hud-role-badge-bg: color-mix(in srgb, var(--foreground, #0A0A0C) 5.5%, transparent);
+  --hud-role-badge-fg: var(--secondary-foreground, var(--muted-foreground, #52525B));
+  --hud-skeleton-base: color-mix(in srgb, var(--foreground, #0A0A0C) 4%, transparent);
+  --hud-skeleton-highlight: color-mix(in srgb, var(--foreground, #0A0A0C) 10%, transparent);
+}
+
+:host([data-theme="dark"][data-theme-sync="native"]) {
+  --hud-popover-bg: var(--onyx-raised, var(--card, #16171B));
+  --hud-popover-border: var(--card-border, var(--border, rgba(255, 255, 255, 0.10)));
+  --hud-popover-shadow: 0 16px 40px -6px rgba(0, 0, 0, 0.60), 0 6px 16px rgba(0, 0, 0, 0.40), inset 0 0.5px 0 color-mix(in srgb, var(--foreground, #FFFFFF) 10%, transparent);
+  --hud-text-primary: var(--foreground, #F4F4F6);
+  --hud-text-secondary: var(--secondary-foreground, var(--muted-foreground, #A1A1AA));
+  --hud-text-muted: color-mix(in srgb, var(--muted-foreground, #8E8E98) 80%, var(--foreground, #F4F4F6) 20%);
+  --hud-dock-bg: color-mix(in srgb, var(--foreground, #FFFFFF) 4.5%, transparent);
+  --hud-dock-border: var(--border, color-mix(in srgb, var(--foreground, #FFFFFF) 8.5%, transparent));
+  --hud-dock-shadow: inset 0 1px 0 color-mix(in srgb, var(--foreground, #FFFFFF) 4%, transparent);
+  --hud-bg-hover: color-mix(in srgb, var(--foreground, #FFFFFF) 8.5%, transparent);
+  --hud-bg-active: color-mix(in srgb, var(--foreground, #FFFFFF) 12%, transparent);
+  --hud-border-hover: var(--card-border, var(--border, rgba(255, 255, 255, 0.10)));
+  --hud-badge-bg: color-mix(in srgb, var(--foreground, #FFFFFF) 7.5%, transparent);
+  --hud-divider: var(--border, color-mix(in srgb, var(--foreground, #FFFFFF) 9%, transparent));
+  --hud-progress-track: color-mix(in srgb, var(--foreground, #FFFFFF) 10%, transparent);
+  --hud-role-badge-bg: color-mix(in srgb, var(--foreground, #FFFFFF) 8%, transparent);
+  --hud-role-badge-fg: var(--secondary-foreground, var(--muted-foreground, #A1A1AA));
+  --hud-skeleton-base: color-mix(in srgb, var(--foreground, #FFFFFF) 5%, transparent);
+  --hud-skeleton-highlight: color-mix(in srgb, var(--foreground, #FFFFFF) 13%, transparent);
+}
+
+:host([data-theme="dark"][data-theme-sync="native"][data-theme-oled="true"]) {
+  --hud-popover-bg: color-mix(in srgb, var(--onyx-raised, var(--card, #16171B)) 93%, #ffffff 7%);
+  --hud-popover-border: rgba(255, 255, 255, 0.14);
+  --hud-dock-bg: rgba(255, 255, 255, 0.06);
+  --hud-dock-border: rgba(255, 255, 255, 0.14);
 }
 
 @keyframes hud-shimmer {
@@ -207,20 +315,27 @@ export const HUD_STYLES_CSS = `
   -webkit-user-select: none;
   box-sizing: border-box;
   overflow: hidden;
-  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease, box-shadow 120ms ease;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease, box-shadow 120ms ease, transform 90ms ease;
 }
 
 .capsule:hover,
-.capsule.is-active,
-.capsule:focus-visible {
+.capsule.is-active {
   background-color: var(--hud-bg-hover);
   border-color: var(--hud-border-hover);
   color: var(--hud-text-primary);
   box-shadow: var(--hud-seg-shadow-hover);
 }
 
+.capsule:focus-visible {
+  background-color: var(--hud-bg-hover);
+  border-color: var(--hud-accent-blue);
+  color: var(--hud-text-primary);
+  box-shadow: 0 0 0 1.5px var(--hud-accent-blue), var(--hud-seg-shadow-hover);
+}
+
 .capsule:active {
   background-color: var(--hud-bg-active);
+  transform: scale(0.985);
 }
 
 .capsule.is-skeleton {
@@ -347,7 +462,12 @@ export const HUD_STYLES_CSS = `
 }
 
 .hud-ctx-model-full {
-  display: inline;
+  display: inline-block;
+  max-width: 96px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: bottom;
 }
 
 .hud-ctx-model-short {
@@ -386,6 +506,32 @@ export const HUD_STYLES_CSS = `
   font-variant-numeric: tabular-nums;
 }
 
+#hud-txt-session {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.hud-turns {
+  flex: 0 0 auto;
+  flex-shrink: 0;
+  white-space: pre;
+}
+
+.hud-turn-dot {
+  white-space: pre;
+}
+
+.hud-speed {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: pre;
+}
+
 #hud-txt-tokens {
   display: inline-flex;
   align-items: baseline;
@@ -394,21 +540,28 @@ export const HUD_STYLES_CSS = `
   white-space: nowrap;
 }
 
-.hud-tok-total {
-  flex: 0 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
+#hud-txt-context {
+  flex-shrink: 0;
 }
 
-.hud-tok-cache {
-  display: inline-flex;
-  align-items: baseline;
+.hud-tok-total {
+  flex: 0 0 auto;
   flex-shrink: 0;
   white-space: nowrap;
 }
 
+.hud-tok-cache {
+  display: inline-block;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: baseline;
+}
+
 .hud-cache-dot,
+.hud-cache-label,
 .hud-cache-space {
   white-space: pre;
   flex-shrink: 0;
@@ -428,7 +581,7 @@ export const HUD_STYLES_CSS = `
 }
 
 .capsule-session {
-  flex-shrink: 1;
+  flex-shrink: 2;
   min-width: 28px;
   max-width: 320px;
 }
@@ -437,13 +590,18 @@ export const HUD_STYLES_CSS = `
   color: inherit;
   font-feature-settings: 'tnum';
   font-variant-numeric: tabular-nums;
+  flex: 0 0 auto;
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .hud-subagent-tag {
   display: inline-flex;
   align-items: center;
   gap: 1.5px;
-  color: var(--hud-accent-blue);
+  flex: 0 0 auto;
+  flex-shrink: 0;
+  color: var(--hud-subagent-fg, var(--hud-accent-blue));
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   vertical-align: -1px;
@@ -476,7 +634,7 @@ export const HUD_STYLES_CSS = `
 }
 
 .capsule-tokens {
-  flex-shrink: 2;
+  flex-shrink: 1;
   min-width: 28px;
   max-width: 260px;
 }
@@ -492,9 +650,15 @@ export const HUD_STYLES_CSS = `
   }
 }
 
-/* 状态 1：标准紧凑 (360px ~ 440px) - 隐藏 "命中" 冗余词汇，模型短标缩为单字母徽标，按比例收窄上下文胶囊 */
-.hud-container.is-compact .hud-cache-label {
-  display: none;
+/* 状态 1：标准紧凑 (360px ~ 440px) - 隐藏次要缓存命中段，模型短标缩为单字母徽标，按比例收窄上下文胶囊 */
+.hud-container.is-compact .hud-cache-label,
+.hud-container.is-compact .hud-tok-cache {
+  display: none !important;
+}
+
+.hud-container.is-compact .capsule-tokens,
+.hud-container.is-ultra-compact .capsule-tokens {
+  flex-shrink: 0;
 }
 
 .hud-container.is-compact .hud-ctx-model-tag {
@@ -547,8 +711,12 @@ export const HUD_STYLES_CSS = `
 }
 
 @container hud (max-width: 440px) {
-  .hud-cache-label {
-    display: none;
+  .hud-cache-label,
+  .hud-tok-cache {
+    display: none !important;
+  }
+  .capsule-tokens {
+    flex-shrink: 0;
   }
   .hud-ctx-model-tag {
     margin-right: 4.5px;
@@ -659,8 +827,24 @@ export const HUD_STYLES_CSS = `
 }
 
 .hud-container.is-micro-compact .capsule-donut,
-.hud-container.is-micro-compact .hud-subagent-sep {
+.hud-container.is-micro-compact .hud-subagent-sep,
+.hud-container.is-micro-compact .hud-ctx-model-tag {
   display: none !important;
+}
+
+.hud-container.is-micro-compact .capsule-context {
+  flex-shrink: 0;
+}
+
+.hud-container.is-micro-compact .hud-turn-dur {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.hud-container.is-micro-compact .hud-subagent-tag {
+  margin-left: 3px;
 }
 
 @container hud (max-width: 359.98px) {
@@ -713,8 +897,21 @@ export const HUD_STYLES_CSS = `
 
 @container hud (max-width: 259.98px) {
   .capsule-donut,
-  .hud-subagent-sep {
+  .hud-subagent-sep,
+  .hud-ctx-model-tag {
     display: none !important;
+  }
+  .capsule-context {
+    flex-shrink: 0;
+  }
+  .hud-turn-dur {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .hud-subagent-tag {
+    margin-left: 3px;
   }
 }
 
@@ -722,12 +919,14 @@ export const HUD_STYLES_CSS = `
 /* 外层定位壳设置 overflow: visible，防止底部 -6px 指示小三角被 overflow 裁切 */
 .hud-popover {
   position: fixed;
+  display: flex;
+  flex-direction: column;
   inset: auto;
   margin: 0;
   padding: 0;
   box-sizing: border-box;
-  max-width: calc(100vw - 24px);
-  max-height: calc(100vh - 48px);
+  max-width: calc(100vw - 8px);
+  max-height: calc(100vh - 8px);
   overflow: visible;
   border-radius: var(--hud-radius-card);
   background-color: var(--hud-popover-bg);
@@ -777,11 +976,41 @@ export const HUD_STYLES_CSS = `
 .hud-popover-inner {
   box-sizing: border-box;
   width: 100%;
-  max-height: inherit;
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: calc(var(--hud-popover-max-height, calc(100vh - 8px)) - 2px);
   overflow-y: auto;
   overflow-x: hidden;
+  scrollbar-width: thin;
+  scrollbar-color: var(--hud-divider) transparent;
   padding: 12px 14px;
   border-radius: var(--hud-radius-card);
+}
+
+.hud-popover-inner::-webkit-scrollbar {
+  width: 5px;
+}
+
+.hud-popover-inner::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.hud-popover-inner::-webkit-scrollbar-thumb {
+  background-color: var(--hud-divider);
+  border-radius: 9999px;
+}
+
+.hud-popover.is-scrollable::before {
+  content: "";
+  position: absolute;
+  left: 1px;
+  right: 1px;
+  bottom: 1px;
+  height: 20px;
+  border-radius: 0 0 calc(var(--hud-radius-card) - 1px) calc(var(--hud-radius-card) - 1px);
+  background: linear-gradient(to bottom, transparent, var(--hud-popover-bg));
+  pointer-events: none;
+  z-index: 1;
 }
 
 .hud-popover-arrow {
@@ -833,6 +1062,10 @@ export const HUD_STYLES_CSS = `
   overflow-wrap: anywhere;
 }
 
+.hud-popover-title .hud-status-dot {
+  margin-right: 0;
+}
+
 .hud-popover-title-regular {
   font-weight: 500;
   color: var(--hud-text-secondary);
@@ -842,6 +1075,61 @@ export const HUD_STYLES_CSS = `
   font-weight: 600;
   color: var(--hud-text-primary);
   font-variant-numeric: tabular-nums;
+}
+
+#hud-popover-context .hud-popover-header {
+  flex-wrap: nowrap;
+  gap: 6px;
+}
+
+#hud-popover-context .hud-popover-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  gap: 4px;
+  flex-wrap: nowrap;
+}
+
+#hud-popover-context.is-narrow .hud-popover-header {
+  flex-wrap: wrap;
+  row-gap: 4px;
+}
+
+#hud-popover-context.is-narrow .hud-popover-title {
+  flex-wrap: wrap;
+}
+
+#hud-popover-context #pop-ctx-prefix {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#hud-popover-context #pop-ctx-pct,
+#hud-popover-context #pop-ctx-capacity {
+  flex: 0 0 auto;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.hud-role-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1.5px 5px;
+  border-radius: 4px;
+  background-color: var(--hud-role-badge-bg);
+  color: var(--hud-role-badge-fg);
+  font-size: 9.5px;
+  font-weight: 500;
+  line-height: 1.2;
+  white-space: nowrap;
+  flex: 0 0 auto;
+  flex-shrink: 0;
+}
+
+.hud-role-badge[hidden] {
+  display: none !important;
 }
 
 .hud-popover-badge {
@@ -941,8 +1229,22 @@ export const HUD_STYLES_CSS = `
 #val-ttft-latest,
 #val-tps-latest,
 #val-est-cost,
-#val-cache-saved {
+#val-cache-saved,
+#val-ctx-step-cache,
+#val-ctx-compactions,
+#val-seg-sys,
+#val-seg-tool,
+#val-seg-msg,
+#val-uncached-in,
+#val-cached-read,
+#val-cache-write,
+#val-output-tok {
   white-space: nowrap;
+}
+
+#hud-popover-context #lbl-seg-msg,
+#hud-popover-context #lbl-ctx-step-cache {
+  padding-left: 13px;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -960,6 +1262,9 @@ export const HUD_STYLES_CSS = `
   .capsule.is-executing .hud-status-dot,
   .hud-popover.is-executing .hud-status-dot {
     animation: none !important;
+  }
+  .capsule:active {
+    transform: none !important;
   }
 }
 
@@ -1030,16 +1335,6 @@ export const HUD_STYLES_CSS = `
   font-weight: 600;
   color: var(--hud-text-muted);
   margin-bottom: 6px;
-  line-height: 1.2;
-}
-
-.hud-ctx-history-title {
-  font-size: 10.5px;
-  font-weight: 600;
-  color: var(--hud-text-muted);
-  margin-top: 4px;
-  padding-top: 6px;
-  border-top: 1px dashed var(--hud-divider);
   line-height: 1.2;
 }
 
@@ -1198,6 +1493,28 @@ export const HUD_STYLES_CSS = `
 
 .hud-stage-item.is-active .hud-stage-bar-fill {
   opacity: 1;
+}
+
+.hud-theme-probe {
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: 0;
+  height: 0;
+  margin: 0;
+  padding: 0;
+  border: 0 solid var(--background, transparent);
+  border-bottom-color: var(--secondary-foreground, var(--muted-foreground, transparent));
+  border-left-color: var(--muted-foreground, transparent);
+  overflow: hidden;
+  visibility: hidden;
+  pointer-events: none;
+  background-color: var(--onyx-raised, var(--card, transparent));
+  color: var(--foreground, transparent);
+}
+
+:host([data-theme="light"]) .hud-theme-probe {
+  background-color: color-mix(in srgb, var(--background, var(--onyx-raised, var(--card, transparent))) 90%, var(--onyx-raised, var(--card, var(--background, transparent))));
 }
 `;
 

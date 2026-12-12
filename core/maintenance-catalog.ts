@@ -1,9 +1,16 @@
-// Ported from Enzoo404/gravitybox (MIT License) v1.1.2 — https://github.com/Enzoo404/gravitybox
-// Windows adaptation: AntigravityBox project.
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { dirname, join, relative, resolve, sep } from 'node:path';
+import { join, resolve } from 'node:path';
+import { isCrashpadHandlerArgs } from './antigravity-processes.js';
 import { bt } from './i18n.js';
+import {
+  appProcesses,
+  defaultAntigravityAppPath,
+  defaultAntigravityInstallDirs,
+  isPathUnder,
+  isWindows,
+  normalizePathForCompare,
+} from './platform/index.js';
 
 export type CacheCategory = 'safe' | 'stateful';
 export type CacheSection = 'runtime' | 'history';
@@ -23,6 +30,7 @@ export const CACHE_NAMES = ['Cache', 'Code Cache', 'GPUCache'] as const;
 
 // 扩展无损加速与废弃垃圾缓存（存在时自动发现并纳入，默认勾选，应删尽删）
 export const EXTENDED_CACHE_NAMES = [
+  'GPUPersistentCache',
   'DawnCache',
   'DawnWebGPUCache',
   'DawnGraphiteCache',
@@ -166,32 +174,33 @@ interface CacheCatalogSpec {
 }
 
 const CACHE_CATALOG_SPECS: Record<string, CacheCatalogSpec> = {
-  'Cache': { key: 'cache', icon: 'internaldrive', category: 'safe', section: 'runtime', defaultSelected: true },
-  'Code Cache': { key: 'code_cache', icon: 'cpu', category: 'safe', section: 'runtime', defaultSelected: true },
-  'GPUCache': { key: 'gpu_cache', icon: 'sparkles.rectangle.stack', category: 'safe', section: 'runtime', defaultSelected: true },
+  'Cache': { key: 'cache', icon: 'tray.full', category: 'safe', section: 'runtime', defaultSelected: true },
+  'Code Cache': { key: 'code_cache', icon: 'chevron.left.forwardslash.chevron.right', category: 'safe', section: 'runtime', defaultSelected: true },
+  'GPUCache': { key: 'gpu_cache', icon: 'display', category: 'safe', section: 'runtime', defaultSelected: true },
+  'GPUPersistentCache': { key: 'gpu_persistent_cache', icon: 'display', category: 'safe', section: 'runtime', defaultSelected: true },
   'DawnCache': { key: 'dawn_cache', icon: 'cube.transparent', category: 'safe', section: 'runtime', defaultSelected: true },
-  'DawnWebGPUCache': { key: 'dawn_webgpu_cache', icon: 'cube.transparent', category: 'safe', section: 'runtime', defaultSelected: true },
-  'DawnGraphiteCache': { key: 'dawn_graphite_cache', icon: 'cube.transparent', category: 'safe', section: 'runtime', defaultSelected: true },
-  'GraphiteDawnCache': { key: 'graphite_dawn_cache', icon: 'sparkles.rectangle.stack', category: 'safe', section: 'runtime', defaultSelected: true },
-  'ShaderCache': { key: 'shader_cache', icon: 'sparkles.rectangle.stack', category: 'safe', section: 'runtime', defaultSelected: true },
-  'CachedData': { key: 'cached_data', icon: 'memorychip', category: 'safe', section: 'runtime', defaultSelected: true },
-  'CachedExtensionVSIXs': { key: 'cached_vsix', icon: 'shippingbox', category: 'safe', section: 'runtime', defaultSelected: true },
-  'CachedProfilesData': { key: 'cached_profiles', icon: 'doc.badge.gearshape', category: 'safe', section: 'runtime', defaultSelected: true },
-  'Crashpad': { key: 'crashpad', icon: 'exclamationmark.triangle', category: 'safe', section: 'runtime', defaultSelected: true },
+  'DawnWebGPUCache': { key: 'dawn_webgpu_cache', icon: 'cube', category: 'safe', section: 'runtime', defaultSelected: true },
+  'DawnGraphiteCache': { key: 'dawn_graphite_cache', icon: 'paintbrush.pointed', category: 'safe', section: 'runtime', defaultSelected: true },
+  'GraphiteDawnCache': { key: 'graphite_dawn_cache', icon: 'wand.and.rays', category: 'safe', section: 'runtime', defaultSelected: true },
+  'ShaderCache': { key: 'shader_cache', icon: 'circle.hexagongrid', category: 'safe', section: 'runtime', defaultSelected: true },
+  'CachedData': { key: 'cached_data', icon: 'doc.zipper', category: 'safe', section: 'runtime', defaultSelected: true },
+  'CachedExtensionVSIXs': { key: 'cached_vsix', icon: 'puzzlepiece.extension', category: 'safe', section: 'runtime', defaultSelected: true },
+  'CachedProfilesData': { key: 'cached_profiles', icon: 'person.crop.square', category: 'safe', section: 'runtime', defaultSelected: true },
+  'Crashpad': { key: 'crashpad', icon: 'waveform.path.ecg', category: 'safe', section: 'runtime', defaultSelected: true },
   'logs': { key: 'logs', icon: 'doc.text', category: 'safe', section: 'runtime', defaultSelected: true },
   'blob_storage': { key: 'blob_storage', icon: 'archivebox', category: 'safe', section: 'runtime', defaultSelected: true },
   'PartitionsCache': { key: 'partitions_cache', icon: 'square.split.2x2', category: 'safe', section: 'runtime', defaultSelected: true },
-  'AgentBrowserCache': { key: 'agent_browser_cache', icon: 'globe', category: 'safe', section: 'runtime', defaultSelected: true },
+  'AgentBrowserCache': { key: 'agent_browser_cache', icon: 'safari', category: 'safe', section: 'runtime', defaultSelected: true },
   'OrphanAgentData': { key: 'orphan_agent_data', icon: 'trash.slash', category: 'safe', section: 'runtime', defaultSelected: true },
   'AgentTaskStepLogs': { key: 'task_step_logs', icon: 'terminal', category: 'stateful', section: 'history', defaultSelected: false, hasImpact: true },
   'AgentVerboseTranscripts': { key: 'verbose_transcripts', icon: 'doc.on.doc', category: 'stateful', section: 'history', defaultSelected: false, hasImpact: true },
   'AgentSubagentDatabases': { key: 'subagent_dbs', icon: 'arrow.triangle.branch', category: 'stateful', section: 'history', defaultSelected: false, hasImpact: true },
   'Service Worker': { key: 'service_worker', icon: 'gearshape.2', category: 'stateful', defaultSelected: false, hasImpact: true },
   'Session Storage': { key: 'session_storage', icon: 'rectangle.stack', category: 'stateful', defaultSelected: false, hasImpact: true },
-  'WebStorage': { key: 'web_storage', icon: 'globe', category: 'stateful', defaultSelected: false, hasImpact: true },
-  'Local Storage': { key: 'local_storage', icon: 'externaldrive.badge.person.crop', category: 'stateful', defaultSelected: false, hasImpact: true },
-  'Cookies': { key: 'cookies', icon: 'key.horizontal', category: 'stateful', defaultSelected: false, hasImpact: true },
-  'Network Persistent State': { key: 'network_state', icon: 'network', category: 'stateful', defaultSelected: false, hasImpact: true },
+  'WebStorage': { key: 'web_storage', icon: 'externaldrive', category: 'stateful', defaultSelected: false, hasImpact: true },
+  'Local Storage': { key: 'local_storage', icon: 'cylinder', category: 'stateful', defaultSelected: false, hasImpact: true },
+  'Cookies': { key: 'cookies', icon: 'key', category: 'stateful', defaultSelected: false, hasImpact: true },
+  'Network Persistent State': { key: 'network_state', icon: 'antenna.radiowaves.left.and.right', category: 'stateful', defaultSelected: false, hasImpact: true },
 };
 
 export function getCacheMetadata(name: string): CacheItemMetadata | undefined {
@@ -234,6 +243,15 @@ const PROCESS_SNAPSHOT_TTL_MS = 250;
 let cachedProcessCommands: { at: number; commands: string[] | null } | null = null;
 let inFlightProcessCommands: Promise<string[] | null> | null = null;
 
+function collectWindowsAppRoots(appPath?: string): string[] {
+  const roots = new Set<string>();
+  if (appPath) roots.add(appPath);
+  for (const dir of defaultAntigravityInstallDirs()) {
+    roots.add(join(dir, 'Antigravity'));
+  }
+  return Array.from(roots);
+}
+
 export async function readProcessCommands(): Promise<string[] | null> {
   const now = Date.now();
   if (cachedProcessCommands && now - cachedProcessCommands.at < PROCESS_SNAPSHOT_TTL_MS) {
@@ -244,22 +262,31 @@ export async function readProcessCommands(): Promise<string[] | null> {
   }
   const task = (async (): Promise<string[] | null> => {
     try {
-      let stdout: string;
-      if (process.platform === 'win32') {
-        // Windows 适配:无 /bin/ps,且 Git Bash 的 ps 看不到原生进程。用 CIM 读取全部进程
-        // 命令行(含主程序与 sidecar);EncodedCommand 规避引号转义。探测失败返回 null 时
-        // 上层 antigravityRunning 会 fail-open —— 因此超时必须足够宽,不能让安全闸失效。
-        const encoded = Buffer.from(
-          'Get-CimInstance Win32_Process | ForEach-Object { $_.CommandLine }',
-          'utf16le',
-        ).toString('base64');
-        ({ stdout } = await execFileAsync('powershell.exe',
-          ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
-          { timeout: 8000, maxBuffer: 32 * 1024 * 1024 }));
-      } else {
-        ({ stdout } = await execFileAsync('/bin/ps', ['-axo', 'command='], { timeout: 3000 }));
+      if (isWindows()) {
+        // Enumerate all running processes (matching `/bin/ps -axo command=` on macOS) so both
+        // custom Antigravity install paths and external browser_profile Chromium processes are visible.
+        const procs = await appProcesses([]);
+        const commands = procs.map((p) => {
+          const exe = p.exePath.trim();
+          const cmd = p.cmdLine.trim();
+          if (exe && cmd) {
+            const normCmd = cmd.toLowerCase();
+            const normExe = exe.toLowerCase();
+            if (normCmd.startsWith(normExe) || normCmd.startsWith(`"${normExe}"`)) {
+              return cmd;
+            }
+            return `"${exe}" ${cmd}`;
+          }
+          return (cmd || exe).trim();
+        }).filter(Boolean);
+        cachedProcessCommands = { at: Date.now(), commands };
+        return commands;
       }
-      const commands = stdout.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+      const { stdout } = await execFileAsync('/bin/ps', ['-axo', 'command='], {
+        timeout: 3000,
+        maxBuffer: 16 * 1024 * 1024,
+      });
+      const commands = stdout.split('\n').map(line => line.trim()).filter(Boolean);
       cachedProcessCommands = { at: Date.now(), commands };
       return commands;
     } catch {
@@ -277,46 +304,111 @@ export async function readProcessCommands(): Promise<string[] | null> {
   }
 }
 
-// Windows 适配:上游以 '/Applications/Antigravity.app' 为缺省根做双根校验;这里以 Windows
-// 安装根为缺省,保持"未显式传入 appPath 时仍能识别官方安装形态"的语义(含语言服务子进程)。
-// Win32_Process 返回的命令行对带空格路径会加引号,且本机 sidecar 经 cmd.exe 包装从
-// %APPDATA%\Antigravity\bin 启动 —— 两者都必须被识别,否则运行态闸门形同虚设。
-export function hasAntigravityCommand(commands: string[], appPath = ''): boolean {
-  const defaultRoot = process.env.LOCALAPPDATA
-    ? join(process.env.LOCALAPPDATA, 'Programs', 'antigravity')
-    : join('C:', 'Program Files', 'Antigravity');
-  const sidecarBin = process.env.APPDATA ? join(process.env.APPDATA, 'Antigravity', 'bin') : '';
-  const normalize = (value: string) => value.replace(/^"+/, '').replace(/\//g, '\\').toLowerCase().trim();
-  const appRoots = Array.from(new Set([
-    appPath,
-    appPath ? dirname(appPath) : '',
-    defaultRoot,
-  ].filter(Boolean))) as string[];
-  const roots = appRoots.map(p => normalize(p) + '\\');
-  const lsPrefixes = appRoots.map(p => normalize(p + '\\resources\\bin\\language_server'));
-  const sidecarPrefix = sidecarBin ? normalize(sidecarBin) + '\\' : '';
+function extractWindowsExecutableToken(command: string): string {
+  const trimmed = command.trimStart();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('"')) {
+    const closeIdx = trimmed.indexOf('"', 1);
+    return closeIdx > 1 ? trimmed.slice(1, closeIdx) : trimmed.slice(1);
+  }
+  const exeMatch = trimmed.match(/^(.+?\.exe)(?=\s|$)/i);
+  if (exeMatch && exeMatch[1]) {
+    return exeMatch[1];
+  }
+  return trimmed.split(/\s+/)[0] ?? '';
+}
+
+export function hasAntigravityCommand(commands: string[], appPath = defaultAntigravityAppPath()): boolean {
+  const winMode = !appPath.toLowerCase().endsWith('.app') && (isWindows() || /^[a-zA-Z]:[\\/]/.test(appPath));
+  if (winMode) {
+    const roots = Array.from(
+      new Set(
+        [appPath, ...collectWindowsAppRoots()]
+          .map((p) => normalizePathForCompare(p, 'win32'))
+          .filter(Boolean),
+      ),
+    );
+    const sidecarBin = process.env.APPDATA ? normalizePathForCompare(join(process.env.APPDATA, 'Antigravity', 'bin'), 'win32') : '';
+    return commands.some((trimmed) => {
+      if (isCrashpadHandlerArgs(trimmed)) return false;
+      const exeToken = normalizePathForCompare(extractWindowsExecutableToken(trimmed), 'win32');
+      if (!exeToken) return false;
+      if (exeToken.endsWith('/chrome_crashpad_handler.exe') || exeToken === 'chrome_crashpad_handler.exe') {
+        return false;
+      }
+      const cmdNormalized = normalizePathForCompare(trimmed, 'win32');
+      if (sidecarBin && cmdNormalized.includes(`${sidecarBin}/`)) {
+        return true;
+      }
+      return roots.some(
+        (root) =>
+          exeToken === `${root}/antigravity.exe` ||
+          exeToken === `${root}/resources/bin/language_server.exe` ||
+          isPathUnder(exeToken, root, 'win32'),
+      );
+    });
+  }
+  const appRoots = Array.from(new Set([appPath, '/Applications/Antigravity.app']));
+  const macOsPrefixes = appRoots.map(p => p + '/Contents/MacOS/');
+  const frameworkPrefixes = appRoots.map(p => p + '/Contents/Frameworks/');
+  const lsPrefixes = appRoots.map(p => p + '/Contents/Resources/bin/language_server');
   return commands.some(trimmed => {
-    const normalized = normalize(trimmed);
-    return roots.some(prefix => normalized.startsWith(prefix)) ||
-      lsPrefixes.some(prefix => normalized.startsWith(prefix) || normalized.includes(prefix)) ||
-      (sidecarPrefix !== '' && normalized.includes(sidecarPrefix));
+    if (isCrashpadHandlerArgs(trimmed)) return false;
+    return macOsPrefixes.some(prefix => trimmed.startsWith(prefix)) ||
+      frameworkPrefixes.some(prefix => trimmed.startsWith(prefix)) ||
+      lsPrefixes.some(prefix => trimmed.startsWith(prefix));
   });
 }
 
 export function hasBrowserProfileCommand(commands: string[], browserProfileDir: string): boolean {
   if (!browserProfileDir) return false;
-  return commands.some(trimmed => trimmed.includes(browserProfileDir));
+  if (isWindows() || /^[a-zA-Z]:[\\/]/.test(browserProfileDir)) {
+    const needle = normalizePathForCompare(browserProfileDir, 'win32');
+    return commands.some((trimmed) => trimmed.replaceAll('\\', '/').toLowerCase().includes(needle));
+  }
+  return commands.some(trimmed => trimmed.includes(browserProfileDir) && !trimmed.includes('/bin/ps'));
 }
 
-export async function antigravityRunning(appPath?: string) {
-  const commands = await readProcessCommands();
-  return commands ? hasAntigravityCommand(commands, appPath) : false;
+export type ProcessProbeState = 'running' | 'stopped' | 'unknown';
+
+export function normalizeProcessProbeState(value: boolean | ProcessProbeState): ProcessProbeState {
+  if (value === 'running' || value === 'stopped' || value === 'unknown') return value;
+  return value ? 'running' : 'stopped';
+}
+
+export async function probeAntigravityRunning(
+  appPath = defaultAntigravityAppPath(),
+  probeCommands: () => Promise<string[] | null> = readProcessCommands,
+): Promise<ProcessProbeState> {
+  try {
+    const commands = await probeCommands();
+    if (!commands) return 'unknown';
+    return hasAntigravityCommand(commands, appPath) ? 'running' : 'stopped';
+  } catch {
+    return 'unknown';
+  }
+}
+
+export async function probeBrowserProfileRunning(
+  browserProfileDir: string,
+  probeCommands: () => Promise<string[] | null> = readProcessCommands,
+): Promise<ProcessProbeState> {
+  if (!browserProfileDir) return 'stopped';
+  try {
+    const commands = await probeCommands();
+    if (!commands) return 'unknown';
+    return hasBrowserProfileCommand(commands, browserProfileDir) ? 'running' : 'stopped';
+  } catch {
+    return 'unknown';
+  }
+}
+
+export async function antigravityRunning(appPath = defaultAntigravityAppPath()) {
+  return (await probeAntigravityRunning(appPath)) !== 'stopped';
 }
 
 export async function browserProfileRunning(browserProfileDir: string): Promise<boolean> {
-  if (!browserProfileDir) return false;
-  const commands = await readProcessCommands();
-  return commands ? hasBrowserProfileCommand(commands, browserProfileDir) : false;
+  return (await probeBrowserProfileRunning(browserProfileDir)) !== 'stopped';
 }
 
 export interface CacheMaintenanceOptions {
@@ -324,9 +416,12 @@ export interface CacheMaintenanceOptions {
   stateDir?: string;
   fallbackTrashDir?: string;
   geminiDir?: string;
-  browserRunning?: () => Promise<boolean>;
+  browserRunning?: () => Promise<boolean | ProcessProbeState>;
+  processProbe?: () => Promise<string[] | null>;
   archiveDatabases?: (dbPaths: string[]) => Promise<unknown>;
   onMutated?: () => void | Promise<void>;
+  /** Optional override for tests verifying Windows Recycle Bin vs fallback behavior. */
+  moveToSystemTrash?: (paths: string[]) => Promise<unknown>;
 }
 
 export interface SubTargetSpec {
@@ -363,7 +458,6 @@ export interface ConversationIndexSnapshot {
 }
 
 export function isStrictSubpath(parentDir: string, candidatePath: string): boolean {
-  const rel = relative(resolve(parentDir), resolve(candidatePath));
-  return Boolean(rel && !rel.startsWith('..') && !rel.includes(`..${sep}`) && rel !== '.');
+  return isPathUnder(resolve(candidatePath), resolve(parentDir));
 }
 

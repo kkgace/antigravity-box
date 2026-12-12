@@ -31,9 +31,10 @@ import { readFile, writeFile, mkdir, readdir } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { loadDictionaryLayers, compareLayers } from '../dist/core/dictionary.js';
-import { SUPPORTED_BUNDLES, extractUiStrings, foldDictionaryKey, normalizeText as normalized } from '../dist/core/bundle.js';
+import { SUPPORTED_BUNDLES, allowsFoldedDictionaryLookup, extractUiStrings, foldDictionaryKey, normalizeText as normalized } from '../dist/core/bundle.js';
 import { verifyExtractionSnapshot } from './extraction-snapshot.mjs';
 import { extractUiStringsAst } from './extract-ui-ast.mjs';
+import { extractInlineGroupsAst, inlineSlotViolations, resolveInlineGroupCoverage } from './extract-inline-groups-ast.mjs';
 import { PROPER_NOUNS } from '../dist/core/coverage.js';
 import { appVersion as detectInstalledAppVersion } from './extract-ui-strings.mjs';
 export { PROPER_NOUNS };
@@ -41,8 +42,6 @@ import { join, dirname, resolve, isAbsolute } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
-const args = process.argv.slice(2);
-const option = (name, fallback) => { const i = args.indexOf(name); return i < 0 ? fallback : args[i + 1]; };
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 const sha256 = buffer => createHash('sha256').update(buffer).digest('hex');
 
@@ -66,11 +65,13 @@ const canonicalKinds = kinds => [...new Set(Array.isArray(kinds) ? kinds.map(Str
 export function reconcileExtraction(uiStrings, source) {
   const rows = Array.isArray(uiStrings?.strings) ? uiStrings.strings : undefined;
   if (!rows) return { ok: false, reason: '提取结果缺少 strings 数组，无法与界面包字节对账' };
-  const actual = uiStrings.extractor === 'typescript-ast-v2'
-    ? extractUiStringsAst(source, { includeJsxRuntime: true })
-    : uiStrings.extractor === 'typescript-ast-v1'
-      ? extractUiStringsAst(source)
-      : extractUiStrings(source);
+  const actual = uiStrings.extractor === 'typescript-ast-v3'
+    ? extractUiStringsAst(source, { includeJsxRuntime: true, resolveLocalVars: true, allowPlusPrefix: true })
+    : uiStrings.extractor === 'typescript-ast-v2'
+      ? extractUiStringsAst(source, { includeJsxRuntime: true })
+      : uiStrings.extractor === 'typescript-ast-v1'
+        ? extractUiStringsAst(source)
+        : extractUiStrings(source);
   if (rows.length !== actual.length) return { ok: false, reason: `提取结果条数 ${rows.length} 与按界面包字节重新提取的 ${actual.length} 不一致（可能伪造或过期）` };
   const committed = new Map();
   for (const [index, row] of rows.entries()) {
@@ -191,16 +192,20 @@ function stripScopedPrefix(key) {
 
 /** 专有名词违规：英文键里出现专名，但译文把这个专名丢了。 */
 export function properNounViolations(entries) {
+  const matchers = PROPER_NOUNS.map(noun => ({
+    noun,
+    lower: noun.toLowerCase(),
+    // 只检查键里确实是独立词元出现的专名，避免 "Node" 命中 "Nodejs" 之类的噪声
+    regex: new RegExp(`(?:^|[^A-Za-z])${noun.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:$|[^A-Za-z])`, 'i'),
+  }));
   const violations = [];
   for (const [key, { value, file }] of entries) {
     const rawKey = stripScopedPrefix(key).replace(/(?:https?|file):\/\/\S+/gi, ' ');
-    // 只检查键里确实是独立词元出现的专名，避免 "Node" 命中 "Nodejs" 之类的噪声
-    for (const noun of PROPER_NOUNS) {
-      const inKey = new RegExp(`(?:^|[^A-Za-z])${noun.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:$|[^A-Za-z])`, 'i').test(rawKey);
-      if (!inKey) continue;
-      const inValue = value.toLowerCase().includes(noun.toLowerCase());
+    const lowerValue = value.toLowerCase();
+    for (const { noun, lower, regex } of matchers) {
+      if (!regex.test(rawKey)) continue;
       // 译文里出现该专名的任何形式都算保留；中文里专名通常原样保留
-      if (!inValue) { violations.push({ key, value, file, noun }); break; }
+      if (!lowerValue.includes(lower)) { violations.push({ key, value, file, noun }); break; }
     }
   }
   return violations;
@@ -235,8 +240,8 @@ export function reconcile(uiStrings, entries, bundleSource) {
        否则待译清单里永远躺着几条翻不了的半句话，门禁也就永远过不去。 */
     if (item.kinds?.includes('fragment')) { fragments.push({ text: item.text, count: item.count }); continue; }
     if (entries.has(key) || scopedExact.has(key)) { covered.push(key); continue; }
-    // 大小写/结尾标点不同：引擎现在大小写不敏感，能命中，但键本身不规范
-    const foldedHit = foldedEntries.get(foldDictionaryKey(key));
+    // 大小写/结尾标点不同：引擎对非纯小写单英文标识符按小写折叠查表，纯小写标识符必须精确匹配
+    const foldedHit = allowsFoldedDictionaryLookup(key) ? foldedEntries.get(foldDictionaryKey(key)) : undefined;
     if (foldedHit !== undefined) {
       caseOnly.push({ text: item.text, dictKey: foldedHit });
     } else {
@@ -269,16 +274,32 @@ export function reconcile(uiStrings, entries, bundleSource) {
  * "词典里的键在 main.js 里找不到"不等于该词条没用（可能来自尚未提取的界面），
  * 强行拦下会逼出"为了过门禁而删有效词条"的错误行为。它作为待人工复核清单输出。
  */
-export const DEFAULT_GATE = { minUiCoverage: 0.98, maxMissing: 0, maxProperNounViolations: 0 };
+export const DEFAULT_GATE = {
+  minUiCoverage: 0.98,
+  maxMissing: 0,
+  maxProperNounViolations: 0,
+  maxInlineGroupMissing: 0,
+  maxInlineSlotViolations: 0,
+};
 
 export function evaluateGate(summary, gate = DEFAULT_GATE, source = { verified: false, reason: '未提供界面包来源校验' }) {
+  const inlineSlotViolationCount = summary.inlineSlotViolations ?? 0;
   const checks = [
     /* 来源校验排第一：没有真实界面包来源时，下面的覆盖率数字没有意义，不能放行。 */
     { name: '界面包来源可验证且与受支持官方指纹一致', actual: source.verified ? '已验证' : '未验证', pass: source.verified === true, detail: source.reason ?? '' },
     { name: `界面位置覆盖率 ≥ ${(gate.minUiCoverage * 100).toFixed(0)}%`, actual: summary.uiCoverage, pass: summary.uiCoverage >= gate.minUiCoverage },
     { name: `需要补译的条数 ≤ ${gate.maxMissing}`, actual: summary.missing, pass: summary.missing <= gate.maxMissing },
     { name: `专有名词违规条数 ≤ ${gate.maxProperNounViolations}`, actual: summary.properNounViolations, pass: summary.properNounViolations <= gate.maxProperNounViolations },
+    { name: `内联占位符槽位违规条数 ≤ ${gate.maxInlineSlotViolations ?? 0}`, actual: inlineSlotViolationCount, pass: inlineSlotViolationCount <= (gate.maxInlineSlotViolations ?? 0) },
   ];
+  if (summary.inlineGroupsScanned === true) {
+    const inlineMissingCount = summary.inlineGroupMissing ?? 0;
+    checks.push({
+      name: `缺失的 JSX 内联组整句 ≤ ${gate.maxInlineGroupMissing ?? 0}`,
+      actual: inlineMissingCount,
+      pass: inlineMissingCount <= (gate.maxInlineGroupMissing ?? 0),
+    });
+  }
   const advisory = [
     { name: '死词条（界面包中找不到，待人工复核）', actual: summary.obsolete, severity: 'info' },
     { name: '提取器未覆盖（词典里有、包里有、但没被提取到）', actual: summary.notExtracted, severity: 'info' },
@@ -288,43 +309,94 @@ export function evaluateGate(summary, gate = DEFAULT_GATE, source = { verified: 
   return { checks, advisory, pass: checks.every(check => check.pass) };
 }
 
-async function main() {
-  let version = option('--version');
-  let uiPath = option('--strings');
+/**
+ * 执行单版本覆盖率对账与门禁评估，写出覆盖率 JSON（及可选 pending 清单），返回结构化结果与拟输出日志。
+ * 支持通过 `preloadedDict` 复用已加载的词典层与专有名词校验结果，供单进程批量门禁使用。
+ */
+export async function runCoverageReport({
+  version,
+  stringsPath,
+  dictDir = join(root, 'dict'),
+  bundlePath,
+  expectSha256,
+  noVendor = false,
+  skipAdvisoryScan = false,
+  out,
+  pendingOut,
+  gate = false,
+  preloadedDict,
+} = {}) {
+  let targetVersion = version;
+  let uiPath = stringsPath;
   if (!uiPath) {
     const dir = join(root, 'ui-strings');
     const available = (await readdir(dir).catch(() => [])).filter(name => name.endsWith('.json')).sort(compareLayers);
     const installedVersion = await detectInstalledAppVersion().catch(() => undefined);
-    if (!version && installedVersion && available.includes(`${installedVersion}.json`)) version = installedVersion;
+    if (!targetVersion && installedVersion && available.includes(`${installedVersion}.json`)) targetVersion = installedVersion;
     if (!available.length) throw new Error(`ui-strings 目录里没有提取结果，请先运行 npm run i18n:extract`);
-    const pick = version ? `${version}.json` : available[available.length - 1];
+    const pick = targetVersion ? `${targetVersion}.json` : available[available.length - 1];
     if (!available.includes(pick)) throw new Error(`ui-strings/${pick} 不存在；现有：${available.join(', ')}`);
     uiPath = join(dir, pick);
-    version = pick.replace(/\.json$/, '');
+    targetVersion = pick.replace(/\.json$/, '');
   }
   const uiStrings = JSON.parse(await readFile(uiPath, 'utf8'));
-  if (version && uiStrings.appVersion !== version) throw new Error(`--version ${version} 与提取结果 appVersion ${uiStrings.appVersion} 不一致`);
-  const { entries, perFile } = await loadDictLayers(option('--dict', join(root, 'dict')));
-
-  const noVendor = args.includes('--no-vendor') || process.env.GRAVITYBOX_NO_VENDOR === '1';
+  if (targetVersion && uiStrings.appVersion !== targetVersion) throw new Error(`--version ${targetVersion} 与提取结果 appVersion ${uiStrings.appVersion} 不一致`);
+  const { entries, perFile } = preloadedDict ?? await loadDictLayers(dictDir);
 
   /* 来源校验先于任何统计：拿不到真实界面包或未开启免 vendor 模式就不产出可信结论。 */
   const sourceVerification = await verifyBundleSource(uiStrings, {
-    bundlePath: option('--bundle'),
-    expectSha256: option('--expect-bundle-sha256'),
+    bundlePath,
+    expectSha256,
     noVendor,
   });
-  if (!sourceVerification.verified) console.error(`[coverage-report] 界面包来源未验证（fail-closed）：${sourceVerification.reason}`);
-  const skipAdvisoryScan = noVendor || args.includes('--skip-advisory-scan');
+  const stderrLines = [];
+  if (!sourceVerification.verified) {
+    stderrLines.push(`[coverage-report] 界面包来源未验证（fail-closed）：${sourceVerification.reason}`);
+  }
+  const effectiveSkipAdvisoryScan = noVendor || skipAdvisoryScan;
   let bundleSource;
-  if (!skipAdvisoryScan) {
-    const bundlePath = option('--bundle') ?? sourceVerification.bundleSource ?? resolveRecordedSource(uiStrings.source);
-    if (typeof bundlePath === 'string' && existsSync(bundlePath)) {
-      try { bundleSource = await readFile(bundlePath, 'utf8'); } catch { bundleSource = undefined; }
+  if (!effectiveSkipAdvisoryScan) {
+    const resolvedBundlePath = bundlePath ?? sourceVerification.bundleSource ?? resolveRecordedSource(uiStrings.source);
+    if (typeof resolvedBundlePath === 'string' && existsSync(resolvedBundlePath)) {
+      try { bundleSource = await readFile(resolvedBundlePath, 'utf8'); } catch { bundleSource = undefined; }
     }
   }
   const { covered, missing, caseOnly, templates, fragments, obsolete, notExtracted } = reconcile(uiStrings, entries, bundleSource);
-  const violations = properNounViolations(entries);
+  const violations = preloadedDict?.violations ? [...preloadedDict.violations] : properNounViolations(entries);
+  const slotViolations = preloadedDict?.slotViolations ? [...preloadedDict.slotViolations] : inlineSlotViolations(entries);
+
+  let inlineGroupsScanned = false;
+  let inlineGroupsTotal = 0;
+  let inlineGroupsCovered = 0;
+  let inlineGroupsCompositional = 0;
+  const inlineGroupMissing = [];
+  if (sourceVerification.byteVerified && sourceVerification.bundleSource) {
+    let verifiedBundleSource = bundleSource;
+    if (!verifiedBundleSource) {
+      try { verifiedBundleSource = await readFile(sourceVerification.bundleSource, 'utf8'); } catch { verifiedBundleSource = undefined; }
+    }
+    if (verifiedBundleSource) {
+      inlineGroupsScanned = true;
+      const foldedEntries = new Map();
+      for (const [k, meta] of entries) {
+        const rawKey = stripScopedPrefix(k);
+        const f = foldDictionaryKey(rawKey);
+        if (!foldedEntries.has(f)) foldedEntries.set(f, meta.value);
+      }
+      const extractedGroups = extractInlineGroupsAst(verifiedBundleSource);
+      inlineGroupsTotal = extractedGroups.length;
+      for (const item of extractedGroups) {
+        const res = resolveInlineGroupCoverage(item.text, foldedEntries);
+        if (res.covered) {
+          inlineGroupsCovered += 1;
+          if (res.mode === 'compositional') inlineGroupsCompositional += 1;
+        } else {
+          inlineGroupMissing.push(item);
+        }
+      }
+    }
+  }
+
   const positional = covered.length + missing.length + caseOnly.length;
   const summary = {
     appVersion: uiStrings.appVersion,
@@ -343,6 +415,12 @@ async function main() {
     templates: templates.length,
     fragments: fragments.length,
     properNounViolations: violations.length,
+    inlineSlotViolations: slotViolations.length,
+    inlineGroupsScanned,
+    inlineGroupsTotal,
+    inlineGroupsCovered,
+    inlineGroupsCompositional,
+    inlineGroupMissing: inlineGroupMissing.length,
     // caseOnly 在运行时由无大小写折叠查表命中（engine.js foldedMap），不能当作未翻译。
     uiCoverage: positional ? (covered.length + caseOnly.length) / positional : 0,
   };
@@ -359,16 +437,17 @@ async function main() {
     obsolete: obsolete.slice(0, 500),
     notExtracted: notExtracted.slice(0, 500),
     properNounViolations: violations,
+    inlineSlotViolations: slotViolations,
+    inlineGroupMissing: inlineGroupMissing.sort((a, b) => (b.count ?? 0) - (a.count ?? 0) || a.text.localeCompare(b.text)),
     templates: templates.slice(0, 200),
     fragments: fragments.slice(0, 200),
   };
 
-  const out = option('--out') ?? join(root, 'reports', `coverage-${uiStrings.appVersion}.json`);
-  await mkdir(dirname(out), { recursive: true });
-  await writeFile(out, JSON.stringify(report, null, 1) + '\n');
+  const reportOut = out ?? join(root, 'reports', `coverage-${uiStrings.appVersion}.json`);
+  await mkdir(dirname(reportOut), { recursive: true });
+  await writeFile(reportOut, JSON.stringify(report, null, 1) + '\n');
 
   // 待译清单：可以直接交给翻译环节
-  const pendingOut = option('--pending-out');
   if (pendingOut) {
     await mkdir(dirname(pendingOut), { recursive: true });
     await writeFile(pendingOut, JSON.stringify({
@@ -383,16 +462,49 @@ async function main() {
     }, null, 1) + '\n');
   }
 
-  console.log(JSON.stringify({ report: out, pending: pendingOut ?? null, summary, gate: report.gate }, null, 1));
-
-  if (args.includes('--gate') && !report.gate.pass) {
+  const stdout = JSON.stringify({ report: reportOut, pending: pendingOut ?? null, summary, gate: report.gate }, null, 1) + '\n';
+  let exitCode = 0;
+  if (gate && !report.gate.pass) {
     /* 门禁失败时把原因写到 stderr，CI 日志里能直接看到是来源问题还是覆盖率问题。 */
-    for (const check of report.gate.checks.filter(check => !check.pass)) console.error(`[coverage-report] 门禁未通过：${check.name}（实际 ${check.actual}）${check.detail ? ' · ' + check.detail : ''}`);
-    process.exitCode = 2;
+    for (const check of report.gate.checks.filter(check => !check.pass)) {
+      stderrLines.push(`[coverage-report] 门禁未通过：${check.name}（实际 ${check.actual}）${check.detail ? ' · ' + check.detail : ''}`);
+    }
+    exitCode = 2;
   }
+  const stderr = stderrLines.length ? stderrLines.join('\n') + '\n' : '';
+  return { out: reportOut, pendingOut: pendingOut ?? null, summary, report, gate: report.gate, pass: report.gate.pass, exitCode, stdout, stderr };
+}
+
+export async function runCoverageReportCli(cliArgs = process.argv.slice(2)) {
+  const option = (name, fallback) => {
+    const i = cliArgs.indexOf(name);
+    if (i < 0) return fallback;
+    const val = cliArgs[i + 1];
+    if (val === undefined || val === '' || val.startsWith('--')) {
+      throw new Error(`参数 ${name} 缺少有效值`);
+    }
+    return val;
+  };
+  const noVendor = cliArgs.includes('--no-vendor') || process.env.GRAVITYBOX_NO_VENDOR === '1';
+  const result = await runCoverageReport({
+    version: option('--version'),
+    stringsPath: option('--strings'),
+    dictDir: option('--dict', join(root, 'dict')),
+    bundlePath: option('--bundle'),
+    expectSha256: option('--expect-bundle-sha256'),
+    noVendor,
+    skipAdvisoryScan: cliArgs.includes('--skip-advisory-scan'),
+    out: option('--out'),
+    pendingOut: option('--pending-out'),
+    gate: cliArgs.includes('--gate'),
+  });
+  if (result.stderr) process.stderr.write(result.stderr);
+  process.stdout.write(result.stdout);
+  if (result.exitCode !== 0) process.exitCode = result.exitCode;
+  return result;
 }
 
 const invokedDirectly = typeof process.argv[1] === 'string' && import.meta.url === pathToFileURL(process.argv[1]).href;
 if (invokedDirectly) {
-  main().catch(error => { console.error(`[coverage-report] ${error.stack ?? error.message}`); process.exitCode = 1; });
+  runCoverageReportCli().catch(error => { console.error(`[coverage-report] ${error.stack ?? error.message}`); process.exitCode = 1; });
 }
