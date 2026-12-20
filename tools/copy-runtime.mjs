@@ -10,7 +10,15 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 
 const ENGINE_MODULE_FILES = [
   'engine-protection-rules.js',
+  'engine-template-rules-core.js',
+  'engine-template-rules-legacy.js',
+  'engine-template-rules-recent.js',
   'engine-template-rules.js',
+  'engine-translation-core.js',
+  'engine-inline-groups.js',
+  'engine-ui-helpers.js',
+  'engine-audit-collect.js',
+  'engine-scheduler.js',
 ];
 
 const HUD_RUNTIME_FILES = [
@@ -21,10 +29,17 @@ const HUD_RUNTIME_FILES = [
   'hud-clock.js',
   'hud-templates.js',
   'hud-bootstrap.js',
+  'hud-styles-bar.js',
+  'hud-styles-popover.js',
   'hud-styles.js',
   'hud-popover.js',
+  'hud-instance-state.js',
+  'hud-instance-render.js',
+  'hud-instance-events.js',
   'hud-instance.js',
   'hud-dom-probe.js',
+  'hud-dom-activity-probe.js',
+  'hud-manager-observers.js',
   'hud-manager.js',
 ];
 
@@ -33,7 +48,7 @@ function stripEsmForClassicRuntime(code) {
   return code
     .replace(/^\s*import\s+[^;]*?from\s+['"][^'"]+['"];?\s*$/gm, '')
     .replace(/^\s*export\s+(?=(?:async\s+function|const|let|var|function|class)\s+)/gm, '')
-    .replace(/^\s*export\s*\{[^}]*\};?\s*$/gm, '');
+    .replace(/^\s*export\s*\{[^}]*\}(?:\s*from\s+['"][^'"]+['"])?;?\s*$/gm, '');
 }
 
 async function loadAndSyncHudI18n(rawHudI18nSource) {
@@ -96,10 +111,11 @@ export async function copyRuntime(distCoreDir = join(root, 'dist', 'core')) {
       return stripEsmForClassicRuntime(synced);
     }),
   );
-  const formatSource = stripEsmForClassicRuntime(
-    await readFile(join(distCoreDir, 'metric-format.js'), 'utf8'),
-  );
-  const engineBundle = `(function bootstrapGravityBoxEngineBundle() {\n'use strict';\n${engineModuleSources.join('\n')}\n${engineMainSource}\n})();\n${deepScanSource}`;
+  const [regexSafetySource, formatSource] = await Promise.all([
+    readFile(join(distCoreDir, 'regex-safety.js'), 'utf8').then(stripEsmForClassicRuntime),
+    readFile(join(distCoreDir, 'metric-format.js'), 'utf8').then(stripEsmForClassicRuntime),
+  ]);
+  const engineBundle = `(function bootstrapGravityBoxEngineBundle() {\n'use strict';\n${regexSafetySource}\n${engineModuleSources.join('\n')}\n${engineMainSource}\n})();\n${deepScanSource}`;
   const hudBundle = `(function bootstrapGravityBoxHud() {\n'use strict';\n${formatSource}\n${hudSources.join('\n')}\n})();`;
 
   // 语法闸门：两份合并产物必须均能作为经典脚本解析。

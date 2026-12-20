@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { lstat, readFile } from 'node:fs/promises';
 import { atomicJson, readOptionalJson } from './files.js';
+import { isOwnRepoFeedPath } from './repo-config.js';
 import { APP_VERSION } from './version.js';
 import {
   FEED_MODEL_KEYS,
@@ -398,18 +399,7 @@ function isOfficialPricingFeedUrl(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl);
     if (parsed.protocol !== 'https:' || parsed.username || parsed.password) return false;
-    const host = parsed.hostname.toLowerCase();
-    const pathname = parsed.pathname;
-    if (host === 'raw.githubusercontent.com') {
-      return pathname.startsWith('/Enzoo404/gravitybox/main/');
-    }
-    if (host === 'cdn.jsdelivr.net') {
-      return pathname.startsWith('/gh/Enzoo404/gravitybox@main/');
-    }
-    if (host === 'api.github.com') {
-      return pathname.startsWith('/repos/Enzoo404/gravitybox/contents/');
-    }
-    return false;
+    return isOwnRepoFeedPath(parsed.hostname, parsed.pathname);
   } catch {
     return false;
   }

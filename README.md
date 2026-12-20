@@ -31,7 +31,7 @@
 
 | 功能 | 说明 |
 | --- | --- |
-| **配额总览与等效估算** | Gemini / Claude / GPT 动态配额池与独立高阶模型条（支持 Antigravity `2.40.0`、`Gemini 4 Argon/Carbon/Neon`、`Claude 5.5` 等）、**官方额度估算**（基于剩余配额百分比 ÷ 本轮账本消费反推满额等效 USD / Token）、**配额历史曲线**(24 小时/7 天)、零打扰后台自动刷新策略 |
+| **配额总览与等效估算** | Gemini / Claude / GPT 动态配额池与独立高阶模型条（支持 Antigravity `2.42.0`、`Gemini Helium`、`Gemini 4 Argon/Carbon/Neon/Hydrogen`、`Claude 5.5` 等）、**官方额度估算**（基于剩余配额百分比 ÷ 本轮账本消费反推满额等效 USD / Token）、**配额历史曲线**(24 小时/7 天)、零打扰后台自动刷新策略 |
 | **按模型 / 思考档用量** | **今日 / 7 天 / 30 天 / 全部 / 自定义 ▾**（内置当前账号`本轮 5 小时`、`本轮一周`周期与`本周/本月/今年`预设及起止日期）、**按模型 \| 按思考档**切换（`Minimal`~`Max`/`Thinking`）、全账本加权 **`tok/s` 吐字速度**、输入/输出/缓存读写分解条 |
 | **账单与导出** | **费用环图**、平均单次 Token、月费用预测、请求明细弹窗（含单次 `tok/s`）、汇总/逐条 **JSON 与 CSV** 导出（遵守全局隐私脱敏且防公式注入） |
 | **会话库** | 本地会话数据库**只读浏览**(文件/大小/请求数/Token/最近活动),按 ID 搜索,逐请求明细与 **Markdown 导出**;指标脱敏,不含对话内容 |
@@ -97,10 +97,10 @@ npm run package:win  # 打包 NSIS 安装包到 release/
 ```
 Electron 壳(主进程 + 沙箱渲染层,contextIsolation 开启)
   ├── electron/   Backend 服务 + IPC 路由 + HUD 服务 + 通知/双语更新
-  ├── core/       同步自 upstream v1.3.2+ (commit b432ba9) 的 TypeScript 核心
+  ├── core/       独立维护的 TypeScript 核心（含 2.41+ chrome.i18n 官中叠层、Gemini Helium 及未来模型通用匹配）
   ├── windows/    原生 Win32 适配层(C# P/Invoke PEB/后代进程探测、凭据管理器、生命周期与回收站)
-  ├── runtime/    CDP 注入脚本(构建为隔离双运行时 engine.js + hud-runtime.js)
-  └── dict/       界面翻译词典(适配至 Antigravity 2.40.0，分层: 内置 → 远端热更新 → 增量 → 个人覆盖)
+  ├── runtime/    CDP 注入脚本(构建为隔离双运行时 engine.js + hud-runtime.js，含 2.42 汉化防闪烁)
+  └── dict/       界面翻译词典(适配至 Antigravity 2.42.0，分层: 内置 → 自有仓库远端热更新 → 增量 → 个人覆盖)
 ```
 
 上游对应关系:Swift/AppKit 壳 → Electron;UDS → Electron IPC;Rust/Swift Win32 helper → C# P/Invoke + PowerShell Bridge;`ps`/`lsof` → Toolhelp32/NtQueryInformationProcess/Get-NetTCPConnection;Keychain → Windows 凭据管理器;sqlite3 CLI → `node:sqlite`。
@@ -110,6 +110,15 @@ Electron 壳(主进程 + 沙箱渲染层,contextIsolation 开启)
 - 应用状态:`%APPDATA%\AntigravityBox\`(账号档案、用量账本、配额历史、运行时偏好、个人词典)
 - 缓存:`%LOCALAPPDATA%\AntigravityBox\`
 - 会话数据库:`~/.gemini/antigravity/conversations/*.db`(只读扫描,永不写入)
+
+## 🛠️ 本地独立维护（无需依赖上游同步）
+
+所有运行期远端源（词典订阅、定价基准、版本更新检查）均统一配置在 `core/repo-config.ts`，指向自有仓库 `kkgace/antigravity-box`。后续 Antigravity 发布新版本时，可直接在本地完成适配：
+
+1. **提取新版界面指纹与文案**：以 HUD 调试模式启动新版 Antigravity 后，运行 `npm run extract:ui` 生成 `ui-strings/<version>.json` 与 `assets/ui-extraction-manifest.json`，并在 `core/bundle.ts` 的 `SUPPORTED_BUNDLES` 登记新版本 SHA-256。
+2. **合并汉化与校验覆盖率**：运行 `npm run merge:l10n` 合并补译条目至 `dict/base.json`，运行 `npm run coverage:ui` 核查覆盖率。
+3. **更新模型目录与定价**：编辑 `assets/model-catalog.json` 后运行 `npm run sync:pricing` 自动生成 `assets/pricing-feed.json`（构建前可用 `npm run check:pricing` 校验一致性）。
+4. **构建与验证**：执行 `npm run build && npm run verify && npm test`。
 
 ## 🤝 参与贡献
 

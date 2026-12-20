@@ -1,4 +1,4 @@
-import { compactBarNumber, compactDecimal, compactNumber, compactPercent, compactRate, durationText } from '../dist/core/metric-format.js';
+import { compactBarNumber, compactDecimal, compactNumber, compactPercent, compactRate, durationText } from './hud-metric-format.js';
 
 /**
  * HUD 数值/Token/速率/时长格式化工具与默认空指标工厂。
@@ -6,6 +6,15 @@ import { compactBarNumber, compactDecimal, compactNumber, compactPercent, compac
 
 export function isRawNumber(value) {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+
+export function finiteNonNeg(value) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+export function finiteInt(value) {
+  return Math.floor(finiteNonNeg(value));
 }
 
 /**
@@ -100,10 +109,12 @@ export function formatConciseStageModelName(rawName) {
     .replace(/\s*[（(]\s*Orchestrator\s*[）)]$/i, '')
     .trim();
   if (!text) return '—';
-  const g4Match = text.match(/^Gemini\s+4\s+(.+)$/i);
-  if (g4Match) return g4Match[1];
+  const gNextMatch = text.match(/^Gemini\s+[4-9](?:\.\d+)?\s+(.+)$/i);
+  if (gNextMatch) return gNextMatch[1];
   const gVerMatch = text.match(/^Gemini\s+(\d+(?:\.\d+)?\s+.+)$/i);
   if (gVerMatch) return gVerMatch[1];
+  const gNamedMatch = text.match(/^Gemini\s+([A-Za-z].+)$/i);
+  if (gNamedMatch) return gNamedMatch[1];
   const claudeMatch = text.match(/^Claude\s+(.+)$/i);
   if (claudeMatch) return claudeMatch[1];
   const vendorMatch = text.match(/^(?:OpenAI|Anthropic|Google|Meta|xAI|Mistral)\s+(.+)$/i);

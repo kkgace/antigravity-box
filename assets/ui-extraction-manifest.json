@@ -1,5 +1,6 @@
 {
   "schema": 1,
+  "dictionaryBaseSha256": "cc6f16f1caca519da256104127a9d79902c3b2f9787b5a66bf756f2548d320e0",
   "note": "历史快照的结构和完整性基准；不能替代原始官方字节或历史AST重提取证据",
   "versions": {
     "2.23.0": {
@@ -133,7 +134,28 @@
       "snapshotSha256": "d6e22da3eaff6915cb984c84f0397e7a7649cdc83d7fdf4ce92920d057662f43",
       "extractor": "typescript-ast-v3",
       "trust": "explicit-byte-extraction",
-      "byteVerifiedAt": "2026-12-12T06:33:41.289Z"
+      "byteVerifiedAt": "2026-12-12T01:03:18.182Z"
+    },
+    "2.41.1": {
+      "bundleSha256": "2247c7df07f9863acd02d892f42d6f7510dca8bd547743c2d544a5f427185565",
+      "snapshotSha256": "5742affa6a53d1ceb0d771606d78ab6dd9f970ced4a2241b1ff274d055838c14",
+      "extractor": "i18n-catalog-v1",
+      "trust": "explicit-byte-extraction",
+      "byteVerifiedAt": "2026-12-15T07:00:08.624Z"
+    },
+    "2.41.2": {
+      "bundleSha256": "2247c7df07f9863acd02d892f42d6f7510dca8bd547743c2d544a5f427185565",
+      "snapshotSha256": "920f64414ea9ad06e5c243527d78eceaafe1e35f04e37a7ec007a9c2fd91b2a9",
+      "extractor": "i18n-catalog-v1",
+      "trust": "explicit-byte-extraction",
+      "byteVerifiedAt": "2026-12-17T03:37:34.892Z"
+    },
+    "2.42.0": {
+      "bundleSha256": "99440909c1456a2bfd01f9c5afd20f7df7e9cef1efe98c496e40aa7a5e3990d2",
+      "snapshotSha256": "89b8d8e7d0b2d1d6bd73a8f7cc52c2d04d7e8b761344944db0c94b92a8de2863",
+      "extractor": "i18n-catalog-v1",
+      "trust": "explicit-byte-extraction",
+      "byteVerifiedAt": "2026-12-18T02:31:04.916Z"
     }
   }
 }

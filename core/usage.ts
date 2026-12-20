@@ -270,7 +270,7 @@ export class UsageStatsManager {
     this.remotePricingCachePath = join(stateDir, 'remote_pricing.json');
     this.pricingSyncStatePath = join(stateDir, 'pricing-sync-status.json');
     const envRemotePricingUrl = process.env.GRAVITYBOX_PRICING_FEED_URL?.trim() || undefined;
-    this.remotePricingUrl = options?.remotePricingUrl ?? envRemotePricingUrl ?? 'https://raw.githubusercontent.com/Enzoo404/gravitybox/main/assets/pricing-feed.json';
+    this.remotePricingUrl = options?.remotePricingUrl ?? envRemotePricingUrl ?? DEFAULT_PRICING_FEED_URLS[0]!;
     this.customRemoteUrlConfigured = Boolean(options?.remotePricingUrl || envRemotePricingUrl);
     this.fallbackPricingUrls = options?.fallbackPricingUrls ?? DEFAULT_PRICING_FEED_URLS;
     this.autoRemotePricingSync = false;

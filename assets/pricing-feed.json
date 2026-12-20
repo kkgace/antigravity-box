@@ -1,13 +1,14 @@
 {
-  "version": "2026-12-01-r1",
+  "version": "2026-12-19-r2",
   "schema": 1,
-  "updatedAt": "2026-12-01T06:50:00Z",
-  "source": "https://raw.githubusercontent.com/Enzoo404/gravitybox/main/assets/pricing-feed.json",
+  "updatedAt": "2026-12-19T02:26:00Z",
+  "source": "https://raw.githubusercontent.com/kkgace/antigravity-box/main/assets/pricing-feed.json",
   "aliases": {
     "gemini-pro-orchestrator-g1-pro": "gemini-4-argon",
     "gemini-pro-orchestrator-argon": "gemini-4-argon",
     "gemini-pro-orchestrator-carbon": "gemini-4-carbon",
     "gemini-pro-orchestrator-neon": "gemini-4-neon",
+    "gemini-pro-orchestrator-helium": "gemini-helium",
     "gemini-pro-orchestrator": "gemini-4-argon",
     "orchestrator (argon)": "gemini-4-argon",
     "Orchestrator (Argon)": "gemini-4-argon",
@@ -15,6 +16,8 @@
     "Orchestrator (Carbon)": "gemini-4-carbon",
     "orchestrator (neon)": "gemini-4-neon",
     "Orchestrator (Neon)": "gemini-4-neon",
+    "orchestrator (helium)": "gemini-helium",
+    "Orchestrator (Helium)": "gemini-helium",
     "gemini-flash-worker-agy": "gemini-3.8-flash",
     "gemini-flash-worker": "gemini-3.8-flash",
     "Gemini Flash": "gemini-3.8-flash",
@@ -40,6 +43,22 @@
     "gemini-4-neon-tiered-xhigh": "gemini-4-neon",
     "gemini-4-neon-tiered-extra": "gemini-4-neon",
     "gemini-4-neon-tiered-extra-high": "gemini-4-neon",
+    "gemini-helium-tiered": "gemini-helium",
+    "gemini-helium-tiered-low": "gemini-helium",
+    "gemini-helium-tiered-medium": "gemini-helium",
+    "gemini-helium-tiered-high": "gemini-helium",
+    "gemini-helium-tiered-xhigh": "gemini-helium",
+    "gemini-helium-tiered-extra": "gemini-helium",
+    "gemini-helium-tiered-extra-high": "gemini-helium",
+    "gemini-4-helium": "gemini-helium",
+    "gemini-4-helium-tiered": "gemini-helium",
+    "gemini-4-helium-tiered-low": "gemini-helium",
+    "gemini-4-helium-tiered-medium": "gemini-helium",
+    "gemini-4-helium-tiered-high": "gemini-helium",
+    "gemini-4-helium-tiered-xhigh": "gemini-helium",
+    "gemini-4-helium-tiered-extra": "gemini-helium",
+    "gemini-4-helium-tiered-extra-high": "gemini-helium",
+    "MODEL_PLACEHOLDER_M556": "gemini-helium",
     "MODEL_PLACEHOLDER_M667": "gemini-4-carbon",
     "MODEL_PLACEHOLDER_M668": "gemini-4-argon",
     "MODEL_PLACEHOLDER_M669": "gemini-3.8-flash",
@@ -48,6 +67,7 @@
   "activeModels": [
     "gemini-4-neon",
     "gemini-4-carbon",
+    "gemini-helium",
     "gemini-4-hydrogen",
     "claude-opus-5-5",
     "claude-sonnet-5-5"
@@ -56,11 +76,13 @@
     "gemini-3.8-flash",
     "gemini-3.8-pro",
     "gemini-3.1-pro",
+    "gemini-3-pro",
     "gemini-2.5-pro",
     "gemini-2.5-flash",
     "gemini-4-argon",
     "gemini-4-carbon",
     "gemini-4-hydrogen",
+    "gemini-helium",
     "gemini-4-neon",
     "claude-opus-5-5",
     "claude-sonnet-5-5",
@@ -87,6 +109,10 @@
       "displayName": "Gemini 3.1 Pro",
       "capacityTokens": 200000
     },
+    "gemini-3-pro": {
+      "displayName": "Gemini 3 Pro",
+      "capacityTokens": 200000
+    },
     "gemini-2.5-pro": {
       "displayName": "Gemini 2.5 Pro",
       "capacityTokens": 200000
@@ -105,6 +131,10 @@
     },
     "gemini-4-hydrogen": {
       "displayName": "Gemini 4 Hydrogen",
+      "capacityTokens": 200000
+    },
+    "gemini-helium": {
+      "displayName": "Gemini Helium",
       "capacityTokens": 200000
     },
     "gemini-4-neon": {
@@ -241,6 +271,35 @@
           "verification": "confirmed",
           "platformEn": "Google Cloud Standard Global API",
           "conditionsEn": "Google Cloud official Gemini 3.1 Pro standard text benchmark (<=200k tokens)"
+        }
+      }
+    ],
+    "gemini-3-pro": [
+      {
+        "model": "gemini-3-pro",
+        "validFrom": null,
+        "validUntil": null,
+        "input": 2,
+        "output": 12,
+        "cached": 0.2,
+        "contextTiers": [
+          {
+            "thresholdTokens": 200000,
+            "input": 4,
+            "output": 18,
+            "cached": 0.4
+          }
+        ],
+        "provenance": {
+          "sourceUrl": "https://cloud.google.com/model-garden/pricing?hl=en",
+          "platform": "Google Cloud 标准 Global API",
+          "conditions": "Google Cloud 官方 Gemini 3 Pro 历史标准文本基准 (<=200k Tokens)",
+          "checkedAt": "2026-12-10",
+          "validFrom": null,
+          "validUntil": null,
+          "verification": "historical",
+          "platformEn": "Google Cloud Standard Global API",
+          "conditionsEn": "Google Cloud official Gemini 3 Pro historical standard text benchmark (<=200k tokens)"
         }
       }
     ],
@@ -405,6 +464,45 @@
           "verification": "confirmed",
           "platformEn": "Google Cloud Standard Global API",
           "conditionsEn": "Google Cloud official Gemini 4 Hydrogen standard Global API text benchmark (<=200k tokens; includes cache write $1.875)"
+        }
+      }
+    ],
+    "gemini-helium": [
+      {
+        "model": "gemini-helium",
+        "validFrom": null,
+        "validUntil": "2027-01-11T23:59:59Z",
+        "input": 1.5,
+        "output": 7.5,
+        "cached": 0.075,
+        "cacheWrite": 0,
+        "provenance": {
+          "sourceUrl": "https://cloud.google.com/model-garden/pricing?hl=en",
+          "platform": "Google Cloud 标准 Global API",
+          "conditions": "Google Cloud 官方 Gemini Helium 标准 Global API 文本基准（<=200k Tokens；缓存写入 $1.875 自 2027-01-12 起生效）",
+          "checkedAt": "2026-12-19",
+          "validUntil": "2027-01-11T23:59:59Z",
+          "verification": "confirmed",
+          "platformEn": "Google Cloud Standard Global API",
+          "conditionsEn": "Google Cloud official Gemini Helium standard Global API text benchmark (<=200k tokens; cache write $1.875 effective 2027-01-12)"
+        }
+      },
+      {
+        "model": "gemini-helium",
+        "validFrom": "2027-01-12T00:00:00Z",
+        "validUntil": null,
+        "input": 1.5,
+        "output": 7.5,
+        "cached": 0.075,
+        "cacheWrite": 1.875,
+        "provenance": {
+          "sourceUrl": "https://cloud.google.com/model-garden/pricing?hl=en",
+          "platform": "Google Cloud 标准 Global API",
+          "conditions": "Google Cloud 官方 Gemini Helium 标准 Global API 文本基准（<=200k Tokens；含缓存写入 $1.875）",
+          "checkedAt": "2026-12-19",
+          "verification": "confirmed",
+          "platformEn": "Google Cloud Standard Global API",
+          "conditionsEn": "Google Cloud official Gemini Helium standard Global API text benchmark (<=200k tokens; includes cache write $1.875)"
         }
       }
     ],

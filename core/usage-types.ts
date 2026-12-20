@@ -436,6 +436,7 @@ function resolveUnderlyingModelFromLabel(
     if (explicitAlias) return explicitAlias;
 
     const versionedRe = new RegExp(`^gemini-(\\d+(?:\\.\\d+)?)-${codename}$`, 'i');
+    const unversionedRe = new RegExp(`^gemini-${codename}$`, 'i');
     if (siblingModelIds) {
       for (const raw of siblingModelIds) {
         const cleaned = stripModelProviderPrefix(String(raw ?? ''))
@@ -444,11 +445,13 @@ function resolveUnderlyingModelFromLabel(
           .replace(ORCHESTRATOR_THINKING_SUFFIX_RE, '');
         const m = cleaned.match(versionedRe);
         if (m) return `gemini-${m[1]}-${codename}`;
+        if (unversionedRe.test(cleaned)) return `gemini-${codename}`;
       }
     }
     for (const known of getEffectiveModelAliasKeys()) {
       const m = known.match(versionedRe);
       if (m) return `gemini-${m[1]}-${codename}`;
+      if (unversionedRe.test(known)) return `gemini-${codename}`;
     }
   }
 
@@ -501,6 +504,7 @@ export function resolveDynamicOrchestratorModel(
   if (explicitAlias) return explicitAlias;
 
   const versionedRe = new RegExp(`^gemini-(\\d+(?:\\.\\d+)?)-${codename}$`, 'i');
+  const unversionedRe = new RegExp(`^gemini-${codename}$`, 'i');
   if (siblingModelIds) {
     for (const raw of siblingModelIds) {
       const cleaned = stripModelProviderPrefix(String(raw ?? ''))
@@ -509,11 +513,13 @@ export function resolveDynamicOrchestratorModel(
         .replace(ORCHESTRATOR_THINKING_SUFFIX_RE, '');
       const m = cleaned.match(versionedRe);
       if (m) return `gemini-${m[1]}-${codename}`;
+      if (unversionedRe.test(cleaned)) return `gemini-${codename}`;
     }
   }
   for (const known of getEffectiveModelAliasKeys()) {
     const m = known.match(versionedRe);
     if (m) return `gemini-${m[1]}-${codename}`;
+    if (unversionedRe.test(known)) return `gemini-${codename}`;
   }
   // Infer gemini-<highestMajor>-<codename> when the upstream ID itself explicitly starts with gemini-pro-orchestrator-
   if (idCodename) {

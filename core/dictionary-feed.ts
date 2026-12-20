@@ -13,6 +13,7 @@ import { atomicJson, sanitizeError } from './files.js';
 import { bt } from './i18n.js';
 import { isOwnedByCurrentUser, safeOpenFlagsNoFollow } from './platform/index.js';
 import { resolveOutboundFetch } from './proxy.js';
+import { buildOwnRepoFeedUrls, isOwnRepoFeedPath } from './repo-config.js';
 import { APP_VERSION } from './version.js';
 
 export const DICTIONARY_FEED_ALLOWED_HOSTS = new Set([
@@ -21,17 +22,9 @@ export const DICTIONARY_FEED_ALLOWED_HOSTS = new Set([
   'api.github.com',
 ]);
 
-export const DEFAULT_DICTIONARY_MANIFEST_URLS = [
-  'https://raw.githubusercontent.com/Enzoo404/gravitybox/main/assets/ui-extraction-manifest.json',
-  'https://cdn.jsdelivr.net/gh/Enzoo404/gravitybox@main/assets/ui-extraction-manifest.json',
-  'https://api.github.com/repos/Enzoo404/gravitybox/contents/assets/ui-extraction-manifest.json?ref=main',
-];
+export const DEFAULT_DICTIONARY_MANIFEST_URLS = buildOwnRepoFeedUrls('assets/ui-extraction-manifest.json');
 
-export const DEFAULT_DICTIONARY_BASE_URLS = [
-  'https://raw.githubusercontent.com/Enzoo404/gravitybox/main/dict/base.json',
-  'https://cdn.jsdelivr.net/gh/Enzoo404/gravitybox@main/dict/base.json',
-  'https://api.github.com/repos/Enzoo404/gravitybox/contents/dict/base.json?ref=main',
-];
+export const DEFAULT_DICTIONARY_BASE_URLS = buildOwnRepoFeedUrls('dict/base.json');
 
 const MAX_MANIFEST_BYTES = 512 * 1024;
 const MAX_DICTIONARY_BYTES = 2 * 1024 * 1024;
@@ -58,16 +51,7 @@ function isLoopbackHost(hostname: string): boolean {
 }
 
 function isAllowedOfficialRepoPath(hostname: string, pathname: string): boolean {
-  if (hostname === 'raw.githubusercontent.com') {
-    return pathname.startsWith('/Enzoo404/gravitybox/main/');
-  }
-  if (hostname === 'cdn.jsdelivr.net') {
-    return pathname.startsWith('/gh/Enzoo404/gravitybox@main/');
-  }
-  if (hostname === 'api.github.com') {
-    return pathname.startsWith('/repos/Enzoo404/gravitybox/contents/');
-  }
-  return false;
+  return isOwnRepoFeedPath(hostname, pathname);
 }
 
 export function assertAllowedDictionaryFeedUrl(

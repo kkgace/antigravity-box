@@ -2053,6 +2053,7 @@
     "statusNoData": "暂无数据",
     "dataUnavailableAria": "数据暂不可用",
     "remoteHostBadge": "SSH · {host}",
+    "remoteHostMasked": "SSH 环境 {index}",
     "remoteHostFallback": "SSH · 远程主机",
     "remoteObservedDur": "已观测 {dur}",
     "remoteUnbridgedNote": "远程 SSH 对话（暂未获取远端遥测），展示页面实时状态与本地计时",

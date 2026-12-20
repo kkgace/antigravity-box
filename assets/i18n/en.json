@@ -2053,6 +2053,7 @@
     "statusNoData": "No Data",
     "dataUnavailableAria": "Data unavailable",
     "remoteHostBadge": "SSH · {host}",
+    "remoteHostMasked": "SSH Host {index}",
     "remoteHostFallback": "SSH · Remote host",
     "remoteObservedDur": "Observed {dur}",
     "remoteUnbridgedNote": "Remote SSH conversation (telemetry unavailable); showing live page state and local timer",

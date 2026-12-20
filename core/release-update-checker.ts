@@ -2,9 +2,10 @@ import { bt } from './i18n.js';
 import { createProxyFetch } from './proxy.js';
 import { APP_VERSION } from './version.js';
 import { sanitizeErrorMessage } from './ipc/utils.js';
+import { OWN_LATEST_RELEASE_API_URL, OWN_RELEASES_PAGE_URL } from './repo-config.js';
 
-export const GITHUB_LATEST_RELEASE_URL = 'https://api.github.com/repos/Enzoo404/gravitybox/releases/latest';
-export const GITHUB_RELEASES_PAGE_URL = 'https://github.com/Enzoo404/gravitybox/releases';
+export const GITHUB_LATEST_RELEASE_URL = OWN_LATEST_RELEASE_API_URL;
+export const GITHUB_RELEASES_PAGE_URL = OWN_RELEASES_PAGE_URL;
 
 export interface ReleaseUpdateCheckResult {
   ok: boolean;

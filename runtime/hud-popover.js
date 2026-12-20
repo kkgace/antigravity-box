@@ -2,13 +2,14 @@
  * 向上展开 Popover 详情卡片全向防裁切与微指示三角圆角避障几何算法
  * 遵循 GRAVITYBOX-SPEC-HUD-001 第 3.5 节
  */
+import { ANTIGRAVITY_DOM_SELECTORS } from './hud-dom-selectors.js';
 
 /**
  * 解析当前聊天分栏在视口中的无遮挡水平可见边界 [left, right]：
  * 当右侧打开编辑器、Diff、Artifact、浏览器视图或 Overview 侧栏导致聊天区缩窄时，
  * 防止常驻 HUD 条与向上弹出卡片向右穿透分栏分隔线被右侧窗口（z-index: 10 或原生 WebContentsView）覆盖。
  * @param {HTMLElement | null | undefined} anchorEl
- * @param {Window | { innerWidth?: number } | null} [winOverride]
+ * @param {Window | { innerWidth?: number, innerHeight?: number, getComputedStyle?: typeof getComputedStyle } | null} [winOverride]
  * @returns {{ left: number, right: number, viewportWidth: number }}
  */
 export function resolveVisibleHorizontalBounds(anchorEl, winOverride = null) {
@@ -29,6 +30,7 @@ export function resolveVisibleHorizontalBounds(anchorEl, winOverride = null) {
   let lightAnchor = anchorEl;
   let rootGuard = 0;
   while (lightAnchor && typeof lightAnchor.getRootNode === 'function' && rootGuard++ < 6) {
+    /** @type {any} */
     const root = lightAnchor.getRootNode();
     if (root && root.host && root.host !== lightAnchor) {
       lightAnchor = root.host;
@@ -61,7 +63,7 @@ export function resolveVisibleHorizontalBounds(anchorEl, winOverride = null) {
     right = Math.min(right, pRight);
   };
 
-  const layoutSel = globalThis.__GRAVITYBOX_HUD_DOM_SELECTORS__?.ANTIGRAVITY_DOM_SELECTORS?.layout;
+  const layoutSel = ANTIGRAVITY_DOM_SELECTORS?.layout;
   const popoverPaneBoundary =
     layoutSel?.popoverPaneBoundary ||
     '[data-testid="conversation-view"], [data-media-drop-scope="subpane"], [data-testid="subagent-tab-conversation"], [data-testid="subagent-tab-content"], [data-testid="side-question-tab-conversation"], [data-testid="side-question-tab-content"]';

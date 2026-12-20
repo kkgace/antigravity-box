@@ -13,6 +13,11 @@ export function isHudRouteAllowedNow(boot) {
 }
 
 export function resolveHudBootContext() {
+  try {
+    if (typeof window !== 'undefined' && window.self !== window.top) return { allowed: false };
+  } catch {
+    return { allowed: false };
+  }
   const hudBoot = globalThis.__GRAVITYBOX_HUD_BOOT__;
   const engineBoot = globalThis.__GRAVITYBOX_BOOT__;
 
@@ -97,6 +102,8 @@ export function createHudStandaloneGuards(hudApi, initialBoot) {
     } catch {}
   }
 
+  const onRouteEvent = () => checkRoute(false);
+
   function start() {
     if (active) {
       checkRoute(true);
@@ -104,15 +111,19 @@ export function createHudStandaloneGuards(hudApi, initialBoot) {
     }
     active = true;
     try {
+      globalThis.__GRAVITYBOX_OBS_FOCUS_DISPOSE__?.();
       if (typeof window !== 'undefined') {
         window.addEventListener('focus', reportWindowFocus, true);
-        window.addEventListener('popstate', checkRoute);
-        window.addEventListener('hashchange', checkRoute);
+        window.addEventListener('popstate', onRouteEvent);
+        window.addEventListener('hashchange', onRouteEvent);
       }
       if (typeof document !== 'undefined') {
         document.addEventListener('visibilitychange', handleVisibilityFocus, true);
       }
-      routeTimer = setInterval(() => checkRoute(false), 500);
+      routeTimer = setInterval(() => {
+        if (typeof document !== 'undefined' && document.hidden) return;
+        checkRoute(false);
+      }, 1500);
       if (typeof routeTimer?.unref === 'function') routeTimer.unref();
     } catch {}
     checkRoute(true);
@@ -128,8 +139,8 @@ export function createHudStandaloneGuards(hudApi, initialBoot) {
     try {
       if (typeof window !== 'undefined') {
         window.removeEventListener('focus', reportWindowFocus, true);
-        window.removeEventListener('popstate', checkRoute);
-        window.removeEventListener('hashchange', checkRoute);
+        window.removeEventListener('popstate', onRouteEvent);
+        window.removeEventListener('hashchange', onRouteEvent);
       }
       if (typeof document !== 'undefined') {
         document.removeEventListener('visibilitychange', handleVisibilityFocus, true);

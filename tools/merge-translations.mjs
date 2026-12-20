@@ -23,10 +23,11 @@
  *   { "appVersion": "2.23.0", "entries": [ { "key": "Zoom in", "zh": "放大" }, ... ] }
  * 也接受简化的 `{ "Zoom in": "放大" }` 映射。
  */
+import { createHash } from 'node:crypto';
 import { readFile, mkdir } from 'node:fs/promises';
-import { join, dirname, basename } from 'node:path';
+import { join, dirname, basename, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { SUPPORTED_BUNDLES, normalizeText as normalize } from '../dist/core/bundle.js';
+import { normalizeText as normalize } from '../dist/core/bundle.js';
 import { validateEntries } from '../dist/core/dictionary.js';
 import { atomicJson } from '../dist/core/files.js';
 import { preservedIdentifier, PROPER_NOUNS, GLOSSARY_RULES } from '../dist/core/coverage.js';
@@ -95,10 +96,10 @@ function validateWithRuntime(items, existing = {}) {
       continue;
     }
 
-    // 若原文包含英文单词且译文不含 CJK，检查是否是纯标识符/代码
+    // 若原文包含英文单词且译文不含 CJK，检查是否是纯标识符/代码或已登记的保留专名
     const hasWord = /[a-zA-Z]{2,}/.test(key);
     if (hasWord && !hasCJK(zh)) {
-      const isIdentifierOrCode = /^[\w\-./\\]+$/.test(key) || /^(Alt|Ctrl|Cmd|Shift)\+/i.test(key);
+      const isIdentifierOrCode = /^[\w\-./\\]+$/.test(key) || /^(Alt|Ctrl|Cmd|Shift)\+/i.test(key) || preservedIdentifier(key);
       if (!isIdentifierOrCode) {
         reject(key, '译文缺少中文字符');
         continue;
@@ -110,7 +111,6 @@ function validateWithRuntime(items, existing = {}) {
 
   return { accepted, rejected };
 }
-
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const args = process.argv.slice(2);
@@ -151,6 +151,29 @@ export function validateTranslations(items, existing, { allowOverride = false } 
     accepted.push({ key: row.key, zh: normalize(row.zh) });
   }
   return { accepted, rejected };
+}
+
+/**
+ * 同步更新 `assets/ui-extraction-manifest.json` 中的 `dictionaryBaseSha256`，
+ * 避免 `dict/base.json` 写入新译文后与清单摘要脱节。
+ */
+export async function syncManifestDictionaryBaseSha256(
+  basePath = join(root, 'dict', 'base.json'),
+  manifestPath = join(root, 'assets', 'ui-extraction-manifest.json'),
+) {
+  let manifestRaw;
+  try {
+    manifestRaw = await readFile(manifestPath, 'utf8');
+  } catch (error) {
+    if (error?.code === 'ENOENT') return null;
+    throw error;
+  }
+  const manifest = JSON.parse(manifestRaw);
+  const sha256 = createHash('sha256').update(await readFile(basePath)).digest('hex');
+  if (manifest.dictionaryBaseSha256 === sha256) return sha256;
+  manifest.dictionaryBaseSha256 = sha256;
+  await atomicJson(manifestPath, manifest);
+  return sha256;
 }
 
 async function main() {
@@ -205,7 +228,18 @@ async function main() {
   await mkdir(dirname(out), { recursive: true });
   validateEntries(sorted);
   await atomicJson(out, sorted);
-  console.log(JSON.stringify({ wrote: out, added: accepted.length, totalInLayer: Object.keys(sorted).length }));
+  const syncedManifestSha =
+    resolve(out) === resolve(root, 'dict', 'base.json')
+      ? await syncManifestDictionaryBaseSha256(out, join(root, 'assets', 'ui-extraction-manifest.json'))
+      : null;
+  console.log(
+    JSON.stringify({
+      wrote: out,
+      added: accepted.length,
+      totalInLayer: Object.keys(sorted).length,
+      ...(syncedManifestSha ? { dictionaryBaseSha256: syncedManifestSha } : {}),
+    }),
+  );
 }
 
 const invokedDirectly = typeof process.argv[1] === 'string' && import.meta.url === pathToFileURL(process.argv[1]).href;

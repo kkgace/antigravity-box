@@ -1,6 +1,6 @@
 {
   "name": "antigravitybox",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "private": true,
   "type": "module",
   "description": "AntigravityBox: Windows companion workbench for Google Antigravity · Antigravity Windows 工作台 (port of Enzoo404/gravitybox, MIT)",
@@ -22,6 +22,11 @@
     "e2e:hud": "node tools/e2e-hud.mjs",
     "e2e:m3": "node tools/e2e-m3.mjs",
     "accept": "node tools/acceptance.mjs",
+    "sync:pricing": "node tools/sync-pricing-feed.mjs --write",
+    "check:pricing": "node tools/sync-pricing-feed.mjs",
+    "extract:ui": "node tools/extract-ui-strings.mjs",
+    "merge:l10n": "node tools/merge-translations.mjs",
+    "coverage:ui": "node tools/coverage-report.mjs",
     "package:win": "npm run accept && electron-builder --win nsis"
   },
   "build": {
