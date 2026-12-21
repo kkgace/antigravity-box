@@ -749,6 +749,7 @@ export class Backend {
       updateRepo?: string;
       themeMode?: string;
       notificationsEnabled?: boolean;
+      dailyBudgetUsd?: number;
       hotkeyEnabled?: boolean;
     }>(join(this.stateDir, 'runtime-preferences.json'), 'runtime-preferences.json');
     const autoSwitch = await this.accountsManager.getAutoSwitchConfig().catch(() => null);
@@ -774,6 +775,9 @@ export class Backend {
       updateRepo: typeof configured?.updateRepo === 'string' && configured.updateRepo.trim() ? configured.updateRepo : 'kkgace/antigravity-box',
       themeMode: configured?.themeMode === 'light' || configured?.themeMode === 'dark' ? configured.themeMode : 'system',
       notificationsEnabled: configured?.notificationsEnabled !== false,
+      dailyBudgetUsd: Number.isFinite(configured?.dailyBudgetUsd) && Number(configured?.dailyBudgetUsd) > 0
+        ? Math.round(Number(configured?.dailyBudgetUsd) * 100) / 100
+        : 0,
       hotkeyEnabled: configured?.hotkeyEnabled !== false,
       autoSwitch,
       autoRemotePricingSync: pricePrefs?.enabled === true,
@@ -792,6 +796,7 @@ export class Backend {
     'updateRepo',
     'themeMode',
     'notificationsEnabled',
+    'dailyBudgetUsd',
     'hotkeyEnabled',
   ] as const;
 

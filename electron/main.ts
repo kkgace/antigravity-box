@@ -12,7 +12,7 @@ import { Backend } from './backend.js';
 import { createRouter } from './ipc-router.js';
 import { HudService } from './hud.js';
 import { autoCheckIfDue } from './update.js';
-import { checkQuotaThresholdNotification, notifyUpdateAvailable, type NotifyDeps } from './notifications.js';
+import { checkQuotaThresholdNotification, checkDailyBudgetNotification, notifyUpdateAvailable, type NotifyDeps } from './notifications.js';
 import { defaultGeminiDir, stateDir } from '../windows/paths.js';
 import { isApplicationRunning } from '../core/discovery.js';
 import { launchWithDebugPort } from '../windows/lifecycle.js';
@@ -37,6 +37,7 @@ if (!gotLock) {
   let updateTimer: ReturnType<typeof setInterval> | null = null;
   let notifyTimer: ReturnType<typeof setInterval> | null = null;
   let notifyEnabled = true;
+  let dailyBudgetUsd = 0;
   let privacyMaskEnabled = false;
 
   const notifyDeps: NotifyDeps = {
@@ -65,6 +66,44 @@ if (!gotLock) {
     const next = !privacyMaskEnabled;
     broadcastPrivacyMask(next);
     void backend?.savePreferences({ privacyMaskEnabled: next }).catch(() => {});
+    void refreshTrayTooltip();
+  }
+
+  /** 将当前主配额余量与今日消费同步到系统托盘悬停提示（隐私模式下自动隐藏敏感数字）。 */
+  async function refreshTrayTooltip() {
+    if (!tray || !backend) return;
+    if (privacyMaskEnabled) {
+      tray.setToolTip('AntigravityBox · 隐私保护中');
+      return;
+    }
+    try {
+      const [acctRes, usageRes] = await Promise.all([
+        backend.accountList({ forceLive: false }).catch(() => null),
+        backend.usageSummary({ period: 'today' }).catch(() => null) as Promise<Record<string, any> | null>,
+      ]);
+      const accounts = Array.isArray((acctRes as any)?.accounts) ? (acctRes as any).accounts : [];
+      const active = accounts.find((a: any) => a.id === (acctRes as any)?.activeId) ?? accounts[0];
+      const parts: string[] = ['AntigravityBox'];
+      const groups = Array.isArray(active?.quotaGroups) ? active.quotaGroups : [];
+      const firstWin = groups[0]?.windows?.find((w: any) => w.period === '5h') ?? groups[0]?.windows?.[0];
+      if (firstWin && typeof firstWin.remaining === 'number' && Number.isFinite(firstWin.remaining)) {
+        const pct = Math.round(firstWin.remaining * 100);
+        const label = groups[0]?.displayName || '配额';
+        parts.push(`${label} ${firstWin.period === '5h' ? '5h' : '周'} ${pct}%`);
+      }
+      const todayUsd = Number(
+        usageRes?.periods?.today?.summary?.totals?.estimated_usd
+        ?? usageRes?.selected?.summary?.totals?.estimated_usd
+        ?? usageRes?.totals?.estimated_usd
+        ?? NaN,
+      );
+      if (Number.isFinite(todayUsd)) {
+        parts.push(`今日 $${todayUsd.toFixed(2)}`);
+      }
+      tray.setToolTip(parts.join(' · '));
+    } catch {
+      tray.setToolTip('AntigravityBox');
+    }
   }
 
   function createMainWindow(): BrowserWindow {
@@ -175,6 +214,7 @@ if (!gotLock) {
       quotaTimer = setInterval(() => {
         void backend?.accountsManager.refreshAllQuotas()
           .then(() => backend?.recordQuotaSnapshot().catch(() => {}))
+          .then(() => refreshTrayTooltip())
           .catch(() => {});
       }, minutes * 60_000);
     }
@@ -217,12 +257,20 @@ if (!gotLock) {
     try { globalShortcut.register('Control+Shift+M', () => togglePrivacyMask()); } catch { /* 快捷键冲突时忽略 */ }
 
     notifyEnabled = cfg.notificationsEnabled !== false;
+    dailyBudgetUsd = Number(cfg.dailyBudgetUsd ?? 0) || 0;
     if (notifyTimer) { clearInterval(notifyTimer); notifyTimer = null; }
-    if (notifyEnabled && backend) {
+    if (backend) {
       notifyTimer = setInterval(() => {
-        void checkQuotaThresholdNotification(backend!, notifyDeps).catch(() => {});
+        if (notifyEnabled) {
+          void checkQuotaThresholdNotification(backend!, notifyDeps).catch(() => {});
+          if (dailyBudgetUsd > 0) {
+            void checkDailyBudgetNotification(backend!, notifyDeps, dailyBudgetUsd).catch(() => {});
+          }
+        }
+        void refreshTrayTooltip();
       }, 60_000);
     }
+    void refreshTrayTooltip();
   }
 
   app.on('second-instance', () => {

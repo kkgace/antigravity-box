@@ -249,6 +249,37 @@ export function hudInstanceApplyMetricsToDom(inst, metrics) {
     meterFillEl.setAttribute('fill', strokeColor);
   }
 
+  // 上下文高水位预警（>=70% 温和提醒，>=85% 强预警，提示适时新开会话保持缓存命中）
+  const ctxLevel = !hasContextUsage
+    ? 'normal'
+    : ratioClamped >= 0.85
+    ? 'danger'
+    : ratioClamped >= 0.7
+    ? 'warn'
+    : 'normal';
+  if (ctxCapsule) {
+    ctxCapsule.classList?.toggle('is-ctx-warn', ctxLevel === 'warn');
+    ctxCapsule.classList?.toggle('is-ctx-danger', ctxLevel === 'danger');
+    ctxCapsule.setAttribute('data-context-level', ctxLevel);
+    if (ctxLevel === 'danger') {
+      ctxCapsule.setAttribute(
+        'title',
+        isZh
+          ? `上下文已用 ${pctText}，接近上限，建议新开会话以避免压缩与缓存命中下降`
+          : `Context at ${pctText} — near limit; consider starting a new conversation`
+      );
+    } else if (ctxLevel === 'warn') {
+      ctxCapsule.setAttribute(
+        'title',
+        isZh
+          ? `上下文已用 ${pctText}，水位偏高，建议适时新开会话以保持缓存命中率`
+          : `Context at ${pctText} — high usage; consider a new conversation soon`
+      );
+    } else {
+      ctxCapsule.removeAttribute('title');
+    }
+  }
+
   // 4. 更新 Popover 1 (会话统计 - 采用紧凑数字表示法)
   setTxt('#pop-session-title', inst.t('popSessionTitle'));
   const rawPopSessionBadge =

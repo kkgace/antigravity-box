@@ -355,6 +355,17 @@ export const HUD_STYLES_BAR_CSS = `
   min-width: 0;
   justify-content: flex-start;
   padding: 0 7px;
+  transition: border-color 0.2s ease, background-color 0.2s ease;
+}
+
+.capsule-context.is-ctx-warn {
+  border-color: rgba(245, 158, 11, 0.58) !important;
+  background: rgba(245, 158, 11, 0.14) !important;
+}
+
+.capsule-context.is-ctx-danger {
+  border-color: rgba(239, 68, 68, 0.72) !important;
+  background: rgba(239, 68, 68, 0.18) !important;
 }
 
 .capsule-session {

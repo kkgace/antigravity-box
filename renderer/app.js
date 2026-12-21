@@ -18,6 +18,9 @@ import {
 } from './common.js';
 import { usageEventsCsv, projectMonthlyCost } from '../core/csv.js';
 import { t, setLanguage } from './i18n.js';
+import { renderConversationsPage } from './pages/conversations.js';
+import { renderStoragePage } from './pages/storage.js';
+import { renderAboutPage } from './pages/about.js';
 
 const state = {
   status: null,
@@ -33,6 +36,7 @@ const state = {
   quotaCollapsed: false,
   quotaHistoryRange: 24,
   convQuery: '',
+  convSort: 'recent',
 };
 
 const el = id => document.getElementById(id);
@@ -301,6 +305,17 @@ async function renderOverview() {
     ? (hud?.localizationState === 'native_upstream' ? 'teal' : hud?.localizationState === 'paused' ? 'blue' : 'good')
     : needsRelaunch ? 'warn' : 'muted';
   const partialPricing = (today?.byModel ?? []).some(m => m.partiallyPriced || m.priced === false);
+  const burn = email ? history?.burnRates?.[email] : null;
+  const burnBadges = [];
+  if (burn?.fiveHour && burn.fiveHour.pctPerHour > 0) {
+    const eta = burn.fiveHour.hoursToExhaust !== null ? ` · ${t('预计')} ${burn.fiveHour.hoursToExhaust}h ${t('耗尽')}` : '';
+    const cls = burn.fiveHour.status === 'critical' || burn.fiveHour.status === 'fast' ? 'free' : 'pro';
+    burnBadges.push(`<span class="badge ${cls}">5h ${t('消耗速率')} ${burn.fiveHour.pctPerHour}%/h${eta}</span>`);
+  }
+  if (burn?.weekly && burn.weekly.pctPerHour > 0) {
+    const eta = burn.weekly.hoursToExhaust !== null ? ` · ${t('预计')} ${burn.weekly.hoursToExhaust}h ${t('耗尽')}` : '';
+    burnBadges.push(`<span class="badge pro">${t('周')} ${t('消耗速率')} ${burn.weekly.pctPerHour}%/h${eta}</span>`);
+  }
 
   root.innerHTML = `
     <h1>${t('总览')}</h1>
@@ -344,6 +359,7 @@ async function renderOverview() {
           <button data-qh="168" class="${state.quotaHistoryRange === 168 ? 'active' : ''}">${t('7 天')}</button>
         </div>
       </div>
+      ${burnBadges.length ? `<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px;">${burnBadges.join('')}</div>` : ''}
       <div id="ov-quota-history">${quotaHistoryChart(history, email)}</div>
     </div>
     ${remoteSessions.length ? `
@@ -921,151 +937,10 @@ function trendBars(trends) {
   }).join('');
 }
 
-/* ---------------- Conversations (会话库, 只读) ---------------- */
+/* ---------------- Conversations (会话库, 模块化至 pages/conversations.js) ---------------- */
 
-const convDetail = { open: false, file: '', rows: [], loading: false };
-
-async function renderConversations() {
-  const root = el('page-conversations');
-  root.innerHTML = `
-    <h1>${t('会话库')}</h1>
-    <p class="page-sub">${t('本地会话数据库只读浏览 · 指标脱敏,不含对话内容')}</p>
-    <div class="card">
-      <div style="display:flex;gap:10px;">
-        <input type="text" id="conv-query" placeholder="${t('按会话 ID 搜索…')}" value="${escapeHtml(state.convQuery)}" style="width:280px" />
-        <button class="btn small" id="conv-search">${t('搜索')}</button>
-        <div style="flex:1"></div>
-        <button class="btn small" id="conv-reload">${t('重新加载')}</button>
-      </div>
-      <div id="conv-list" style="margin-top:12px;"></div>
-    </div>`;
-  el('conv-search').onclick = () => runWithSpinner('conv-search', async () => {
-    state.convQuery = el('conv-query').value.trim();
-    await renderConversationList();
-  });
-  el('conv-query').addEventListener('keydown', e => { if (e.key === 'Enter') el('conv-search').click(); });
-  el('conv-reload').onclick = () => runWithSpinner('conv-reload', renderConversationList);
-  await renderConversationList();
-}
-
-async function renderConversationList() {
-  const res = await invoke('conversations_list');
-  const all = Array.isArray(res.conversations) ? res.conversations : [];
-  const q = state.convQuery.toLowerCase();
-  const list = q ? all.filter(c => String(c.file).toLowerCase().includes(q)) : all;
-  const box = el('conv-list');
-  if (!list.length) {
-    box.innerHTML = `<div class="empty">${all.length ? t('没有匹配的会话') : t('未发现会话数据库 — Antigravity 首次对话后会生成')}</div>`;
-    return;
-  }
-  box.innerHTML = `<table><thead><tr><th>${t('会话')}</th><th>${t('大小')}</th><th>${t('请求数')}</th><th>${t('Token')}</th><th>${t('模型')}</th><th>${t('最近活动')}</th><th></th></tr></thead><tbody>
-    ${list.slice(0, 200).map(c => `<tr>
-      <td class="mono" title="${escapeHtml(c.file)}">${escapeHtml(String(c.file).replace(/\.db$/, '').slice(0, 13))}…</td>
-      <td>${fmtBytes(c.sizeBytes)}</td>
-      <td>${fmtTokens(c.requests)}</td>
-      <td>${fmtTokens(c.tokens)}</td>
-      <td>${fmtTokens(c.models)}</td>
-      <td>${c.lastTs ? fmtTime(c.lastTs) : (c.mtimeMs ? fmtTime(Math.floor(c.mtimeMs / 1000)) : '—')}</td>
-      <td><button class="btn small conv-open" data-file="${escapeHtml(c.file)}">${t('明细…')}</button></td>
-    </tr>`).join('')}
-  </tbody></table>
-  ${list.length > 200 ? `<div class="empty">${t('仅显示最近')} 200 ${t('个会话')}</div>` : ''}`;
-  for (const btn of box.querySelectorAll('.conv-open')) {
-    btn.onclick = () => runWithSpinner(null, () => openConversationDetail(btn.dataset.file));
-  }
-}
-
-function conversationMarkdown(file, events) {
-  const total = events.reduce((n, e) => n + (e.total_tokens ?? 0), 0);
-  const cost = events.reduce((n, e) => n + (e.estimated_usd ?? 0), 0);
-  const head = [
-    `# ${t('会话')} ${file}`,
-    '',
-    `- ${t('导出时间')}:${new Date().toLocaleString()}`,
-    `- ${t('请求数')}:${events.length}`,
-    `- ${t('Token 合计')}:${total}`,
-    `- ${t('费用估算')}:${'$' + cost.toFixed(4)}`,
-    '',
-    `| ${t('时间')} | ${t('模型')} | ${t('输入')} | ${t('缓存读取')} | ${t('缓存写入')} | ${t('输出')} | ${t('总计')} | ${t('费用USD')} |`,
-    '| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |',
-  ];
-  const body = events.map(e => [
-    e.timestamp_seconds ? new Date(e.timestamp_seconds * 1000).toLocaleString() : '—',
-    String(e.model ?? ''),
-    String(e.input_tokens ?? 0),
-    String(e.cached_tokens ?? 0),
-    String(e.cache_write_tokens ?? 0),
-    String(e.output_tokens ?? 0),
-    String(e.total_tokens ?? 0),
-    (e.estimated_usd ?? 0).toFixed(4),
-  ].map(cell => cell.replace(/\|/g, '\\|').replace(/\n/g, ' ')).join(' | '));
-  return head.join('\n') + '\n' + body.map(l => `| ${l} |`).join('\n') + '\n';
-}
-
-function ensureConvModal() {
-  if (el('conv-mask')) return;
-  const mask = document.createElement('div');
-  mask.id = 'conv-mask';
-  mask.className = 'modal-mask';
-  mask.innerHTML = `
-    <div class="modal" role="dialog" aria-modal="true">
-      <div class="modal-head">
-        <h2 id="conv-title"></h2>
-        <div class="modal-tools">
-          <button class="btn small" id="conv-export">${t('导出 Markdown')}</button>
-          <button class="btn small" id="conv-close">${t('关闭')}</button>
-        </div>
-      </div>
-      <div class="modal-body" id="conv-body"></div>
-    </div>`;
-  document.body.appendChild(mask);
-  mask.addEventListener('click', e => { if (e.target === mask) closeConvModal(); });
-  el('conv-close').onclick = () => closeConvModal();
-  el('conv-export').onclick = async () => {
-    const r = await window.agbox.exportJson(
-      `antigravitybox-conversation-${convDetail.file.replace(/\.db$/, '')}.md`,
-      conversationMarkdown(convDetail.file, convDetail.rows),
-      { name: 'Markdown', extensions: ['md'] },
-    );
-    if (r && r.ok && !r.canceled) flashExport();
-  };
-}
-
-function closeConvModal() {
-  convDetail.open = false;
-  el('conv-mask')?.remove();
-}
-
-async function openConversationDetail(file) {
-  ensureConvModal();
-  convDetail.open = true;
-  convDetail.file = file;
-  convDetail.rows = [];
-  el('conv-title').textContent = `${t('会话明细')} — ${file.replace(/\.db$/, '')}`;
-  el('conv-body').innerHTML = `<div class="loading">…</div>`;
-  try {
-    const res = await invoke('conversations_events', { file });
-    convDetail.rows = res.events ?? [];
-  } catch (error) {
-    el('conv-body').innerHTML = `<div class="error-box">${escapeHtml(error.message)}</div>`;
-    return;
-  }
-  if (!convDetail.rows.length) {
-    el('conv-body').innerHTML = `<div class="empty">${t('账本中暂无该会话的请求记录(账本不可用或会话早于账本建立)')}</div>`;
-    return;
-  }
-  el('conv-body').innerHTML = `<table><thead><tr><th>${t('时间')}</th><th>${t('模型')}</th><th>${t('输入')}</th><th>${t('缓存读取')}</th><th>${t('缓存写入')}</th><th>${t('输出')}</th><th>${t('总计')}</th><th>${t('费用')}</th></tr></thead><tbody>
-    ${convDetail.rows.map(r => `<tr>
-      <td>${fmtTime(r.timestamp_seconds)}</td>
-      <td class="mono">${escapeHtml(r.model)}</td>
-      <td>${fmtTokens(r.input_tokens)}</td>
-      <td>${fmtTokens(r.cached_tokens)}</td>
-      <td>${fmtTokens(r.cache_write_tokens ?? 0)}</td>
-      <td>${fmtTokens(r.output_tokens)}</td>
-      <td>${fmtTokens(r.total_tokens)}</td>
-      <td>${r.priced === false ? `<span class="badge free">${langIsEn() ? 'Unpriced' : '未计价'}</span>` : fmtUsd(r.estimated_usd)}</td>
-    </tr>`).join('')}
-  </tbody></table>`;
+function renderConversations() {
+  return renderConversationsPage({ state, el, langIsEn, runWithSpinner, flashExport });
 }
 
 /* ---------------- Accounts & 统一账号管理弹窗 ---------------- */
@@ -1398,105 +1273,10 @@ async function refreshRecommend() {
   state.recommend = await invoke('auto_switch_recommend').catch(() => null);
 }
 
-/* ---------------- Storage ---------------- */
+/* ---------------- Storage (模块化至 pages/storage.js) ---------------- */
 
-async function renderStorage() {
-  const root = el('page-storage');
-  root.innerHTML = `
-    <h1>${t('存储')}</h1>
-    <p class="page-sub">${t('可撤回的无损清理 · 快照 + 回收仓,绝不直接抹除')}</p>
-    <div class="card">
-      <div style="display:flex;gap:10px;">
-        <button class="btn primary" id="st-scan">${t('重新扫描')}</button>
-        <button class="btn" id="st-history">${t('清理历史')}</button>
-      </div>
-      <div id="st-result" style="margin-top:14px;"></div>
-    </div>`;
-  el('st-scan').onclick = () => runWithSpinner('st-scan', renderStorageScan);
-  el('st-history').onclick = () => runWithSpinner('st-history', renderStorageHistory);
-  await renderStorageScan();
-}
-
-function stSnapshotBadge(s) {
-  if (s.restoredAt) return `<span class="badge free">${t('已恢复')}</span>`;
-  if (s.interrupted) return `<span class="badge free">${t('中断待处理')}</span>`;
-  return s.restorable ? `<span class="badge pro">${t('可恢复')}</span>` : `<span class="badge free">${t('不可恢复')}</span>`;
-}
-
-function stSnapshotTable(snapshots) {
-  if (!snapshots.length) return `<div class="empty">${t('暂无清理快照')}</div>`;
-  return `<table><thead><tr><th>${t('快照')}</th><th>${t('时间')}</th><th>${t('大小')}</th><th>${t('文件')}</th><th>${t('状态')}</th><th></th></tr></thead><tbody>
-    ${snapshots.map(s => `<tr>
-      <td>${escapeHtml(s.id)}</td>
-      <td>${fmtTime(s.at ?? s.timestamp)}</td>
-      <td>${fmtBytes(s.totalBytes)}</td>
-      <td>${fmtTokens(s.fileCount)}</td>
-      <td>${stSnapshotBadge(s)}</td>
-      <td>${s.restorable ? `<button class="btn small st-restore" data-id="${escapeHtml(s.id)}">${t('恢复')}</button>` : ''}</td>
-    </tr>`).join('')}
-  </tbody></table>`;
-}
-
-async function renderStorageHistory() {
-  const { history } = await invoke('maintenance_history');
-  el('st-result').innerHTML = `<h2 style="margin-top:6px;">${t('清理快照')}</h2>${stSnapshotTable(Array.isArray(history) ? history : [])}`;
-}
-
-async function renderStorageScan() {
-  const root = el('page-storage');
-  const scan = await invoke('maintenance_scan');
-  const entries = Array.isArray(scan.entries) ? scan.entries : [];
-  const snapshots = Array.isArray(scan.snapshots) ? scan.snapshots : [];
-  const rc = scan.buckets?.runtimeCache ?? {};
-  const hl = scan.buckets?.historyLogs ?? {};
-  const canPick = e => e.clearable !== false && e.bytes > 0;
-  el('st-result').innerHTML = `
-    ${scan.running ? `<div class="error-box">${t('Antigravity 正在运行 — 清理与恢复会被安全拒绝;请先退出 Antigravity 再操作。')}</div>` : ''}
-    ${scan.runningUnknown ? `<div class="error-box">${langIsEn() ? 'Process check indeterminate — writes paused as a safety precaution.' : '无法确认 Antigravity 是否已完全退出，出于安全保护暂不允许清理。'}</div>` : ''}
-    <div class="grid cols-2">
-      <div class="card metric"><div class="label">${t('运行缓存(安全)')}</div><div class="value">${fmtBytes(rc.clearableBytes ?? 0)}</div><div class="hint">${fmtTokens(rc.fileCount ?? 0)} ${t('个文件 · 重启自动重建')}</div></div>
-      <div class="card metric"><div class="label">${t('历史日志(可瘦身)')}</div><div class="value">${fmtBytes(hl.clearableBytes ?? 0)}</div><div class="hint">${fmtTokens(hl.fileCount ?? 0)} ${t('个文件 · 保留最近')} ${hl.retentionDays ?? '—'} ${t('天')}</div></div>
-    </div>
-    <table><thead><tr><th></th><th>${t('项目')}</th><th>${t('类别')}</th><th>${t('大小')}</th><th>${t('文件')}</th></tr></thead><tbody>
-      ${entries.map(e => `<tr>
-        <td><input type="checkbox" class="st-item" data-name="${escapeHtml(e.name)}" ${canPick(e) && e.defaultSelected !== false ? 'checked' : ''} ${canPick(e) ? '' : 'disabled'} /></td>
-        <td>${escapeHtml(e.name)}</td>
-        <td>${e.category === 'safe' ? t('安全缓存') : e.category === 'stateful' ? t('历史日志') : escapeHtml(e.category)}</td>
-        <td>${fmtBytes(e.bytes)}</td>
-        <td>${fmtTokens(e.fileCount)}</td>
-      </tr>`).join('')}
-    </tbody></table>
-    <div style="display:flex;gap:12px;align-items:center;margin-top:12px;">
-      <button class="btn primary" id="st-clear">${t('清理所选')}</button>
-      <span style="font-size:12px;color:var(--fg-muted);">${t('回收仓:')}${escapeHtml(scan.trashDir ?? '')}${scan.usingFallbackTrash ? ' · ' + (langIsEn() ? 'fallback local' : '已回退本地') : ''}</span>
-    </div>
-    ${snapshots.length ? `<h2 style="margin-top:20px;">${t('清理快照')}</h2>${stSnapshotTable(snapshots)}` : ''}`;
-  const clearBtn = el('st-clear');
-  if (clearBtn) clearBtn.onclick = () => runWithSpinner('st-clear', async () => {
-    const names = [...root.querySelectorAll('.st-item:checked')].map(c => c.dataset.name);
-    if (!names.length) throw new Error(t('请至少勾选一个要清理的项目'));
-    const totalBytes = entries.filter(e => names.includes(e.name)).reduce((n, e) => n + (e.bytes ?? 0), 0);
-    if (!window.confirm(`${t('将把')}${names.length} ${t('个项目(共')}${fmtBytes(totalBytes)})${t(')移入回收仓快照,随时可恢复。\n请确认已退出 Antigravity。继续?')}`)) return;
-    const result = await invoke('maintenance_clear', { token: scan.token, names });
-    stFlash(`${langIsEn() ? 'Cleaned' : '已清理'} ${fmtBytes(result.clearedBytes)} · ${result.moved} ${langIsEn() ? 'item(s) · snapshot ' : '个项目 · 快照 '}${result.snapshotId || '—'}${langIsEn() ? ' (restorable below)' : '(可在下方恢复)'}`);
-    await renderStorageScan();
-  });
-  for (const btn of root.querySelectorAll('.st-restore')) {
-    btn.onclick = () => runWithSpinner(`st-restore-${btn.dataset.id}`, async () => {
-      if (!window.confirm(t('将把该快照中的缓存原样放回 Antigravity 数据目录。\n请确认已退出 Antigravity。继续?'))) return;
-      const r = await invoke('maintenance_restore', { snapshotId: btn.dataset.id });
-      stFlash(r.message || `${langIsEn() ? 'Restored snapshot ' : '已恢复快照 '}${btn.dataset.id}`);
-      await renderStorageScan();
-    });
-  }
-}
-
-function stFlash(text) {
-  const box = document.createElement('div');
-  box.className = 'success-box';
-  box.textContent = text;
-  el('page-storage').prepend(box);
-  setTimeout(() => box.remove(), 15000);
+function renderStorage() {
+  return renderStoragePage({ el, langIsEn, runWithSpinner });
 }
 
 /* ---------------- Settings (3 大分组) ---------------- */
@@ -1623,6 +1403,10 @@ async function renderSettings() {
       <div class="setting-row">
         <div class="info"><div class="title">${t('系统通知')}</div><div class="desc">${t('配额接近阈值换号提醒、新版本提醒;点击通知打开主界面')}</div></div>
         <label class="switch"><input type="checkbox" id="cfg-notify" ${cfg.notificationsEnabled !== false ? 'checked' : ''} /><span class="slider"></span></label>
+      </div>
+      <div class="setting-row">
+        <div class="info"><div class="title">${t('每日费用预警上限 (USD)')}</div><div class="desc">${t('当日估算消费达到该金额时发送一次系统通知，填 0 关闭')}</div></div>
+        <input type="number" id="cfg-daily-budget" min="0" step="0.5" value="${Number(cfg.dailyBudgetUsd ?? 0)}" style="width:110px" />
       </div>
       <div class="setting-row">
         <div class="info"><div class="title">${t('全局快捷键呼出面板')}</div><div class="desc">${t('Ctrl+Shift+B 随时呼出/隐藏快捷面板;Ctrl+, 打开主界面,Ctrl+Q 退出')}</div></div>
@@ -1761,6 +1545,12 @@ async function renderSettings() {
     await invoke('config_set', { patch: { notificationsEnabled: el('cfg-notify').checked } });
     state.config = await invoke('config_get');
   };
+  el('cfg-daily-budget').onchange = async () => {
+    const val = Math.max(0, Number(el('cfg-daily-budget').value) || 0);
+    el('cfg-daily-budget').value = String(Math.round(val * 100) / 100);
+    await invoke('config_set', { patch: { dailyBudgetUsd: val } });
+    state.config = await invoke('config_get');
+  };
   el('cfg-hotkey').onchange = async () => {
     await invoke('config_set', { patch: { hotkeyEnabled: el('cfg-hotkey').checked } });
     state.config = await invoke('config_get');
@@ -1838,99 +1628,10 @@ function renderPdList() {
   }
 }
 
-/* ---------------- About ---------------- */
+/* ---------------- About (模块化至 pages/about.js) ---------------- */
 
-const updateState = { lastCheck: null, downloaded: null };
-
-async function renderAbout() {
-  const root = el('page-about');
-  let boxVersion = '';
-  try { boxVersion = (await invoke('box_version')).version ?? ''; } catch {}
-  const cfg = state.config ?? {};
-  const up = updateState.lastCheck;
-  root.innerHTML = `
-    <h1>${t('关于')}</h1>
-    <p class="page-sub">AntigravityBox v${escapeHtml(boxVersion || '0.2.0')}</p>
-    <div class="card">
-      <table>
-        <tr><td>${t('检测到的 Antigravity 版本')}</td><td>${escapeHtml(state.status?.appVersion ?? t('未知'))}</td></tr>
-        <tr><td>${t('应用架构')}</td><td>${escapeHtml(state.status?.appArchitecture ?? '')}</td></tr>
-        <tr><td>${t('Antigravity 安装目录')}</td><td>${escapeHtml(state.status?.appPath ?? '')}</td></tr>
-        <tr><td>${t('Antigravity 数据目录')}</td><td>${escapeHtml(state.status?.profile ?? '')}</td></tr>
-        <tr><td>${t('会话数据目录')}</td><td>${escapeHtml(state.status?.geminiDir ?? '')}</td></tr>
-        <tr><td>${t('OAuth 客户端')}</td><td>${state.status?.oauthClientConfigured ? t('已配置(支持后台静默续期)') : t('未配置(不影响日常使用)')}</td></tr>
-      </table>
-    </div>
-    <div class="card">
-      <h2>${t('检查更新')}</h2>
-      <div class="setting-row" style="border-bottom:none;">
-        <div class="info">
-          <div class="title" id="up-status">${up ? describeUpdateStatus(up) : (cfg.updateRepo ? t('尚未检查') : t('更新源(GitHub 仓库)') + ': —')}</div>
-          <div class="desc" id="up-notes">${up?.notes ? escapeHtml(up.notes) : escapeHtml(t('自动检查更新') + ': ' + (cfg.updateAutoCheck ? (langIsEn() ? 'on' : '开') : (langIsEn() ? 'off' : '关')))}</div>
-          ${Array.isArray(up?.noteLines) && up.noteLines.length ? `<ul class="release-notes">${up.noteLines.map(l => `<li>${escapeHtml(l.text)}</li>`).join('')}</ul>` : ''}
-        </div>
-        <div class="actions" style="display:flex;gap:8px;">
-          ${updateState.downloaded?.ok ? `<button class="btn primary" id="up-install">${t('安装更新')}</button>` : ''}
-          ${up?.status === 'available' && !updateState.downloaded?.ok ? `<button class="btn primary" id="up-download">${t('下载并校验…')}</button>` : ''}
-          <button class="btn" id="up-check">${t('检查更新')}</button>
-        </div>
-      </div>
-      <div class="setting-row">
-        <div class="info"><div class="title">${t('自动检查更新')}</div><div class="desc">${t('每 24 小时静默检查一次新版本(默认关,保持零打扰)')}</div></div>
-        <label class="switch"><input type="checkbox" id="cfg-upd-auto" ${cfg.updateAutoCheck ? 'checked' : ''} /><span class="slider"></span></label>
-      </div>
-      <div class="setting-row">
-        <div class="info"><div class="title">${t('更新源(GitHub 仓库)')}</div><div class="desc">${t('例如 owner/repo;发布 AntigravityBox-Setup-*-x64.exe 与 .sha256 的仓库')}</div></div>
-        <input type="text" id="cfg-upd-repo" value="${escapeHtml(cfg.updateRepo ?? '')}" placeholder="owner/repo" style="width:220px" />
-      </div>
-    </div>
-    <div class="card">
-      <h2>${t('致谢')}</h2>
-      <div style="font-size:13px;color:var(--fg-muted);line-height:1.8;">
-        ${langIsEn()
-          ? 'This project is a port of <a href="#" data-link="https://github.com/Enzoo404/gravitybox">Enzoo404/gravitybox</a> (MIT License), reimplemented for the Windows platform. Not affiliated with Google / Antigravity.'
-          : '本项目基于 <a href="#" data-link="https://github.com/Enzoo404/gravitybox">Enzoo404/gravitybox</a>(MIT License)的架构与核心逻辑移植,针对 Windows 平台重新实现桌面壳与平台适配层。与 Google / Antigravity 官方无任何从属关系。'}
-      </div>
-    </div>`;
-
-  for (const a of root.querySelectorAll('[data-link]')) {
-    a.onclick = e => { e.preventDefault(); window.agbox.openExternal(a.dataset.link); };
-  }
-  el('up-check').onclick = () => runWithSpinner('up-check', async () => {
-    updateState.lastCheck = await invoke('update_check', { force: true });
-    await renderAbout();
-  });
-  const dl = el('up-download');
-  if (dl) dl.onclick = () => runWithSpinner('up-download', async () => {
-    updateState.downloaded = await invoke('update_download');
-    if (!updateState.downloaded.ok) throw new Error(updateState.downloaded.error ?? 'download failed');
-    await renderAbout();
-  });
-  const inst = el('up-install');
-  if (inst) inst.onclick = () => runWithSpinner('up-install', async () => {
-    const r = await invoke('update_install');
-    if (!r.ok) throw new Error(r.error ?? 'install failed');
-  });
-  el('cfg-upd-auto').onchange = async () => {
-    await invoke('config_set', { patch: { updateAutoCheck: el('cfg-upd-auto').checked } });
-    state.config = await invoke('config_get');
-  };
-  let repoTimer = null;
-  el('cfg-upd-repo').oninput = () => {
-    clearTimeout(repoTimer);
-    repoTimer = setTimeout(async () => {
-      await invoke('config_set', { patch: { updateRepo: el('cfg-upd-repo').value.trim() } });
-      state.config = await invoke('config_get');
-    }, 600);
-  };
-}
-
-function describeUpdateStatus(up) {
-  if (up.status === 'available') return `${t('发现新版本')}: v${up.latestVersion ?? ''}`;
-  if (up.status === 'up-to-date') return t('当前已是最新版本');
-  if (up.status === 'no-repo') return langIsEn() ? 'Update source not configured' : '未配置更新源';
-  if (up.status === 'no-asset') return langIsEn() ? 'No Windows installer in latest release' : '最新 Release 无 Windows 安装包';
-  return langIsEn() ? 'Update check failed' : '检查更新失败';
+function renderAbout() {
+  return renderAboutPage({ state, el, langIsEn, runWithSpinner });
 }
 
 /* ---------------- 公共刷新与引导 ---------------- */
