@@ -27,7 +27,8 @@
     "extract:ui": "node tools/extract-ui-strings.mjs",
     "merge:l10n": "node tools/merge-translations.mjs",
     "coverage:ui": "node tools/coverage-report.mjs",
-    "package:win": "npm run accept && electron-builder --win nsis"
+    "adapt:version": "node tools/adapt-version.mjs",
+    "package:win": "node tools/package-win.mjs"
   },
   "build": {
     "appId": "io.github.antigravitybox.workbench",

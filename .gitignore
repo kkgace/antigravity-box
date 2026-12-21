@@ -3,8 +3,9 @@ node_modules/
 dist/
 release/
 
-# dev-only: locally extracted Antigravity UI string snapshots (regenerable via tools/extract-ui-strings.mjs)
+# dev-only: locally extracted Antigravity UI string snapshots & coverage reports
 ui-strings/
+reports/
 
 # diagnostics & logs
 .dbg/

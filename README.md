@@ -115,10 +115,10 @@ Electron 壳(主进程 + 沙箱渲染层,contextIsolation 开启)
 
 所有运行期远端源（词典订阅、定价基准、版本更新检查）均统一配置在 `core/repo-config.ts`，指向自有仓库 `kkgace/antigravity-box`。后续 Antigravity 发布新版本时，可直接在本地完成适配：
 
-1. **提取新版界面指纹与文案**：以 HUD 调试模式启动新版 Antigravity 后，运行 `npm run extract:ui` 生成 `ui-strings/<version>.json` 与 `assets/ui-extraction-manifest.json`，并在 `core/bundle.ts` 的 `SUPPORTED_BUNDLES` 登记新版本 SHA-256。
-2. **合并汉化与校验覆盖率**：运行 `npm run merge:l10n` 合并补译条目至 `dict/base.json`，运行 `npm run coverage:ui` 核查覆盖率。
+1. **一键巡检与新版适配**：运行 `npm run adapt:version -- --check` 检查本机 Antigravity 版本是否已登记；新版发布后，以 HUD 调试模式启动新版 Antigravity 并执行 `npm run adapt:version`（或离线传 `-- --version <ver> --bundle <main.js>`），自动完成界面串提取、`core/bundle.ts` 指纹登记、`assets/ui-extraction-manifest.json` 更新、覆盖率报告及待译清单 `reports/pending-<ver>.json` 导出。
+2. **合并汉化与校验覆盖率**：在 `reports/pending-<ver>.json` 填写译文后，运行 `npm run merge:l10n -- --version <ver> --input reports/pending-<ver>.json --out dict/base.json` 校验并合并，必要时用 `npm run coverage:ui` 复核。
 3. **更新模型目录与定价**：编辑 `assets/model-catalog.json` 后运行 `npm run sync:pricing` 自动生成 `assets/pricing-feed.json`（构建前可用 `npm run check:pricing` 校验一致性）。
-4. **构建与验证**：执行 `npm run build && npm run verify && npm test`。
+4. **验证与自动发版**：本地运行 `npm run package:win` 会自动执行全量验收、复用本地 Electron 构建 NSIS 安装包并生成 `.sha256` 校验文件；推送 `v*` 标签至 GitHub 后，`.github/workflows/release.yml` 也会自动在 Windows Runner 上构建并发布 GitHub Release。
 
 ## 🤝 参与贡献
 

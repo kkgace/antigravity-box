@@ -1,0 +1,57 @@
+name: Release Windows Installer
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build & verify
+        run: |
+          npm run build
+          npm run verify
+          npm run check:pricing
+          npm test
+
+      - name: Package Windows NSIS installer & SHA-256
+        run: node tools/package-win.mjs --skip-accept
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: antigravitybox-win-x64
+          path: |
+            release/AntigravityBox-Setup-*.exe
+            release/AntigravityBox-Setup-*.exe.sha256
+            release/AntigravityBox-Setup-*.exe.blockmap
+            release/latest.yml
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release/AntigravityBox-Setup-*.exe
+            release/AntigravityBox-Setup-*.exe.sha256
+            release/AntigravityBox-Setup-*.exe.blockmap
+            release/latest.yml

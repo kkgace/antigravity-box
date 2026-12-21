@@ -19,6 +19,8 @@ import {
   normalizeText,
 } from '../dist/core/bundle.js';
 import { discover, allowedTarget, verifyPageService } from '../dist/core/discovery.js';
+import { defaultAntigravityAppPath, defaultAntigravityProfileDir } from '../dist/core/platform/index.js';
+import { probeBundleCapabilities } from '../dist/core/application-target.js';
 import { compareVersions } from './release-scope.mjs';
 import { extractUiStringsAst as extractUiStrings } from './extract-ui-ast.mjs';
 import { snapshotDigest } from './extraction-snapshot.mjs';
@@ -33,10 +35,28 @@ const option = (name, fallback) => {
   }
   return val;
 };
-const DEFAULT_APP = '/Applications/Antigravity.app';
-const DEFAULT_PROFILE = join(homedir(), 'Library/Application Support/Antigravity');
+export const DEFAULT_APP = defaultAntigravityAppPath();
+export const DEFAULT_PROFILE = defaultAntigravityProfileDir();
 const MAX_BUNDLE_BYTES = 20_000_000; // 与 fetchBuffer 的下载上限一致
-export async function appVersion(app = DEFAULT_APP) { try { return (await promisify(execFile)('/usr/libexec/PlistBuddy', ['-c', 'Print :CFBundleShortVersionString', join(app, 'Contents/Info.plist')])).stdout.trim(); } catch { return undefined; } }
+export async function appVersion(app = DEFAULT_APP) {
+  try {
+    const probed = probeBundleCapabilities(app);
+    if (probed?.version && /^\d+\.\d+\.\d+/.test(probed.version)) return probed.version.trim();
+  } catch {}
+  for (const pkgPath of [
+    join(app, 'resources', 'app', 'package.json'),
+    join(app, 'Contents', 'Resources', 'app', 'package.json'),
+  ]) {
+    try {
+      const pkg = JSON.parse(await readFile(pkgPath, 'utf8'));
+      if (typeof pkg?.version === 'string' && pkg.version.trim()) return pkg.version.trim();
+    } catch {}
+  }
+  if (process.platform === 'darwin') {
+    try { return (await promisify(execFile)('/usr/libexec/PlistBuddy', ['-c', 'Print :CFBundleShortVersionString', join(app, 'Contents/Info.plist')])).stdout.trim(); } catch {}
+  }
+  return undefined;
+}
 
 /**
  * 把界面包字节解码为 UTF-8 文本；缺失/空/非 UTF-8 都必须明确失败，不能静默替换成 U+FFFD 后继续产出提取结果。
