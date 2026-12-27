@@ -3,7 +3,7 @@
  * 统一将渲染层请求分发到 Backend 与 HudService，所有异常均脱敏后返回，绝不泄漏明文凭证或本机绝对路径。
  */
 import { writeFile } from 'node:fs/promises';
-import { app, BrowserWindow, clipboard, dialog } from 'electron';
+import { app, BrowserWindow, clipboard, dialog, shell } from 'electron';
 import { Backend } from './backend.js';
 import { HudService } from './hud.js';
 import { sanitizeError } from '../core/files.js';
@@ -26,6 +26,16 @@ import {
   handleBackupPreviewRestore,
   type BackupDialogHost,
 } from './ipc-backup-guards.js';
+import {
+  handleCustomizationsMcpRollback,
+  handleCustomizationsMcpUpdate,
+  handleCustomizationsOpenItem,
+  handleCustomizationsScan,
+  handleCustomizationsWorkspaceAdd,
+  handleCustomizationsWorkspaceRemove,
+  type CustomizationsDialogHost,
+  type CustomizationsShellHost,
+} from './ipc-customizations-guards.js';
 import { redactWindowsPaths, sanitizeExportPayload } from './security.js';
 
 type Handler = (payload: any) => Promise<Record<string, unknown>>;
@@ -33,6 +43,8 @@ type Handler = (payload: any) => Promise<Record<string, unknown>>;
 export interface RouterHooks {
   getDialogTarget?: () => BrowserWindow | null;
   backupDialogs?: BackupDialogHost;
+  customizationsDialogs?: CustomizationsDialogHost;
+  customizationsShell?: CustomizationsShellHost;
   onPrivacyMaskChanged?: (enabled: boolean) => void;
   onAntigravityLaunching?: () => Promise<number | undefined> | number | undefined;
   onAntigravityLaunchFailed?: (token?: number) => void;
@@ -53,6 +65,23 @@ export function createRouter(backend: Backend, hud?: HudService, hooks: RouterHo
     return {
       showSaveDialog: (opts) => target ? dialog.showSaveDialog(target, opts) : dialog.showSaveDialog(opts),
       showOpenDialog: (opts) => target ? dialog.showOpenDialog(target, opts) : dialog.showOpenDialog(opts),
+    };
+  };
+  const resolveCustomizationsDialogs = (): CustomizationsDialogHost => {
+    if (hooks.customizationsDialogs) return hooks.customizationsDialogs;
+    const target = hooks.getDialogTarget?.() ?? BrowserWindow.getFocusedWindow() ?? undefined;
+    return {
+      showOpenDirectoryDialog: (opts) => {
+        const dlgOpts = { title: opts.title, properties: ['openDirectory' as const] };
+        return target ? dialog.showOpenDialog(target, dlgOpts) : dialog.showOpenDialog(dlgOpts);
+      },
+    };
+  };
+  const resolveCustomizationsShell = (): CustomizationsShellHost => {
+    if (hooks.customizationsShell) return hooks.customizationsShell;
+    return {
+      openPath: (targetPath) => shell.openPath(targetPath),
+      showItemInFolder: (targetPath) => shell.showItemInFolder(targetPath),
     };
   };
 
@@ -465,7 +494,9 @@ export function createRouter(backend: Backend, hud?: HudService, hooks: RouterHo
 
     config_get: async () => backend.config(),
     config_set: async (p) => {
-      const patch = (p?.patch ?? {}) as Record<string, unknown>;
+      const rawPatch = (p?.patch ?? {}) as Record<string, unknown>;
+      // P1-1 安全边界：严禁通过通用偏好接口从渲染层直接写入 customWorkspaces 路径
+      const { customWorkspaces: _ignoredWorkspaces, ...patch } = rawPatch;
       const cfg = await backend.savePreferences(patch);
       if (typeof patch.language === 'string' && hud) {
         await hud.setLanguage(patch.language).catch(() => {});
@@ -488,6 +519,14 @@ export function createRouter(backend: Backend, hud?: HudService, hooks: RouterHo
     backup_create: async (p) => handleBackupCreate(p, backend, resolveBackupDialogs()),
     backup_preview_restore: async (p) => handleBackupPreviewRestore(p, backend, resolveBackupDialogs(), backupPreviewTokens),
     backup_execute_restore: async (p) => handleBackupExecuteRestore(p, backend, backupPreviewTokens),
+
+    // P1-1 Rules / Skills / Agents / Hooks / MCP 统一静态体检与安全配置中心（路径白名单 + 原生选目录）。
+    customizations_scan: async (p) => handleCustomizationsScan(p, backend),
+    customizations_workspace_add: async (p) => handleCustomizationsWorkspaceAdd(p, backend, resolveCustomizationsDialogs()),
+    customizations_workspace_remove: async (p) => handleCustomizationsWorkspaceRemove(p, backend),
+    customizations_mcp_update: async (p) => handleCustomizationsMcpUpdate(p, backend),
+    customizations_mcp_rollback: async (p) => handleCustomizationsMcpRollback(p, backend),
+    customizations_open_item: async (p) => handleCustomizationsOpenItem(p, backend, resolveCustomizationsShell()),
 
     set_application_channel: async () => ({
       applicationChannel: 'stable',

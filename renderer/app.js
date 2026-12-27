@@ -19,6 +19,7 @@ import {
 import { usageEventsCsv, projectMonthlyCost } from '../core/csv.js';
 import { t, setLanguage } from './i18n.js';
 import { renderConversationsPage } from './pages/conversations.js';
+import { renderCustomizationsPage } from './pages/customizations.js';
 import { renderStoragePage } from './pages/storage.js';
 import { renderAboutPage } from './pages/about.js';
 import { renderUsagePage } from './pages/usage.js';
@@ -764,6 +765,12 @@ function trendBars(trends) {
 
 function renderConversations() {
   return renderConversationsPage({ state, el, langIsEn, runWithSpinner, flashExport });
+}
+
+/* ---------------- Customizations (规则与 MCP, 模块化至 pages/customizations.js) ---------------- */
+
+function renderCustomizations() {
+  return renderCustomizationsPage({ el, runWithSpinner });
 }
 
 /* ---------------- Accounts & 统一账号管理弹窗 ---------------- */
@@ -1644,7 +1651,7 @@ async function refreshUsage() {
 
 function translateShell() {
   document.title = 'AntigravityBox';
-  const navMap = { overview: '总览', accounts: '账号', usage: '用量', conversations: '会话库', storage: '存储', settings: '设置', about: '关于' };
+  const navMap = { overview: '总览', accounts: '账号', usage: '用量', conversations: '会话库', customizations: '规则与 MCP', storage: '存储', settings: '设置', about: '关于' };
   for (const btn of document.querySelectorAll('.nav-item')) {
     const span = btn.querySelector('span');
     if (span) span.textContent = t(navMap[btn.dataset.target] ?? btn.dataset.target);
@@ -1723,6 +1730,7 @@ async function renderActive() {
   else if (page === 'accounts') await renderAccounts();
   else if (page === 'usage') await renderUsage();
   else if (page === 'conversations') await renderConversations();
+  else if (page === 'customizations') await renderCustomizations();
   else if (page === 'storage') await renderStorage();
   else if (page === 'settings') await renderSettings();
   else if (page === 'about') await renderAbout();

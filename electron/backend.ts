@@ -87,6 +87,20 @@ import {
   type ConversationSearchQuery,
   type ConversationSearchResponse,
 } from '../core/conversation-search.js';
+import {
+  resolveAuthorizedCustomizationOpenTarget,
+  rollbackLastMcpConfigChange,
+  scanCustomizations as runCustomizationsScan,
+  updateMcpServerConfig,
+  validateWorkspaceDirectory,
+  type CustomizationsScanReport,
+  type DiscoveredWorkspace,
+  type InternalWhitelistEntry,
+  type InternalWorkspaceRecord,
+  type RollbackMcpConfigResult,
+  type UpdateMcpServerResult,
+} from '../core/customizations.js';
+import { normalizePathForCompare } from '../core/platform/paths.js';
 
 function formatResetTime(resetTime: number | string | null | undefined): string {
   if (!resetTime) return '';
@@ -164,6 +178,8 @@ export class Backend {
   private cachedRefreshIntervalMinutes = 0;
   private preferencesInitPromise: Promise<void>;
   private proxyInitPromise: Promise<void>;
+  private customizationsWhitelist = new Map<string, InternalWhitelistEntry>();
+  private customizationsWorkspaces = new Map<string, InternalWorkspaceRecord>();
 
   /** 由 Electron 壳层注入的回调函数：实时更新统计或 HUD 刷新。 */
   onRuntimePreferencesChanged: (() => void) | null = null;
@@ -1190,6 +1206,122 @@ export class Backend {
         this.onRuntimePreferencesChanged?.();
       },
     });
+  }
+
+  /** P1-1: 扫描全局与活跃/自定义工作区的 Rules / Skills / Agents / Hooks / MCP 静态体检报告。 */
+  async scanCustomizations(options: { selectedWorkspaceId?: string | null } = {}): Promise<CustomizationsScanReport> {
+    await this.ensurePreferencesReady();
+    const prefs = await this.configStore.readRuntimePreferences();
+    const res = await runCustomizationsScan({
+      geminiDir: this.geminiDir,
+      stateDir: this.stateDir,
+      ledgerPath: join(this.stateDir, 'usage-ledger-v2.sqlite'),
+      customWorkspaces: prefs.customWorkspaces ?? [],
+      selectedWorkspaceId: options.selectedWorkspaceId ?? null,
+    });
+    this.customizationsWhitelist = res.whitelist;
+    this.customizationsWorkspaces = res.workspaceRegistry;
+    return res.report;
+  }
+
+  /** P1-1: 添加经主进程原生目录对话框选定的自定义工作区（校验非符号链接目录并持久化于偏好）。 */
+  async addCustomWorkspace(
+    directoryPath: string,
+  ): Promise<{ added: boolean; workspace: DiscoveredWorkspace | null; report: CustomizationsScanReport }> {
+    await this.ensurePreferencesReady();
+    const checked = await validateWorkspaceDirectory(directoryPath);
+    if (!checked.ok) {
+      throw new Error(checked.error);
+    }
+    const prefs = await this.configStore.readRuntimePreferences();
+    const existing = Array.isArray(prefs.customWorkspaces) ? prefs.customWorkspaces : [];
+    const targetKey = normalizePathForCompare(checked.realPath);
+    const alreadyExists = existing.some((p) => normalizePathForCompare(p) === targetKey);
+    if (!alreadyExists) {
+      await this.configStore.updateRuntimePreferences({
+        customWorkspaces: [...existing, checked.realPath],
+      });
+    }
+    const report = await this.scanCustomizations();
+    const ws = report.workspaces.find((w) => {
+      const rec = this.customizationsWorkspaces.get(w.id);
+      return rec && normalizePathForCompare(rec.path) === targetKey;
+    }) ?? null;
+    return { added: !alreadyExists, workspace: ws, report };
+  }
+
+  /** P1-1: 按不透明工作区 ID 移除用户手动添加的工作区。 */
+  async removeCustomWorkspace(
+    workspaceId: string,
+  ): Promise<{ removed: boolean; report: CustomizationsScanReport }> {
+    await this.ensurePreferencesReady();
+    if (this.customizationsWorkspaces.size === 0) {
+      await this.scanCustomizations();
+    }
+    const record = this.customizationsWorkspaces.get(workspaceId);
+    if (!record || record.source !== 'custom') {
+      const report = await this.scanCustomizations();
+      return { removed: false, report };
+    }
+    const prefs = await this.configStore.readRuntimePreferences();
+    const existing = Array.isArray(prefs.customWorkspaces) ? prefs.customWorkspaces : [];
+    const targetKey = normalizePathForCompare(record.path);
+    const next = existing.filter((p) => normalizePathForCompare(p) !== targetKey);
+    const removed = next.length !== existing.length;
+    if (removed) {
+      await this.configStore.updateRuntimePreferences({ customWorkspaces: next });
+    }
+    const report = await this.scanCustomizations();
+    return { removed, report };
+  }
+
+  /** P1-1: 轻量化稀疏安全写回 MCP server 的 disabled / disabledTools 并返回刷新后的体检报告。 */
+  async updateMcpServer(options: {
+    configId: string;
+    serverName: string;
+    disabled?: boolean;
+    disabledTools?: string[];
+  }): Promise<UpdateMcpServerResult & { report: CustomizationsScanReport }> {
+    if (this.customizationsWhitelist.size === 0) {
+      await this.scanCustomizations();
+    }
+    const updated = await updateMcpServerConfig({
+      stateDir: this.stateDir,
+      configId: options.configId,
+      serverName: options.serverName,
+      disabled: options.disabled,
+      disabledTools: options.disabledTools,
+      whitelist: this.customizationsWhitelist,
+    });
+    const report = await this.scanCustomizations();
+    return { ...updated, report };
+  }
+
+  /** P1-1: 撤回最近一次 MCP 配置修改并刷新体检报告。 */
+  async rollbackLastMcpConfig(
+    options?: { configId?: string },
+  ): Promise<RollbackMcpConfigResult & { report: CustomizationsScanReport }> {
+    if (this.customizationsWhitelist.size === 0) {
+      await this.scanCustomizations();
+    }
+    const rolled = await rollbackLastMcpConfigChange({
+      stateDir: this.stateDir,
+      configId: options?.configId,
+      whitelist: this.customizationsWhitelist,
+    });
+    const report = await this.scanCustomizations();
+    return { ...rolled, report };
+  }
+
+  /** P1-1: 校验并解析受白名单保护的配置项打开目标（严禁打开任意路径或可执行文件）。 */
+  async resolveCustomizationOpenTarget(
+    itemId: string,
+    mode: 'editor' | 'reveal',
+  ): Promise<{ ok: true; realPath: string; displayPath: string } | { ok: false; error: string }> {
+    if (this.customizationsWhitelist.size === 0) {
+      await this.scanCustomizations();
+    }
+    return resolveAuthorizedCustomizationOpenTarget(itemId, mode, this.customizationsWhitelist);
   }
 
   async dashboardSummary() {

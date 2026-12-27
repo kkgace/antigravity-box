@@ -514,3 +514,182 @@ body.tray-body { background: var(--bg); padding: 14px; overflow-y: auto; display
   color: var(--fg);
   font-size: 12px;
 }
+
+/* P1-1 Rules / Skills / Agents / Hooks / MCP 统一静态体检与配置中心 */
+.cust-scope-strip {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+  margin-bottom: 14px;
+}
+.cust-ws-chip {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--bg-card-2);
+  overflow: hidden;
+}
+.cust-ws-chip.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.cust-ws-select {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: none;
+  background: transparent;
+  padding: 4px 10px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.cust-ws-chip.active .cust-ws-select { font-weight: 600; }
+.cust-ws-remove {
+  border: none;
+  border-left: 1px solid var(--border);
+  background: transparent;
+  padding: 4px 8px;
+  font-size: 12px;
+  cursor: pointer;
+  color: var(--fg-muted);
+}
+.cust-ws-remove:hover { background: rgba(217, 48, 37, 0.12); color: var(--bad); }
+
+.cust-kpi-danger { border-color: rgba(217, 48, 37, 0.45); }
+.cust-kpi-danger .value { color: var(--bad); }
+.cust-kpi-warn { border-color: rgba(226, 163, 54, 0.45); }
+.cust-kpi-warn .value { color: var(--warn); }
+
+.cust-budget-meta {
+  display: flex;
+  gap: 16px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--fg-muted);
+}
+
+.cust-issue-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.cust-issue-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-left-width: 3px;
+  border-radius: 8px;
+  background: var(--bg-card-2);
+}
+.cust-issue-row.sev-error { border-left-color: var(--bad); }
+.cust-issue-row.sev-warning { border-left-color: var(--warn); }
+.cust-issue-main { flex: 1; min-width: 0; }
+.cust-issue-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 4px;
+}
+.cust-issue-title { font-size: 13px; }
+.cust-issue-msg { font-size: 12px; color: var(--fg-muted); line-height: 1.5; word-break: break-word; }
+.cust-issue-sug { font-size: 12px; color: var(--accent); margin-top: 4px; line-height: 1.45; }
+.cust-issue-path { font-size: 11px; color: var(--fg-faint); margin-top: 4px; word-break: break-all; }
+.cust-issue-actions { display: flex; gap: 6px; flex-shrink: 0; }
+
+.cust-mcp-file-block {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px 14px;
+  margin-bottom: 14px;
+  background: var(--bg-card-2);
+}
+.cust-mcp-file-block:last-child { margin-bottom: 0; }
+.cust-mcp-file-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.cust-mcp-server {
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px 14px;
+  margin-top: 10px;
+}
+.cust-mcp-server.is-disabled { opacity: 0.78; }
+.cust-mcp-server-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.cust-mcp-meta {
+  display: flex;
+  gap: 14px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--fg-muted);
+  margin-top: 6px;
+}
+.cust-tools-editor {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+.cust-tools-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  font-weight: 600;
+  margin-bottom: 6px;
+}
+.cust-tool-chips {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  align-items: center;
+  margin-bottom: 8px;
+}
+.cust-tool-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  background: var(--bg-hover);
+  border: 1px solid var(--border);
+}
+.cust-tool-chip button {
+  border: none;
+  background: transparent;
+  padding: 0 2px;
+  cursor: pointer;
+  color: var(--fg-muted);
+  font-weight: 700;
+}
+.cust-tool-chip button:hover { color: var(--bad); }
+.cust-tool-input-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.cust-tool-input-row input[type="text"] {
+  flex: 1;
+  min-width: 220px;
+  font-size: 12px;
+}

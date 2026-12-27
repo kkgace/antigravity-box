@@ -6,8 +6,9 @@
  * 3. 提供安全同步冷启动读取与异步队列化读写，避免冷启动早期缓存竞态。
  */
 import { readFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import { atomicJson, readOptionalJson } from '../core/files.js';
+import { normalizePathForCompare } from '../core/platform/paths.js';
 import { OWN_REPO_SLUG } from '../core/repo-config.js';
 import { ensurePrivateDirAcl } from '../windows/dpapi.js';
 import { resolveAllowedUpdateRepo } from './update-core.js';
@@ -29,6 +30,7 @@ export interface RuntimePreferencesData {
   dailyBudgetUsd?: number;
   hotkeyEnabled?: boolean;
   syncAgyCliOnSwitch?: boolean;
+  customWorkspaces?: string[];
 }
 
 export interface ConfigJsonPatch {
@@ -58,6 +60,7 @@ export const ALLOWED_RUNTIME_PREFERENCE_KEYS: ReadonlySet<string> = new Set([
   'dailyBudgetUsd',
   'hotkeyEnabled',
   'syncAgyCliOnSwitch',
+  'customWorkspaces',
 ]);
 
 export const ALLOWED_CONFIG_JSON_PATCH_KEYS: ReadonlySet<string> = new Set([
@@ -117,6 +120,34 @@ export function sanitizeRuntimePreferencesPatch(
   }
   if (typeof raw.dailyBudgetUsd === 'number' && Number.isFinite(raw.dailyBudgetUsd)) {
     out.dailyBudgetUsd = raw.dailyBudgetUsd > 0 ? Math.round(raw.dailyBudgetUsd * 100) / 100 : 0;
+  }
+  if (Array.isArray(raw.customWorkspaces)) {
+    const cleaned: string[] = [];
+    const seen = new Set<string>();
+    for (const item of raw.customWorkspaces) {
+      if (typeof item !== 'string') continue;
+      const trimmed = item.trim();
+      if (
+        !trimmed ||
+        trimmed.length > 512 ||
+        /[\x00-\x1f\x7f]/.test(trimmed) ||
+        trimmed.startsWith('\\\\') ||
+        trimmed.startsWith('//') ||
+        trimmed.startsWith('\\??\\') ||
+        /^\/\/[?.]\//.test(trimmed) ||
+        !isAbsolute(trimmed)
+      ) {
+        continue;
+      }
+      const resolved = resolve(trimmed);
+      const key = normalizePathForCompare(resolved);
+      if (!seen.has(key)) {
+        seen.add(key);
+        cleaned.push(resolved);
+        if (cleaned.length >= 50) break;
+      }
+    }
+    out.customWorkspaces = cleaned;
   }
 
   return out;

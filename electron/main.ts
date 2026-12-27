@@ -522,6 +522,24 @@ if (!gotLock) {
             : dialog.showOpenDialog(safeOpts);
         },
       },
+      customizationsDialogs: {
+        showOpenDirectoryDialog: async (opts) => {
+          const aliveMain = getAliveMainWindow();
+          const aliveTray = getAliveTrayWindow();
+          const target = aliveMain && aliveMain.isVisible() ? aliveMain : (aliveMain ?? aliveTray);
+          const safeOpts = {
+            title: opts.title,
+            properties: ['openDirectory' as const],
+          };
+          return target && !target.isDestroyed()
+            ? dialog.showOpenDialog(target, safeOpts)
+            : dialog.showOpenDialog(safeOpts);
+        },
+      },
+      customizationsShell: {
+        openPath: (targetPath) => shell.openPath(targetPath),
+        showItemInFolder: (targetPath) => shell.showItemInFolder(targetPath),
+      },
       onPrivacyMaskChanged: broadcastPrivacyMask,
       onAntigravityLaunching: async () => {
         const { opts } = await getSplashDisplayOptions();
