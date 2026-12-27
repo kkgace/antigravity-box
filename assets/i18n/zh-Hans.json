@@ -2063,6 +2063,14 @@
     "exportBtnText": "导出",
     "exportBtnBusy": "导出中…",
     "exportBtnCopied": "已复制",
-    "exportBtnFailed": "失败"
+    "exportBtnFailed": "失败",
+    "cacheBustBadgeText": "击穿",
+    "cacheBustBadgeAria": "检测到 {count} 轮异常缓存击穿，建议新开会话或精简上下文",
+    "lblCacheBust": "异常缓存击穿",
+    "cacheBustRowValue": "{count} 轮",
+    "cacheBustRowValueWithLoss": "{count} 轮 · 约损 {loss}",
+    "adviceCacheBustNewChat": "当前会话同模型连续缓存击穿，建议新开会话或精简上下文",
+    "adviceHighContextNewChat": "上下文接近上限，建议新开会话以避免压缩与缓存命中下降",
+    "adviceCompactedTrimContext": "会话已压缩 {count} 次，建议适时精简上下文或新开会话"
   }
 }

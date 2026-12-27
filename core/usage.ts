@@ -3506,6 +3506,11 @@ export class UsageStatsManager {
     return { conversations: list };
   }
 
+  /** 只读访问已落库账本事件（供独立诊断模块按会话体检复用，避免继续膨胀 usage.ts）。 */
+  async loadLedgerEvents(): Promise<LedgerEvent[]> {
+    return this.ledger.load().catch(() => [] as LedgerEvent[]);
+  }
+
   /** AntigravityBox 扩展 — 单会话库的逐请求明细（指标脱敏，不含路径与对话内容）。 */
   async conversationEvents(file: string): Promise<Array<LedgerEvent & { db_file?: string }>> {
     const clean = String(file ?? '').trim();

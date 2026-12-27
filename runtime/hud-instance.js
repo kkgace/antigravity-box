@@ -370,9 +370,20 @@ export class HudInstance {
     for (const c of capsules) {
       if (c.classList) {
         c.classList.add('is-skeleton');
-        c.classList.remove('has-compaction', 'has-model-tag');
+        c.classList.remove('has-compaction', 'has-model-tag', 'has-cache-bust');
       }
     }
+    const cacheBustBadgeEl = this.getShadowEl('#hud-cache-bust-badge');
+    if (cacheBustBadgeEl) {
+      cacheBustBadgeEl.textContent = '';
+      cacheBustBadgeEl.setAttribute('hidden', '');
+      cacheBustBadgeEl.removeAttribute('aria-label');
+      cacheBustBadgeEl.removeAttribute('data-cache-bust');
+      cacheBustBadgeEl.removeAttribute('data-cache-bust-count');
+    }
+    this.getShadowEl('#row-cache-bust')?.setAttribute?.('hidden', '');
+    this.getShadowEl('#hud-tokens-advice-note')?.setAttribute?.('hidden', '');
+    this.getShadowEl('#hud-ctx-advice-note')?.setAttribute?.('hidden', '');
     const compBadgeEl = this.getShadowEl('#hud-compaction-badge');
     if (compBadgeEl) {
       compBadgeEl.textContent = '';

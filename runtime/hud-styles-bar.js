@@ -132,6 +132,7 @@ export const HUD_STYLES_BAR_CSS = `
 .capsule.is-skeleton .capsule-donut,
 .capsule.is-skeleton .hud-status-dot,
 .capsule.is-skeleton .hud-compaction-badge,
+.capsule.is-skeleton .hud-cache-bust-badge,
 .capsule.is-skeleton .hud-ctx-model-tag,
 .capsule.is-skeleton .hud-subagent-tag {
   opacity: 0.35;
@@ -286,6 +287,36 @@ export const HUD_STYLES_BAR_CSS = `
 
 .hud-compaction-badge[hidden] {
   display: none !important;
+}
+
+/* Token 胶囊异常缓存击穿轻提示徽章（仅同模型 TTL 内连续击穿时显示） */
+.hud-cache-bust-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 12px;
+  padding: 0 4px;
+  margin-left: 5px;
+  border-radius: 9999px;
+  border: 1px solid var(--hud-compaction-danger-border);
+  background: var(--hud-compaction-danger-bg);
+  color: var(--hud-compaction-danger-fg);
+  font-size: 9px;
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: -0.01em;
+  flex-shrink: 0;
+  box-sizing: border-box;
+  box-shadow: var(--hud-compaction-danger-shadow);
+  transition: background 180ms ease, color 180ms ease, border-color 180ms ease, box-shadow 180ms ease;
+}
+
+.hud-cache-bust-badge[hidden] {
+  display: none !important;
+}
+
+.capsule-tokens.has-cache-bust {
+  border-color: rgba(220, 38, 38, 0.45);
 }
 
 /* 常驻上下文胶囊模型归属短标 (仅 Orchestrator 双阶段或多模型切换时显示) */

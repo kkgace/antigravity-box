@@ -36,6 +36,7 @@ export function buildHudShellHtml({ locale, t }) {
             <span class="capsule-text" id="hud-txt-tokens">
               <span class="hud-tok-total">0 tok</span><span class="hud-tok-cache"><span class="hud-cache-dot"> · </span><span class="hud-cache-prefix">${t('cachePrefix')}</span><span class="hud-cache-label">${t('cacheLabel')}</span><span class="hud-cache-space"> </span><span class="hud-cache-val">0%</span></span>
             </span>
+            <span class="hud-cache-bust-badge" id="hud-cache-bust-badge" hidden></span>
           </button>
 
           <span class="hud-seg-sep" aria-hidden="true"></span>
@@ -170,7 +171,12 @@ export function buildHudShellHtml({ locale, t }) {
               <span class="hud-popover-label" id="lbl-cache-saved">${t('lblCacheSaved')}</span>
               <span class="hud-popover-val" id="val-cache-saved">—</span>
             </div>
+            <div class="hud-popover-row" id="row-cache-bust" hidden>
+              <span class="hud-popover-label" id="lbl-cache-bust">${t('lblCacheBust')}</span>
+              <span class="hud-popover-val hud-val-danger" id="val-cache-bust">—</span>
+            </div>
           </div>
+          <div class="hud-popover-advice-note" id="hud-tokens-advice-note" hidden></div>
         </div>
         <div class="hud-popover-arrow" id="arrow-tokens">
           <svg viewBox="0 0 14 6" aria-hidden="true">
@@ -242,6 +248,7 @@ export function buildHudShellHtml({ locale, t }) {
             <div class="hud-ctx-stages-title" id="lbl-ctx-stages"></div>
             <div class="hud-ctx-stages-list" id="hud-ctx-stages-list"></div>
           </div>
+          <div class="hud-popover-advice-note" id="hud-ctx-advice-note" hidden></div>
         </div>
         <div class="hud-popover-arrow" id="arrow-context">
           <svg viewBox="0 0 14 6" aria-hidden="true">
@@ -558,7 +565,12 @@ export function renderUnavailableOrRemoteFallback({
     inst.renderModelStagesList(stagesListEl, [], isDark);
     modelRow?.removeAttribute('hidden');
     compactionsRow?.removeAttribute('hidden');
-    for (const sel of ['#hud-txt-tokens .hud-tok-total','#hud-txt-tokens .hud-cache-val','#hud-txt-context','#pop-session-badge','#pop-tokens-badge','#val-cache-hit','#val-uncached-in','#val-cached-read','#val-output-tok','#val-est-cost','#val-cache-saved','#val-model-dur','#val-tool-dur','#val-ttft','#val-tps','#val-ttft-latest','#val-tps-latest','#val-turn-dur','#val-ctx-step-cache','#val-ctx-peak','#val-ctx-compactions']) setTxt(sel, '—');
+    capTokens?.classList?.remove('has-cache-bust');
+    q('#hud-cache-bust-badge')?.setAttribute('hidden', '');
+    q('#row-cache-bust')?.setAttribute('hidden', '');
+    q('#hud-tokens-advice-note')?.setAttribute('hidden', '');
+    q('#hud-ctx-advice-note')?.setAttribute('hidden', '');
+    for (const sel of ['#hud-txt-tokens .hud-tok-total','#hud-txt-tokens .hud-cache-val','#hud-txt-context','#pop-session-badge','#pop-tokens-badge','#val-cache-hit','#val-uncached-in','#val-cached-read','#val-output-tok','#val-est-cost','#val-cache-saved','#val-cache-bust','#val-model-dur','#val-tool-dur','#val-ttft','#val-tps','#val-ttft-latest','#val-tps-latest','#val-turn-dur','#val-ctx-step-cache','#val-ctx-peak','#val-ctx-compactions']) setTxt(sel, '—');
   } else if (isRemoteUnbridged) {
     const isPrivacyMasked = metrics.privacyMaskAccounts === true;
     const rawMaskIndex = Number(metrics.remoteHostMaskIndex);
@@ -601,7 +613,12 @@ export function renderUnavailableOrRemoteFallback({
     inst.renderModelStagesList(stagesListEl, [], isDark);
     modelRow?.removeAttribute('hidden');
     compactionsRow?.removeAttribute('hidden');
-    for (const sel of ['#hud-txt-tokens .hud-tok-total','#hud-txt-tokens .hud-cache-val','#hud-txt-context','#pop-session-badge','#pop-tokens-badge','#val-cache-hit','#val-uncached-in','#val-cached-read','#val-output-tok','#val-est-cost','#val-cache-saved','#val-model-dur','#val-tool-dur','#val-ttft','#val-tps','#val-ttft-latest','#val-tps-latest','#val-ctx-step-cache','#val-ctx-peak','#val-ctx-compactions']) setTxt(sel, '—');
+    capTokens?.classList?.remove('has-cache-bust');
+    q('#hud-cache-bust-badge')?.setAttribute('hidden', '');
+    q('#row-cache-bust')?.setAttribute('hidden', '');
+    q('#hud-tokens-advice-note')?.setAttribute('hidden', '');
+    q('#hud-ctx-advice-note')?.setAttribute('hidden', '');
+    for (const sel of ['#hud-txt-tokens .hud-tok-total','#hud-txt-tokens .hud-cache-val','#hud-txt-context','#pop-session-badge','#pop-tokens-badge','#val-cache-hit','#val-uncached-in','#val-cached-read','#val-output-tok','#val-est-cost','#val-cache-saved','#val-cache-bust','#val-model-dur','#val-tool-dur','#val-ttft','#val-tps','#val-ttft-latest','#val-tps-latest','#val-ctx-step-cache','#val-ctx-peak','#val-ctx-compactions']) setTxt(sel, '—');
     setTxt('#val-turn-dur', hasObservedDur ? durationText(observedSec, locale) : '—');
   }
 }

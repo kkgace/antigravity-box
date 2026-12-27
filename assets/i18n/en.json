@@ -2063,6 +2063,14 @@
     "exportBtnText": "Export",
     "exportBtnBusy": "Exporting…",
     "exportBtnCopied": "Copied",
-    "exportBtnFailed": "Failed"
+    "exportBtnFailed": "Failed",
+    "cacheBustBadgeText": "Bust",
+    "cacheBustBadgeAria": "{count} abnormal prompt cache bust turns detected; consider starting a new chat or trimming context",
+    "lblCacheBust": "Cache Bust",
+    "cacheBustRowValue": "{count} turns",
+    "cacheBustRowValueWithLoss": "{count} turns · ~{loss} lost",
+    "adviceCacheBustNewChat": "Consecutive prompt cache busts detected — start a new chat or trim context",
+    "adviceHighContextNewChat": "Context near capacity — start a new chat to avoid compaction and cache drops",
+    "adviceCompactedTrimContext": "Compacted {count} times — consider trimming context or starting a new chat"
   }
 }

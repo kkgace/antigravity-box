@@ -43,6 +43,33 @@ export interface HudModelContextStage {
   usedRatioFormatted: string;
 }
 
+export interface HudSessionDiagnostics {
+  /** 是否检测到活跃的异常缓存击穿（同模型在 TTL 内连续 >=2 轮 uncachedInput > 50K 且命中率 < 30%） */
+  cacheBustActive: boolean;
+  /** 异常缓存击穿轮次数 */
+  cacheBustCount: number;
+  /** 当前连续缓存未命中轮次数（同模型 TTL 内） */
+  consecutiveCacheMissCount: number;
+  /** 估算因缓存击穿额外损失的金额 (USD) */
+  cacheBustLossUsd: number;
+  /** 估算损失格式化展示 */
+  cacheBustLossFormatted?: string;
+  /** 正常缓存过期次数（TTL 超时或切换模型，不触发告警） */
+  normalExpiryCount: number;
+  /** 上下文压缩总次数（融合 step_type=23 实测与上下文断崖式回落观测） */
+  compactionCount: number;
+  /** 最近一次压缩时间戳（秒） */
+  lastCompactionAt?: number | null;
+  /** 告警级别：none | warn | danger */
+  alertLevel: 'none' | 'warn' | 'danger';
+  /** 精简建议代码，供前端多语言渲染 */
+  adviceCode: 'none' | 'cache_bust_new_chat' | 'high_context_new_chat' | 'compacted_trim_context';
+  /** 中文精简建议文案 */
+  adviceZh?: string;
+  /** 英文精简建议文案 */
+  adviceEn?: string;
+}
+
 export interface ConversationHudMetrics {
   /** 目标会话 UUID (对应 ~/.gemini/antigravity/conversations/<id>.db) */
   conversationId: string;
@@ -308,6 +335,9 @@ export interface ConversationHudMetrics {
       messageRatio: number;
     };
   };
+
+  /** 模块 4 (P0-3): 实时缓存击穿预警、压缩追踪与精简建议（纯只读观测） */
+  diagnostics?: HudSessionDiagnostics;
 }
 
 /** 单步解析后的数据结构 */

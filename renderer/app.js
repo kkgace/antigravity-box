@@ -21,6 +21,7 @@ import { t, setLanguage } from './i18n.js';
 import { renderConversationsPage } from './pages/conversations.js';
 import { renderStoragePage } from './pages/storage.js';
 import { renderAboutPage } from './pages/about.js';
+import { renderUsagePage } from './pages/usage.js';
 
 const state = {
   status: null,
@@ -726,199 +727,26 @@ function flashExport() {
   setTimeout(() => box.remove(), 5000);
 }
 
-/* ---------------- Usage Page ---------------- */
+/* ---------------- Usage Page (模块化至 pages/usage.js) ---------------- */
 
-function fmtDateIso(d) {
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-}
-
-function presetDateRange(key) {
-  const now = new Date();
-  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  if (key === 'this_week') {
-    const day = (today.getDay() + 6) % 7;
-    const start = new Date(today); start.setDate(today.getDate() - day);
-    return { startDate: fmtDateIso(start), endDate: fmtDateIso(today), label: t('本周') };
-  }
-  if (key === 'last_week') {
-    const day = (today.getDay() + 6) % 7;
-    const start = new Date(today); start.setDate(today.getDate() - day - 7);
-    const end = new Date(start); end.setDate(start.getDate() + 6);
-    return { startDate: fmtDateIso(start), endDate: fmtDateIso(end), label: t('上周') };
-  }
-  if (key === 'this_month') {
-    const start = new Date(today.getFullYear(), today.getMonth(), 1);
-    return { startDate: fmtDateIso(start), endDate: fmtDateIso(today), label: t('本月') };
-  }
-  if (key === 'last_month') {
-    const start = new Date(today.getFullYear(), today.getMonth() - 1, 1);
-    const end = new Date(today.getFullYear(), today.getMonth(), 0);
-    return { startDate: fmtDateIso(start), endDate: fmtDateIso(end), label: t('上月') };
-  }
-  const start = new Date(today.getFullYear(), 0, 1);
-  return { startDate: fmtDateIso(start), endDate: fmtDateIso(today), label: t('今年') };
-}
-
-async function renderUsage() {
-  const root = el('page-usage');
-  const pRaw = normalizeUsagePeriodView(state.usage, state.usagePeriod);
-  const p = extractSummaryMetrics(pRaw);
-  const week = extractSummaryMetrics(normalizeUsagePeriodView(state.usage, '7d'));
-  const avg = p?.requestCount > 0 ? Math.round(p.totalTokens / p.requestCount) : null;
-  const monthlyCost = projectMonthlyCost(week?.estimatedUsd);
-  const activeAcct = state.accounts?.accounts?.find(a => a.id === state.accounts?.activeId) ?? state.accounts?.accounts?.[0];
-
-  // 拉取当前账号可用的 5h / 周 配额周期按钮（仅非阻塞渲染；若弹出自定义浮层时展示）
-  let cycleButtons = [];
-  if (state.usagePeriodPopover && activeAcct) {
-    try {
-      const eq = await invoke('quota_equivalence', { accountId: activeAcct.id, separateFamilies: false });
-      cycleButtons = eq.options ?? [];
-    } catch { cycleButtons = []; }
-  }
-
-  const customLabel = state.usagePeriod === 'custom' && state.usageCustom?.label
-    ? state.usageCustom.label
-    : (state.usagePeriod === 'custom' && state.usageCustom?.startDate ? `${state.usageCustom.startDate} ~ ${state.usageCustom.endDate}` : t('自定义 ▾'));
-
-  const showEffort = state.usageBreakdownMode === 'effort' && p?.hasThinkingEffortVariants;
-  const rows = showEffort ? p?.byModelEffort : p?.byModel;
-
-  root.innerHTML = `
-    <div class="page-head-row">
-      <div>
-        <h1>${t('用量')}</h1>
-        <p class="page-sub">${t('来自本地会话数据库的只读扫描 · 共')} ${p?.databasesScanned ?? '—'} ${t('个会话库')}</p>
-      </div>
-      <button class="btn small" id="usage-equiv">${t('官方额度估算')}</button>
-    </div>
-    <div class="tabs">
-      ${[['today', t('今日')], ['7d', t('近 7 天')], ['30d', t('近 30 天')], ['all', t('全部')]].map(([k, label]) =>
-        `<button data-period="${k}" class="${state.usagePeriod === k ? 'active' : ''}">${label}</button>`).join('')}
-      <div class="popover-wrap">
-        <button id="usage-custom-btn" class="${state.usagePeriod === 'custom' ? 'active' : ''}">${escapeHtml(customLabel)}</button>
-        ${state.usagePeriodPopover ? `
-        <div class="period-popover" id="usage-popover">
-          ${cycleButtons.length ? `
-            <div class="period-section-title">${t('当前账号配额周期')}</div>
-            ${cycleButtons.map((c, idx) => `
-              <button class="period-cycle-btn" data-cycle-idx="${idx}" ${c.isAvailable ? '' : 'disabled'}>
-                <strong>${escapeHtml(c.menuTitle)}</strong>
-                <span style="color:var(--fg-muted)">${escapeHtml(c.rangeSummaryText || c.subtitle)}</span>
-              </button>`).join('')}` : ''}
-          <div class="period-section-title">${t('常用日期预设')}</div>
-          <div class="period-presets">
-            ${['this_week', 'last_week', 'this_month', 'last_month', 'this_year'].map(k =>
-              `<button class="btn small" data-preset="${k}">${presetDateRange(k).label}</button>`).join('')}
-          </div>
-          <div class="period-section-title">${t('起止日期')}</div>
-          <div style="display:flex;gap:6px;align-items:center;">
-            <input type="date" id="custom-start" value="${escapeHtml(state.usageCustom?.startDate ?? fmtDateIso(new Date()))}" style="flex:1" />
-            <span>—</span>
-            <input type="date" id="custom-end" value="${escapeHtml(state.usageCustom?.endDate ?? fmtDateIso(new Date()))}" style="flex:1" />
-            <button class="btn small primary" id="custom-apply">${t('应用')}</button>
-          </div>
-        </div>` : ''}
-      </div>
-    </div>
-    ${p?.hasError ? `<div class="error-box">${t('部分数据库读取失败 — 报告可能不完整')}</div>` : ''}
-    <div class="grid cols-4">
-      <div class="card metric"><div class="label">${t('总 Token')}</div><div class="value">${fmtTokens(p?.totalTokens)}</div><div class="hint">${t('输出速度')}：${fmtTps(p?.avgOutputTps)}</div></div>
-      <div class="card metric"><div class="label">${t('费用估算')}</div><div class="value">${fmtUsd(p?.estimatedUsd)}</div></div>
-      <div class="card metric"><div class="label">${t('请求数')}</div><div class="value">${fmtTokens(p?.requestCount)}</div></div>
-      <div class="card metric"><div class="label">${t('缓存命中')}</div><div class="value">${p ? p.cacheHitRate + '%' : '—'}</div><div class="hint">${(p?.cacheSavingsUsd ?? 0) > 0 ? `${t('已省')} ${fmtUsd(p.cacheSavingsUsd)}` : t('越高越省额度')}</div></div>
-    </div>
-    <div class="card req-cache-row">
-      <div class="req-stat"><span class="label">${t('请求数')}</span><span class="val">${fmtTokens(p?.requestCount)}</span></div>
-      <div class="req-stat"><span class="label">${t('平均单次 Token')}</span><span class="val">${avg === null ? '—' : fmtTokens(avg)}</span></div>
-      <div class="req-stat"><span class="label">${t('输出速度')}</span><span class="val">${fmtTps(p?.avgOutputTps)}</span></div>
-      <div class="req-stat"><span class="label">${t('月费用预测')}</span><span class="val">${monthlyCost === null ? '—' : fmtUsd(monthlyCost)}</span></div>
-      <div class="req-actions">
-        <button class="btn small" id="usage-detail">${t('请求明细…')}</button>
-        <button class="btn small" id="usage-export-summary">${t('导出汇总 JSON')}</button>
-        <button class="btn small" id="usage-export-events">${t('导出请求明细 JSON')}</button>
-        <button class="btn small" id="usage-export-csv">${t('导出明细 CSV')}</button>
-      </div>
-    </div>
-    <div class="grid cols-2">
-      <div class="card"><h2>${t('趋势')}</h2><div class="trend">${trendBars(p?.dailyTrends)}</div></div>
-      <div class="card"><h2>${t('Token 明细')}</h2>${tokenBreakdownRows(p)}</div>
-    </div>
-    <div class="card">
-      <div class="card-head-row">
-        <h2>${t('费用环图')}</h2>
-        ${p?.hasThinkingEffortVariants ? `
-        <div class="seg-toggle">
-          <button data-bmode="model" class="${!showEffort ? 'active' : ''}">${t('按模型')}</button>
-          <button data-bmode="effort" class="${showEffort ? 'active' : ''}">${t('按思考档')}</button>
-        </div>` : ''}
-      </div>
-      ${costDonut(rows, showEffort)}
-    </div>
-    <div class="card"><h2>${t(showEffort ? '按思考档' : '按模型')}</h2>${modelUsageTable(rows, { showEffort })}</div>
-    <div style="font-size:12px;color:var(--fg-faint);text-align:right;margin-top:6px;">${t('数据来源：本地会话数据库只读账本（兼容 antigravity-cli 归因元数据）')}</div>`;
-
-  el('usage-equiv').onclick = () => openEquivalenceModal(activeAcct?.id);
-  for (const btn of root.querySelectorAll('[data-period]')) {
-    btn.onclick = async () => {
-      state.usagePeriod = btn.dataset.period;
-      state.usagePeriodPopover = false;
-      await refreshUsage();
-      await renderUsage();
-    };
-  }
-  el('usage-custom-btn').onclick = async () => {
-    state.usagePeriodPopover = !state.usagePeriodPopover;
-    await renderUsage();
-  };
-  if (state.usagePeriodPopover) {
-    for (const btn of root.querySelectorAll('[data-cycle-idx]')) {
-      btn.onclick = async () => {
-        const c = cycleButtons[Number(btn.dataset.cycleIdx)];
-        if (!c || !c.isAvailable) return;
-        state.usagePeriod = 'custom';
-        state.usageCustom = {
-          startSec: c.startSec,
-          endExclusiveSec: c.endExclusiveSec,
-          cycleWindow: c.window,
-          cycleFamily: c.familyKey,
-          cycleResetTime: c.resetTimeIso,
-          label: c.buttonShortTitle || c.menuTitle,
-        };
-        state.usagePeriodPopover = false;
-        await refreshUsage();
-        await renderUsage();
-      };
-    }
-    for (const btn of root.querySelectorAll('[data-preset]')) {
-      btn.onclick = async () => {
-        state.usagePeriod = 'custom';
-        state.usageCustom = presetDateRange(btn.dataset.preset);
-        state.usagePeriodPopover = false;
-        await refreshUsage();
-        await renderUsage();
-      };
-    }
-    el('custom-apply').onclick = async () => {
-      const s = el('custom-start').value;
-      const e = el('custom-end').value;
-      state.usagePeriod = 'custom';
-      state.usageCustom = { startDate: s, endDate: e, label: `${s} ~ ${e}` };
-      state.usagePeriodPopover = false;
-      await refreshUsage();
-      await renderUsage();
-    };
-  }
-  for (const btn of root.querySelectorAll('[data-bmode]')) {
-    btn.onclick = async () => {
-      state.usageBreakdownMode = btn.dataset.bmode;
-      await renderUsage();
-    };
-  }
-  el('usage-detail').onclick = () => openDetailModal();
-  el('usage-export-summary').onclick = () => exportUsageJson('summary');
-  el('usage-export-events').onclick = () => exportUsageJson('events');
-  el('usage-export-csv').onclick = () => exportUsageJson('events_csv');
+function renderUsage() {
+  return renderUsagePage({
+    state,
+    el,
+    langIsEn,
+    usageRequestParams,
+    normalizeUsagePeriodView,
+    extractSummaryMetrics,
+    projectMonthlyCost,
+    trendBars,
+    tokenBreakdownRows,
+    costDonut,
+    modelUsageTable,
+    refreshUsage,
+    openEquivalenceModal,
+    openDetailModal,
+    exportUsageJson,
+  });
 }
 
 function trendBars(trends) {

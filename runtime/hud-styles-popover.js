@@ -414,6 +414,32 @@ export const HUD_STYLES_POPOVER_CSS = `
   display: none !important;
 }
 
+.hud-val-danger {
+  color: var(--hud-danger-color, #DC2626);
+  font-weight: 600;
+}
+
+.hud-popover-advice-note {
+  margin-top: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(217, 119, 6, 0.28);
+  background: rgba(217, 119, 6, 0.08);
+  font-size: 10.5px;
+  color: var(--hud-warn-color);
+  line-height: 1.4;
+}
+
+.hud-popover-advice-note[data-advice-level="danger"] {
+  border-color: rgba(220, 38, 38, 0.34);
+  background: rgba(220, 38, 38, 0.09);
+  color: var(--hud-danger-color, #DC2626);
+}
+
+.hud-popover-advice-note[hidden] {
+  display: none !important;
+}
+
 /* Popover 3: Orchestrator 双阶段 / 多模型独立上下文对照区 */
 .hud-ctx-stages-wrap[hidden] {
   display: none !important;

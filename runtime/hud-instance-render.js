@@ -45,6 +45,7 @@ export function hudInstanceApplyMetricsToDom(inst, metrics) {
   const s = metrics.session || {};
   const t = metrics.tokens || {};
   const c = metrics.context || {};
+  const d = metrics.diagnostics || {};
   const b = c.breakdown || {};
   const isRemoteUnbridged = metrics.availability === 'remote_unbridged';
   const isRemoteStale = metrics.availability === 'remote_stale';
@@ -152,6 +153,32 @@ export function hudInstanceApplyMetricsToDom(inst, metrics) {
   if (cacheLabelEl) cacheLabelEl.textContent = inst.t('cacheLabel');
   setElText(cacheValEl, formatPercent(t.cacheHitRate, t.cacheHitRateFormatted, 0));
 
+  // 2b. 异常缓存击穿徽标（同模型 TTL 内连续高未缓存且低命中时触发，纯只读轻提示）
+  const tokensCapsule = q('.capsule-tokens');
+  const cacheBustBadgeEl = q('#hud-cache-bust-badge');
+  const cacheBustActive = hasTelemetry && d.cacheBustActive === true;
+  const cacheBustCount = hasTelemetry ? finiteInt(d.cacheBustCount) : 0;
+  if (cacheBustBadgeEl) {
+    if (cacheBustActive) {
+      cacheBustBadgeEl.textContent = inst.t('cacheBustBadgeText');
+      cacheBustBadgeEl.removeAttribute('hidden');
+      cacheBustBadgeEl.setAttribute('data-cache-bust', 'true');
+      cacheBustBadgeEl.setAttribute('data-cache-bust-count', String(Math.max(1, cacheBustCount)));
+      cacheBustBadgeEl.setAttribute(
+        'aria-label',
+        inst.t('cacheBustBadgeAria', { count: formatDetailCompactNumber(Math.max(1, cacheBustCount)) })
+      );
+      tokensCapsule?.classList?.add('has-cache-bust');
+    } else {
+      cacheBustBadgeEl.textContent = '';
+      cacheBustBadgeEl.setAttribute('hidden', '');
+      cacheBustBadgeEl.removeAttribute('data-cache-bust');
+      cacheBustBadgeEl.removeAttribute('data-cache-bust-count');
+      cacheBustBadgeEl.removeAttribute('aria-label');
+      tokensCapsule?.classList?.remove('has-cache-bust');
+    }
+  }
+
   // 3. 更新分段 3 (上下文实况 + 左侧上下文压缩次数徽章)
   const ctxCapsule = q('.capsule-context');
   const compBadgeEl = q('#hud-compaction-badge');
@@ -175,7 +202,7 @@ export function hudInstanceApplyMetricsToDom(inst, metrics) {
       : '';
   const showMultiModel = hasTelemetry && Boolean(c.isMultiModel && visibleStages.length > 0 && validShortLabel);
   const activeStageObj = stages.find((st) => st && st.isActive);
-  const sessionCompCount = !hasTelemetry ? 0 : finiteInt(s.compactionCount);
+  const sessionCompCount = !hasTelemetry ? 0 : Math.max(finiteInt(s.compactionCount), finiteInt(d.compactionCount));
   const hasPerModelCompaction =
     isRawNumber(c.activeModelCompactionCount) ||
     stages.some((st) => st && isRawNumber(st.compactionCount));
@@ -510,6 +537,40 @@ export function hudInstanceApplyMetricsToDom(inst, metrics) {
   q('#val-est-cost')?.setAttribute('aria-description', inst.t('descEstCost'));
   q('#val-cache-saved')?.setAttribute('aria-description', inst.t('descCacheSaved'));
 
+  const cacheBustRow = q('#row-cache-bust');
+  setTxt('#lbl-cache-bust', inst.t('lblCacheBust'));
+  if (cacheBustRow) {
+    if (hasTelemetry && cacheBustCount > 0) {
+      cacheBustRow.removeAttribute('hidden');
+      const bustCountText = formatDetailCompactNumber(cacheBustCount);
+      const lossText = isRawNumber(d.cacheBustLossUsd) && d.cacheBustLossUsd > 0
+        ? compactUsd(d.cacheBustLossUsd).replace(/^~\s*/, '')
+        : '';
+      setTxt(
+        '#val-cache-bust',
+        lossText
+          ? inst.t('cacheBustRowValueWithLoss', { count: bustCountText, loss: lossText })
+          : inst.t('cacheBustRowValue', { count: bustCountText })
+      );
+    } else {
+      cacheBustRow.setAttribute('hidden', '');
+      setTxt('#val-cache-bust', '—');
+    }
+  }
+  const tokensAdviceEl = q('#hud-tokens-advice-note');
+  if (tokensAdviceEl) {
+    if (cacheBustActive) {
+      const adviceText = (isZh ? d.adviceZh : d.adviceEn) || inst.t('adviceCacheBustNewChat');
+      tokensAdviceEl.textContent = adviceText;
+      tokensAdviceEl.setAttribute('data-advice-level', 'danger');
+      tokensAdviceEl.removeAttribute('hidden');
+    } else {
+      tokensAdviceEl.textContent = '';
+      tokensAdviceEl.removeAttribute('data-advice-level');
+      tokensAdviceEl.setAttribute('hidden', '');
+    }
+  }
+
   // 6. 更新 Popover 3 (当前上下文实况 - 100% 真实底层数据)
   const activeRole = activeStageObj?.role;
   const hasActiveRole = activeRole === 'planner' || activeRole === 'executor';
@@ -639,6 +700,31 @@ export function hudInstanceApplyMetricsToDom(inst, metrics) {
     }
   }
 
+  const ctxAdviceEl = q('#hud-ctx-advice-note');
+  if (ctxAdviceEl) {
+    let ctxAdvice = '';
+    let ctxAdviceLevel = 'warn';
+    if (cacheBustActive) {
+      ctxAdvice = (isZh ? d.adviceZh : d.adviceEn) || inst.t('adviceCacheBustNewChat');
+      ctxAdviceLevel = 'danger';
+    } else if (hasContextUsage && ratioClamped >= 0.85) {
+      ctxAdvice = (isZh ? d.adviceZh : d.adviceEn) || inst.t('adviceHighContextNewChat');
+      ctxAdviceLevel = 'danger';
+    } else if (hasTelemetry && sessionCompCount >= 2) {
+      ctxAdvice = (isZh ? d.adviceZh : d.adviceEn) || inst.t('adviceCompactedTrimContext', { count: formatDetailCompactNumber(sessionCompCount) });
+      ctxAdviceLevel = 'warn';
+    }
+    if (ctxAdvice) {
+      ctxAdviceEl.textContent = ctxAdvice;
+      ctxAdviceEl.setAttribute('data-advice-level', ctxAdviceLevel);
+      ctxAdviceEl.removeAttribute('hidden');
+    } else {
+      ctxAdviceEl.textContent = '';
+      ctxAdviceEl.removeAttribute('data-advice-level');
+      ctxAdviceEl.setAttribute('hidden', '');
+    }
+  }
+
   const nextContextWide = Boolean(
     hasTelemetry && (showMultiModel || (hasActiveRole && Boolean(validShortLabel)))
   );
@@ -717,7 +803,7 @@ export function hudInstanceApplyMetricsToDom(inst, metrics) {
     popTokens.setAttribute('aria-label', inst.t('popoverTokensAria'));
     popTokens.setAttribute(
       'data-exact-summary',
-      `total=${finiteInt(t.totalTokens)}; uncachedInput=${finiteInt(t.uncachedInputTokens)}; cachedRead=${finiteInt(t.cachedReadTokens)}; cacheWrite=${finiteInt(t.cacheWriteTokens)}; output=${finiteInt(t.outputTokens)}; reasoning=${finiteInt(t.reasoningTokens)}; reply=${finiteInt(t.candidateTokens)}`
+      `total=${finiteInt(t.totalTokens)}; uncachedInput=${finiteInt(t.uncachedInputTokens)}; cachedRead=${finiteInt(t.cachedReadTokens)}; cacheWrite=${finiteInt(t.cacheWriteTokens)}; output=${finiteInt(t.outputTokens)}; reasoning=${finiteInt(t.reasoningTokens)}; reply=${finiteInt(t.candidateTokens)}; cacheBust=${finiteInt(cacheBustCount)}`
     );
   }
   if (popContext) {

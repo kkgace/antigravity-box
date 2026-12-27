@@ -27,6 +27,10 @@ import { bt, getActiveLocale } from './i18n.js';
 import { cleanHostLabel } from './ssh-context.js';
 import { buildRemoteEnvironmentId } from './remote-usage-sync.js';
 import type { RemoteSessionState } from './controller.js';
+import {
+  sanitizeSessionFileName,
+  type UsageSessionDiagnosticsReport,
+} from './usage-diagnostics.js';
 
 /** 套餐枚举统一收口；空值/未知值一律回落到“待确认”，空串不得穿透 IPC。 */
 export function normalizeSubscriptionTier(value: unknown): string {
@@ -1261,4 +1265,50 @@ export class EnvironmentRegistry {
       remoteSessions: remoteSessionsPayload.map(item => item.payload),
     };
   }
+}
+
+/**
+ * 脱敏投影会话级用量诊断结果，确保跨 IPC 边界零路径、零正文、零凭证泄露。
+ */
+export function projectUsageSessionDiagnostics(
+  report: UsageSessionDiagnosticsReport,
+): UsageSessionDiagnosticsReport {
+  return {
+    period: String(report.period || 'all'),
+    generated_at: Number.isFinite(report.generated_at) ? report.generated_at : Math.floor(Date.now() / 1000),
+    sort_by: report.sort_by,
+    tag_filter: report.tag_filter,
+    query: String(report.query ?? '').slice(0, 128),
+    thresholds: { ...report.thresholds },
+    overview: { ...report.overview },
+    sessions: report.sessions.map((s) => {
+      const safeFile = sanitizeSessionFileName(s.db_file);
+      const safeId = (sanitizeSessionFileName(s.session_id) ?? s.session_id)
+        .replace(/[\\/]+/g, '')
+        .slice(0, 96);
+      const safeLabel = String(s.session_label || safeId)
+        .replace(/[\\/]+/g, '')
+        .slice(0, 48);
+      const safeEnvLabel = s.environment_label
+        ? s.environment_label
+            .split(',')
+            .map((part) => cleanHostLabel(part.trim()) || part.trim())
+            .filter(Boolean)
+            .join(', ')
+        : '';
+      return {
+        ...s,
+        session_id: safeId || 'unknown-session',
+        session_label: safeLabel || 'unknown-session',
+        db_file: safeFile,
+        environment_label: safeEnvLabel,
+        models: [...s.models],
+        culprit_tags: [...s.culprit_tags],
+        effort_distribution: s.effort_distribution.map((item) => ({ ...item })),
+        compaction_events: s.compaction_events.map((item) => ({ ...item })),
+        cache_bust_turns: s.cache_bust_turns.map((item) => ({ ...item })),
+        anomaly_turns: s.anomaly_turns.map((item) => ({ ...item })),
+      };
+    }),
+  };
 }

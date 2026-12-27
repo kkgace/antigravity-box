@@ -166,6 +166,26 @@ export function createRouter(backend: Backend, hud?: HudService, hooks: RouterHo
       });
       return { events };
     },
+    usage_session_diagnostics: async (p) => {
+      const diagnostics = await backend.usageSessionDiagnostics({
+        period: typeof p?.period === 'string' ? p.period : 'all',
+        query: typeof p?.query === 'string' ? p.query : '',
+        sortBy: typeof p?.sortBy === 'string' ? p.sortBy : undefined,
+        tagFilter: typeof p?.tagFilter === 'string' ? p.tagFilter : undefined,
+        limit: p?.limit !== undefined ? Math.min(500, Math.max(1, Number(p.limit) || 200)) : 200,
+        force: p?.force === true,
+        accountId: typeof p?.accountId === 'string' && p.accountId ? p.accountId : undefined,
+        environmentId: typeof p?.environmentId === 'string' && p.environmentId ? p.environmentId : undefined,
+        startDate: p?.startDate,
+        endDate: p?.endDate,
+        startSec: p?.startSec,
+        endExclusiveSec: p?.endExclusiveSec,
+        cycleWindow: p?.cycleWindow,
+        cycleFamily: p?.cycleFamily,
+        cycleResetTime: p?.cycleResetTime,
+      });
+      return { diagnostics };
+    },
     usage_cancel: async () => ({ cancelled: backend.usageManager.cancelRead() }),
     usage_snapshot_release: async (p) => {
       backend.usageManager.releaseSnapshot(String(p?.id));

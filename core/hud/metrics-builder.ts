@@ -38,6 +38,7 @@ import {
   isStepCompleted,
 } from './step-parser.js';
 import { resolveContextStagesAndActiveSlot, type LiveHudContextInfo } from './context-stages.js';
+import { computeHudSessionDiagnostics, type HudStepDiagnosticInput } from '../usage-diagnostics.js';
 
 const TURN_STEP_HANDOFF_GRACE_SEC = 600;
 
@@ -281,6 +282,7 @@ export function buildConversationHudMetrics(input: ComputeHudMetricsInput): Conv
   }> = [];
   let turns = 0;
   let compactionCount = 0;
+  let lastCompactionAt: number | null = null;
   let lastUserStepIdx = -1;
   let lastUsageContextStepIdx = -1;
   let trailingActiveModelStep:
@@ -296,6 +298,16 @@ export function buildConversationHudMetrics(input: ComputeHudMetricsInput): Conv
     }
     if (stepType === 23 && (rawStatus === 3 || rawStatus === 5)) {
       compactionCount++;
+      const cpTs =
+        step.t_end ??
+        step.endTimeSeconds ??
+        step.completedAtSeconds ??
+        step.t_start ??
+        step.startTimeSeconds ??
+        step.createdAtSeconds;
+      if (validSeconds(cpTs) && cpTs > 0 && (lastCompactionAt === null || cpTs > lastCompactionAt)) {
+        lastCompactionAt = cpTs;
+      }
       compactionContextEntries.push({
         step,
         precedingUsageIndex: usageContextEntries.length - 1,
@@ -541,6 +553,7 @@ export function buildConversationHudMetrics(input: ComputeHudMetricsInput): Conv
   let lastExplicitMainStepModel = '';
   const pricingLookupMemo = new Map<string, ReturnType<typeof lookupPricingEntry>>();
   const resolvedPriceMemo = new Map<string, ReturnType<typeof resolvePricingFromTable>>();
+  const foregroundDiagnosticSteps: HudStepDiagnosticInput[] = [];
   for (const item of usageStepsForCost) {
     const step = item.step;
     const explicitStepModel = resolveExplicitStepModel(step);
@@ -599,6 +612,17 @@ export function buildConversationHudMetrics(input: ComputeHudMetricsInput): Conv
     const effectivePrice = price
       ? resolveContextTierPricing(price, item.rawInput + item.cached + item.written)
       : null;
+    if (!item.isChildStep) {
+      foregroundDiagnosticSteps.push({
+        timestampSeconds: stepTs ?? null,
+        model: stepModel || defaultFallbackModel || 'unknown',
+        uncachedInputTokens: item.rawInput,
+        cachedTokens: item.cached,
+        cacheWriteTokens: item.written,
+        outputTokens: item.output,
+        price: effectivePrice,
+      });
+    }
     if (!effectivePrice || (item.written > 0 && !Number.isFinite(effectivePrice.cacheWrite))) {
       if (item.rawInput + item.cached + item.written + item.output > 0) {
         unpricedUsageSteps++;
@@ -1019,6 +1043,13 @@ export function buildConversationHudMetrics(input: ComputeHudMetricsInput): Conv
       ? contextSteps.length + Math.max(steps.length - contextSteps.length, resolvedSubagentSteps)
       : steps.length + Math.max(0, resolvedSubagentSteps));
 
+  const hudDiagnostics = computeHudSessionDiagnostics({
+    steps: foregroundDiagnosticSteps,
+    explicitCompactionCount: compactionCount,
+    explicitLastCompactionAt: lastCompactionAt,
+    usedRatio: hasObservedStepPrompt ? usedRatio : 0,
+  });
+
   return {
     conversationId: input.conversationId || 'default',
     ...(input.paneSlotId ? { paneSlotId: input.paneSlotId } : {}),
@@ -1169,5 +1200,6 @@ export function buildConversationHudMetrics(input: ComputeHudMetricsInput): Conv
         messageRatio: 0,
       },
     },
+    diagnostics: hudDiagnostics,
   };
 }

@@ -32,7 +32,14 @@ import {
   projectAccountForIpcNormalized,
   projectQuotaContract,
   projectUsagePeriodSummary,
+  projectUsageSessionDiagnostics,
 } from '../core/ipc-projections.js';
+import {
+  diagnoseUsageSessions,
+  type SessionSortBy,
+  type TagFilter,
+  type UsageSessionDiagnosticsReport,
+} from '../core/usage-diagnostics.js';
 import {
   buildQuotaCycleOptions,
   evaluateQuotaPoolEquivalence,
@@ -124,6 +131,8 @@ export interface UsageQueryOptions {
   snapshotId?: string;
   pinSnapshot?: boolean;
   cursor?: string;
+  sortBy?: SessionSortBy;
+  tagFilter?: TagFilter;
 }
 
 export class Backend {
@@ -591,6 +600,41 @@ export class Backend {
       customRange,
       opts.cursor,
     );
+  }
+
+  /** 会话级用量体检与高耗元凶诊断（Prompt Cache 击穿、上下文压缩追踪、三类高耗元凶打标；纯只读脱敏）。 */
+  async usageSessionDiagnostics(
+    opts: UsageQueryOptions = {},
+  ): Promise<UsageSessionDiagnosticsReport> {
+    const period = ['today', '7d', '30d', 'all', 'custom'].includes(String(opts.period)) ? String(opts.period) : 'all';
+    const customRange = this.resolveCustomRangeInput({ ...opts, period });
+    await this.syncAccountContextToUsage({ forceProbe: Boolean(opts.force) });
+    // 确保本地会话库已完成增量同步入账（未强制刷新时复用缓存，轻量不阻塞）
+    await this.usageManager.getUsageSummary(
+      Boolean(opts.force),
+      opts.accountId,
+      opts.environmentId,
+      customRange,
+    ).catch(() => null);
+    const [events, prices, accountListResult] = await Promise.all([
+      this.usageManager.loadLedgerEvents(),
+      this.usageManager.getBillingPricingTable(),
+      this.accountsManager.listAccounts().catch(() => ({ accounts: [] as Array<{ id: string; email?: string | null }> })),
+    ]);
+    const accountSummaries = Array.isArray(accountListResult?.accounts) ? accountListResult.accounts : [];
+    const report = diagnoseUsageSessions(events, {
+      period,
+      customRange,
+      accountId: opts.accountId,
+      environmentId: opts.environmentId,
+      query: typeof opts.query === 'string' ? opts.query : '',
+      sortBy: opts.sortBy,
+      tagFilter: opts.tagFilter,
+      limit: typeof opts.limit === 'number' ? opts.limit : 200,
+      prices,
+      knownAccounts: accountSummaries.map((a) => ({ id: a.id, email: a.email ?? undefined })),
+    });
+    return projectUsageSessionDiagnostics(report);
   }
 
   /** 官方额度等效估算：针对指定（或当前活动）账号计算各模型池 5h / 周满额等效用量。 */
