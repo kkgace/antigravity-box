@@ -24,6 +24,7 @@ import {
 import { AgentTaskNotifier } from '../core/agent-notifier.js';
 import type { HudAgentActivitySignal } from '../core/hud/types.js';
 import { detectAntigravityForegroundFocus } from '../windows/foreground.js';
+import { disposeResidentPsWorker } from '../windows/ps-worker.js';
 import { cacheDir, defaultGeminiDir, stateDir } from '../windows/paths.js';
 import {
   assertTrustedSender,
@@ -830,6 +831,7 @@ if (!gotLock) {
       Promise.allSettled([
         hud ? hud.stop() : Promise.resolve(),
         backend ? backend.shutdown() : Promise.resolve(),
+        disposeResidentPsWorker(1500),
       ]),
       new Promise<void>((resolve) => {
         timer = setTimeout(resolve, QUIT_SHUTDOWN_TIMEOUT_MS);
@@ -840,6 +842,10 @@ if (!gotLock) {
       shutdownCompleted = true;
       app.exit(0);
     });
+  });
+
+  app.on('will-quit', () => {
+    void disposeResidentPsWorker(800).catch(() => {});
   });
 
   process.on('unhandledRejection', (reason) => {

@@ -663,6 +663,40 @@ export function createRouter(backend: Backend, hud?: HudService, hooks: RouterHo
       return result;
     },
 
+    // P2-1: Windows 环境深度体检、一键脱敏诊断报告与引导式调试快捷方式。
+    doctor_run: async () => {
+      const hudStatus = hud ? await hud.status().catch(() => null) : null;
+      const report = await backend.runDoctor({ hudStatus });
+      return { report };
+    },
+    doctor_copy_report: async (p) => {
+      const hudStatus = hud ? await hud.status().catch(() => null) : null;
+      const { reportText } = await backend.buildDoctorReport({
+        hudStatus,
+        forceRefresh: p?.force === true,
+      });
+      clipboard.writeText(reportText);
+      return {
+        copied: true,
+        bytes: Buffer.byteLength(reportText, 'utf8'),
+        reportText,
+      };
+    },
+    doctor_create_shortcut: async (p) => {
+      const rawTarget = typeof p?.target === 'string' ? p.target.trim() : '';
+      if (rawTarget !== 'desktop' && rawTarget !== 'start_menu') {
+        throw new Error('仅允许在桌面 (desktop) 或开始菜单 (start_menu) 创建调试快捷方式');
+      }
+      const res = await backend.createDoctorDebugShortcut(rawTarget);
+      return {
+        created: res.created,
+        target: res.target,
+        shortcutName: res.shortcutName,
+        displayLocation: res.displayLocation,
+        arguments: res.arguments,
+      };
+    },
+
     prompts_list: async (p) => {
       const res = await backend.promptLibrary.list({
         query: typeof p?.query === 'string' ? p.query : undefined,

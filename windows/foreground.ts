@@ -8,6 +8,8 @@ import {
   ensureCompiledCSharpAssembly,
   runPowerShellScriptViaStdin,
 } from './shell.js';
+import { invokeResidentPsWorker } from './ps-worker.js';
+import { Win32HelperError } from './errors.js';
 
 export interface ForegroundFocusState {
   isAntigravityFocused: boolean;
@@ -309,6 +311,29 @@ async function runNativeWin32ForegroundProbe(
   appPath: string,
   timeoutMs: number,
 ): Promise<ForegroundProbeRawResult> {
+  if (process.platform === 'win32') {
+    try {
+      const stdout = await invokeResidentPsWorker({
+        module: 'foreground',
+        csharpSource: CSHARP_FOREGROUND_SOURCE,
+        typeName: 'AgbForegroundWin32',
+        method: 'foreground.probe',
+        params: { appPath },
+        timeoutMs,
+      });
+      return parseForegroundProbeOutput(stdout);
+    } catch (error) {
+      if (error instanceof Win32HelperError && error.code === 'HELPER_TIMEOUT') {
+        return {
+          ok: false,
+          foregroundPid: null,
+          reason: error.message.slice(0, 120),
+        };
+      }
+      // 常驻 Worker 异常时降级至单次 PowerShell 调用
+    }
+  }
+
   const cachedAsm = await ensureCompiledCSharpAssembly('agb-foreground', CSHARP_FOREGROUND_SOURCE);
   const loader = buildVerifiedAssemblyLoadSnippet(cachedAsm, CSHARP_FOREGROUND_SOURCE);
   const script = `

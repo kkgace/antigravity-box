@@ -1317,9 +1317,10 @@ export class AccountsManager {
   /**
    * 提取账号指定模型的可用额度百分比（结合 5 小时与周额度进行双窗口熔合与硬拦截）
    */
-  getAccountRemaining(account: Account, monitoredModel = 'all'): number | null {
+  getAccountRemaining(account: Account, monitoredModel = 'all', nowMs?: number): number | null {
     return computeAccountRemaining(account, monitoredModel, {
       staleAfterSeconds: this.getConfiguredQuotaStaleSeconds(),
+      ...(typeof nowMs === 'number' ? { nowMs } : {}),
     });
   }
 
@@ -1371,7 +1372,7 @@ export class AccountsManager {
 
     const nowMs = options?.nowMs ?? Date.now();
     const effectiveModel = resolveEffectiveMonitoredModel(currentAccount, cfg.monitored_model);
-    const currentRem = this.getAccountRemaining(currentAccount, effectiveModel);
+    const currentRem = this.getAccountRemaining(currentAccount, effectiveModel, nowMs);
     const isLow = currentRem !== null && currentRem <= cfg.reserve_percentage;
 
     const candidateIds = cfg.candidate_account_ids.length > 0

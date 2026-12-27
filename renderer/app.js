@@ -22,6 +22,7 @@ import { renderConversationsPage } from './pages/conversations.js';
 import { renderCustomizationsPage } from './pages/customizations.js';
 import { renderPromptsPage } from './pages/prompts.js';
 import { renderStoragePage } from './pages/storage.js';
+import { renderDoctorPage } from './pages/doctor.js';
 import { renderAboutPage } from './pages/about.js';
 import { renderUsagePage } from './pages/usage.js';
 import { renderInsightsPage } from './pages/insights.js';
@@ -1287,6 +1288,12 @@ function renderStorage() {
   return renderStoragePage({ el, langIsEn, runWithSpinner });
 }
 
+/* ---------------- Doctor (环境诊断, 模块化至 pages/doctor.js) ---------------- */
+
+function renderDoctor() {
+  return renderDoctorPage({ el, runWithSpinner });
+}
+
 /* ---------------- Settings (3 大分组) ---------------- */
 
 async function renderSettings() {
@@ -1880,7 +1887,7 @@ async function refreshUsage() {
 
 function translateShell() {
   document.title = 'AntigravityBox';
-  const navMap = { overview: '总览', accounts: '账号', usage: '用量', insights: '洞察', conversations: '会话库', customizations: '规则与 MCP', prompts: '提示词库', storage: '存储', settings: '设置', about: '关于' };
+  const navMap = { overview: '总览', accounts: '账号', usage: '用量', insights: '洞察', conversations: '会话库', customizations: '规则与 MCP', prompts: '提示词库', storage: '存储', doctor: '环境诊断', settings: '设置', about: '关于' };
   for (const btn of document.querySelectorAll('.nav-item')) {
     const span = btn.querySelector('span');
     if (span) span.textContent = t(navMap[btn.dataset.target] ?? btn.dataset.target);
@@ -1963,6 +1970,7 @@ async function renderActive() {
   else if (page === 'customizations') await renderCustomizations();
   else if (page === 'prompts') await renderPrompts();
   else if (page === 'storage') await renderStorage();
+  else if (page === 'doctor') await renderDoctor();
   else if (page === 'settings') await renderSettings();
   else if (page === 'about') await renderAbout();
 }

@@ -12,6 +12,7 @@ import {
   ensureCompiledCSharpAssembly,
   runPowerShellScriptViaStdin,
 } from './shell.js';
+import { invokeResidentPsWorker } from './ps-worker.js';
 import { Win32HelperError } from './errors.js';
 
 export interface PebProcessInspectItem {
@@ -61,7 +62,7 @@ export interface Win32ProcessIdentity {
   creationTime: number | null;
 }
 
-const CSHARP_WIN32_SOURCE = String.raw`
+export const CSHARP_WIN32_SOURCE = String.raw`
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
@@ -1089,6 +1090,38 @@ ${invokeExpr}
   return runPowerShellScriptViaStdin(script, options);
 }
 
+async function invokePebWin32(
+  method: string,
+  params: Record<string, unknown>,
+  fallbackInvokeExpr: string,
+  options?: {
+    timeoutMs?: number;
+    env?: Record<string, string | undefined>;
+    maxOutputBytes?: number;
+  },
+): Promise<{ code: number; stdout: string; stderr: string }> {
+  if (process.platform === 'win32') {
+    try {
+      const stdout = await invokeResidentPsWorker({
+        module: 'peb-env',
+        csharpSource: CSHARP_WIN32_SOURCE,
+        typeName: 'AgbWin32',
+        method,
+        params,
+        timeoutMs: options?.timeoutMs,
+        maxOutputBytes: options?.maxOutputBytes,
+      });
+      return { code: 0, stdout, stderr: '' };
+    } catch (error) {
+      if (error instanceof Win32HelperError && (error.code === 'HELPER_TIMEOUT' || error.code === 'OUTPUT_TRUNCATED')) {
+        throw error;
+      }
+      // 常驻 Worker 不可用时安全降级到单次 PowerShell 调用
+    }
+  }
+  return runWin32Snippet(fallbackInvokeExpr, options);
+}
+
 /** 批量探测本机 Antigravity（及可选浏览器）同用户 64 位进程、PEB 命令行与环境变量。 */
 export async function inspectAntigravityPebs(options?: {
   includeEnv?: boolean;
@@ -1097,7 +1130,9 @@ export async function inspectAntigravityPebs(options?: {
 }): Promise<PebProcessInspectItem[]> {
   const includeEnv = options?.includeEnv !== false;
   const includeBrowsers = options?.includeBrowsers === true;
-  const res = await runWin32Snippet(
+  const res = await invokePebWin32(
+    'peb.inspectProcesses',
+    { includeEnv, includeBrowsers },
     `$out = [AgbWin32]::InspectAntigravityProcesses($${includeEnv ? 'true' : 'false'}, $${includeBrowsers ? 'true' : 'false'})\n[Console]::Out.Write($out)`,
     { timeoutMs: options?.timeoutMs ?? 12_000 },
   );
@@ -1144,7 +1179,9 @@ export async function queryWin32ProcessIdentity(pid: number, timeoutMs = 6_000):
   if (!Number.isSafeInteger(pid) || pid <= 0) {
     return { alive: false, sameUser: false, exePath: '', creationTime: null };
   }
-  const res = await runWin32Snippet(
+  const res = await invokePebWin32(
+    'peb.queryProcessIdentity',
+    { pid },
     `[Console]::Out.Write([AgbWin32]::QueryProcessIdentity([uint32]${pid}))`,
     { timeoutMs },
   );
@@ -1163,7 +1200,9 @@ export async function queryWin32ProcessIdentity(pid: number, timeoutMs = 6_000):
 
 /** 单句柄（FILE_FLAG_OPEN_REPARSE_POINT）校验 Windows 文件/目录属主与重解析点状态。 */
 export async function checkWin32FileOwner(filePath: string, timeoutMs = 8_000): Promise<FileOwnerCheckResult> {
-  const res = await runWin32Snippet(
+  const res = await invokePebWin32(
+    'peb.checkFileOwner',
+    { path: filePath },
     `[Console]::Out.Write([AgbWin32]::CheckFileOwner($env:AGB_TARGET_PATH))`,
     { timeoutMs, env: { AGB_TARGET_PATH: filePath } },
   );
@@ -1188,7 +1227,9 @@ export async function readWin32SafeFile(
   const safeMax = Math.max(1, Math.min(4 * 1024 * 1024, Math.floor(maxBytes)));
   const requiredStdoutBytes = Math.max(8 * 1024 * 1024, Math.ceil((safeMax * 4) / 3) + 262_144);
   try {
-    const res = await runWin32Snippet(
+    const res = await invokePebWin32(
+      'peb.readSafeFile',
+      { path: filePath, maxBytes: safeMax },
       `[Console]::Out.Write([AgbWin32]::ReadSafeFileB64($env:AGB_TARGET_PATH, ${safeMax}))`,
       {
         timeoutMs,
@@ -1219,7 +1260,9 @@ export async function readWin32SafeFile(
 /** 使用同步 SHFileOperationW（FO_DELETE + FOF_ALLOWUNDO）投递至 Windows 回收站，通过 Base64 传路径免疫编码乱码。 */
 export async function moveWin32PathToRecycleBin(filePath: string, timeoutMs = 15_000): Promise<'OK' | 'MISSING'> {
   const pathB64 = Buffer.from(filePath, 'utf8').toString('base64');
-  const res = await runWin32Snippet(
+  const res = await invokePebWin32(
+    'peb.moveToRecycleBin',
+    { path: filePath },
     `$p = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($env:AGB_TRASH_B64))\n[Console]::Out.Write([AgbWin32]::MoveToRecycleBin($p))`,
     { timeoutMs, env: { AGB_TRASH_B64: pathB64 } },
   );
@@ -1235,7 +1278,9 @@ export async function moveWin32PathToRecycleBin(filePath: string, timeoutMs = 15
 /** Windows DPAPI（CurrentUser 作用域）加密 UTF-8 字符串，返回 Base64 密文。 */
 export async function protectWin32Dpapi(plainText: string, timeoutMs = 8_000): Promise<string> {
   const plainB64 = Buffer.from(plainText, 'utf8').toString('base64');
-  const res = await runWin32Snippet(
+  const res = await invokePebWin32(
+    'peb.protectDpapi',
+    { plainB64 },
     `[Console]::Out.Write([AgbWin32]::ProtectDpapiB64('${plainB64}'))`,
     { timeoutMs },
   );
@@ -1253,7 +1298,9 @@ export async function unprotectWin32Dpapi(cipherB64: string, timeoutMs = 8_000):
   if (!/^[A-Za-z0-9+/=]+$/.test(cleanB64)) {
     throw new Win32HelperError('DPAPI_UNPROTECT_FAILED', 'invalid base64 cipher');
   }
-  const res = await runWin32Snippet(
+  const res = await invokePebWin32(
+    'peb.unprotectDpapi',
+    { cipherB64: cleanB64 },
     `[Console]::Out.Write([AgbWin32]::UnprotectDpapiB64('${cleanB64}'))`,
     { timeoutMs },
   );
@@ -1268,7 +1315,9 @@ export async function unprotectWin32Dpapi(cipherB64: string, timeoutMs = 8_000):
 /** 为文件或目录施加仅限当前用户 SID 的 NTFS DACL（禁用权限继承，拒绝重解析点）。 */
 export async function applyWin32CurrentUserOnlyAcl(targetPath: string, timeoutMs = 8_000): Promise<void> {
   const pathB64 = Buffer.from(targetPath, 'utf8').toString('base64');
-  const res = await runWin32Snippet(
+  const res = await invokePebWin32(
+    'peb.applyCurrentUserOnlyAcl',
+    { path: targetPath },
     `$p = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($env:AGB_ACL_PATH_B64))\n[Console]::Out.Write([AgbWin32]::ApplyCurrentUserOnlyAcl($p))`,
     { timeoutMs, env: { AGB_ACL_PATH_B64: pathB64 } },
   );
@@ -1280,7 +1329,9 @@ export async function applyWin32CurrentUserOnlyAcl(targetPath: string, timeoutMs
 /** 通过 Win32 WinVerifyTrust 核验可执行文件的 Authenticode 数字签名及证书主体信息。 */
 export async function verifyWin32Authenticode(filePath: string, timeoutMs = 10_000): Promise<AuthenticodeVerifyResult> {
   const pathB64 = Buffer.from(filePath, 'utf8').toString('base64');
-  const res = await runWin32Snippet(
+  const res = await invokePebWin32(
+    'peb.verifyAuthenticode',
+    { path: filePath },
     `$p = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($env:AGB_SIGN_PATH_B64))\n[Console]::Out.Write([AgbWin32]::VerifyAuthenticode($p))`,
     { timeoutMs, env: { AGB_SIGN_PATH_B64: pathB64 } },
   );

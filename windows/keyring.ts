@@ -12,6 +12,7 @@ import {
   requirePowerShell,
   runPowerShellScriptViaStdin,
 } from './shell.js';
+import { invokeResidentPsWorker } from './ps-worker.js';
 import { Win32HelperError } from './errors.js';
 
 const CRED_ERROR_NOT_FOUND = 1168;
@@ -151,9 +152,38 @@ async function defaultInvokeCredMan(
   argsB64: string[],
   timeoutMs = 8_000,
 ): Promise<string> {
+  const safeArgs = argsB64.map(a => assertValidBase64Arg(a ?? ''));
+
+  if (process.platform === 'win32') {
+    try {
+      const method =
+        action === 'read' ? 'keyring.read' : action === 'write' ? 'keyring.write' : 'keyring.delete';
+      const params: Record<string, unknown> =
+        action === 'write'
+          ? {
+              targetB64: safeArgs[0] ?? '',
+              userB64: safeArgs[1] ?? '',
+              secretB64: safeArgs[2] ?? '',
+            }
+          : { targetB64: safeArgs[0] ?? '' };
+      return await invokeResidentPsWorker({
+        module: 'keyring',
+        csharpSource: CSHARP_CREDMAN_SOURCE,
+        typeName: 'AgbCredMan',
+        method,
+        params,
+        timeoutMs,
+      });
+    } catch (error) {
+      if (error instanceof Win32HelperError && (error.code === 'HELPER_TIMEOUT' || error.code === 'OUTPUT_TRUNCATED')) {
+        throw error;
+      }
+      // 常驻 Worker 不可用时降级到单次 PowerShell 安全调用
+    }
+  }
+
   const cachedAsm = await ensureCompiledCSharpAssembly('agb-credman', CSHARP_CREDMAN_SOURCE);
   const loader = buildVerifiedAssemblyLoadSnippet(cachedAsm, CSHARP_CREDMAN_SOURCE);
-  const safeArgs = argsB64.map(a => assertValidBase64Arg(a ?? ''));
   let callExpr = '';
   if (action === 'read') {
     callExpr = `[Console]::Out.Write([AgbCredMan]::ReadB64('${safeArgs[0] ?? ''}'))`;

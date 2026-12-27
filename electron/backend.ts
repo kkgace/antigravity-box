@@ -103,6 +103,14 @@ import { DEFAULT_PROMPT_PICKER_SHORTCUT, getConfigStore, type ConfigStore } from
 import { redactWindowsPaths } from './security.js';
 import { PromptLibrary } from '../core/prompt-library.js';
 import {
+  buildSanitizedDoctorReport,
+  createDebugShortcut,
+  runEnvironmentDoctor,
+  type DebugShortcutTarget,
+  type DoctorReport,
+} from '../core/doctor.js';
+import { disposeResidentPsWorker } from '../windows/ps-worker.js';
+import {
   exportConversationsFromDir,
   type ConversationExportOptions,
   type ConversationExportResult,
@@ -209,6 +217,7 @@ export class Backend {
   private customizationsWhitelist = new Map<string, InternalWhitelistEntry>();
   private customizationsWorkspaces = new Map<string, InternalWorkspaceRecord>();
   private webhookInitPromise: Promise<void>;
+  private lastDoctorReport: DoctorReport | null = null;
 
   /** 由 Electron 壳层注入的回调函数：实时更新统计或 HUD 刷新。 */
   onRuntimePreferencesChanged: (() => void) | null = null;
@@ -1650,10 +1659,44 @@ export class Backend {
     return { accounts, usage, accountsError, usageError };
   }
 
-  /** 应用退出前优雅关闭长驻账本和 OAuth 登录回调。 */
+  /** P2-1: 运行 Windows 环境 6 项深度体检并缓存最近报告。 */
+  async runDoctor(options: { hudStatus?: Record<string, unknown> | null } = {}): Promise<DoctorReport> {
+    await this.ensureProxyReady();
+    const report = await runEnvironmentDoctor({
+      appPath: this.target.appPath,
+      profile: this.target.profile,
+      stateDir: this.stateDir,
+      hudStatus: options.hudStatus ?? null,
+    });
+    this.lastDoctorReport = report;
+    return report;
+  }
+
+  /** P2-1: 生成 Zero-PII 脱敏诊断报告文本（优先复用刚体检的报告，否则即时执行体检）。 */
+  async buildDoctorReport(options: {
+    hudStatus?: Record<string, unknown> | null;
+    forceRefresh?: boolean;
+  } = {}): Promise<{ report: DoctorReport; reportText: string }> {
+    const report =
+      !options.forceRefresh && this.lastDoctorReport
+        ? this.lastDoctorReport
+        : await this.runDoctor({ hudStatus: options.hudStatus });
+    const reportText = buildSanitizedDoctorReport(report);
+    return { report, reportText };
+  }
+
+  /** P2-1: 引导式在用户桌面或开始菜单创建独立的 Antigravity (Debug).lnk 快捷方式。 */
+  async createDoctorDebugShortcut(target: DebugShortcutTarget) {
+    return createDebugShortcut(target, {
+      appPath: this.target.appPath,
+    });
+  }
+
+  /** 应用退出前优雅关闭长驻账本、常驻 PowerShell Worker 和 OAuth 登录回调。 */
   async shutdown(): Promise<void> {
     this.conversationSearchIndex.close();
     await this.oauthLogin.close().catch(() => {});
     await this.usageManager.shutdown(3000).catch(() => {});
+    await disposeResidentPsWorker(1500).catch(() => {});
   }
 }
