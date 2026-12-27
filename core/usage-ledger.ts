@@ -19,6 +19,26 @@ export type LedgerEvent = GenerationEvent & {
 };
 /** The legacy JSON is a read-only recovery baseline; only changed rows enter the indexed store. */
 const LEDGER_IDLE_TTL_MS = 300_000;
+const CLOSE_ACTIVE_WRITE_GRACE_MAX_MS = 15_000;
+const CLOSE_ACTIVE_WRITE_GRACE_MIN_MS = 3_000;
+
+/** 纯只读账本操作白名单：跳过全局排他写锁文件，避免查询翻页与后台写入互相阻塞。 */
+export const READ_ONLY_LEDGER_OPERATIONS: ReadonlySet<string> = new Set([
+    'load',
+    'review',
+    'locks',
+    'receipts',
+    'local-source-receipts',
+    'ledger-state',
+    'version',
+    'events',
+    'count',
+    'load-quota-snapshots',
+]);
+
+function isWriteLedgerOperation(operation: string): boolean {
+    return !READ_ONLY_LEDGER_OPERATIONS.has(operation) && operation !== 'backfill-index-step';
+}
 
 export class UsageLedger {
     readonly path: string;
@@ -34,11 +54,16 @@ export class UsageLedger {
     private closedAndDrained = false;
     private pendingTerminate: Promise<void> | null = null;
     private workerQueue: Promise<unknown> = Promise.resolve();
+    private queuedWriteCount = 0;
     private inflight: {
         id: string;
+        operation: string;
+        isWrite: boolean;
         resolve: (value: any) => void;
         reject: (reason: Error) => void;
         timer: NodeJS.Timeout;
+        done: Promise<void>;
+        markDone: () => void;
     } | null = null;
 
     constructor(readonly stateDir: string) { this.path = join(stateDir, 'usage-ledger-v2.sqlite'); }
@@ -53,6 +78,7 @@ export class UsageLedger {
         if (active) {
             clearTimeout(active.timer);
             active.reject(reason ?? new Error(bt('ledger.err.worker_exited')));
+            active.markDone();
         }
         const w = this.worker;
         this.worker = null;
@@ -88,6 +114,7 @@ export class UsageLedger {
             this.scheduleIdlePark();
             if (result.ok) active.resolve(result.value);
             else active.reject(new Error(result.error));
+            active.markDone();
         });
         worker.on('error', (error: Error) => {
             this.destroyWorker(error);
@@ -203,28 +230,34 @@ export class UsageLedger {
                 if (this.pendingTerminate) await this.pendingTerminate;
             }
         };
+        const isWrite = isWriteLedgerOperation(operation);
+        if (isWrite) this.queuedWriteCount += 1;
         const execute = async (): Promise<T> => {
-            if (operation === 'backfill-index-step') {
-                this.backfillDeferredSinceMs = null;
-                if (this.closed || !existsSync(this.stateDir) || !existsSync(this.path)) {
-                    this.backfillPending = false;
-                    return { done: true, processed: 0, ready: false, progressed: false } as unknown as T;
-                }
-                try {
-                    return await withProcessLease(this.path + '.lock', runWithTerminateBarrier);
-                } catch (error) {
-                    if ((error as NodeJS.ErrnoException).code === 'ENOENT' && (!existsSync(this.stateDir) || !existsSync(this.path))) {
+            try {
+                if (operation === 'backfill-index-step') {
+                    this.backfillDeferredSinceMs = null;
+                    if (this.closed || !existsSync(this.stateDir) || !existsSync(this.path)) {
                         this.backfillPending = false;
                         return { done: true, processed: 0, ready: false, progressed: false } as unknown as T;
                     }
-                    throw error;
+                    try {
+                        return await withProcessLease(this.path + '.lock', runWithTerminateBarrier);
+                    } catch (error) {
+                        if ((error as NodeJS.ErrnoException).code === 'ENOENT' && (!existsSync(this.stateDir) || !existsSync(this.path))) {
+                            this.backfillPending = false;
+                            return { done: true, processed: 0, ready: false, progressed: false } as unknown as T;
+                        }
+                        throw error;
+                    }
                 }
+                if (!READ_ONLY_LEDGER_OPERATIONS.has(operation)) {
+                    await mkdir(this.stateDir, { recursive: true, mode: 0o700 });
+                    return await withProcessLease(this.path + '.lock', runWithTerminateBarrier);
+                }
+                return await runWithTerminateBarrier();
+            } finally {
+                if (isWrite) this.queuedWriteCount = Math.max(0, this.queuedWriteCount - 1);
             }
-            if (!['load', 'review', 'locks', 'receipts', 'local-source-receipts', 'ledger-state', 'version'].includes(operation)) {
-                await mkdir(this.stateDir, { recursive: true, mode: 0o700 });
-                return withProcessLease(this.path + '.lock', runWithTerminateBarrier);
-            }
-            return runWithTerminateBarrier();
         };
         const next = this.workerQueue.catch(() => {}).then(execute);
         this.workerQueue = next.catch(() => {});
@@ -264,7 +297,8 @@ export class UsageLedger {
     }
 
     private performRequest<T>(operation: string, events?: LedgerEvent[], options?: unknown): Promise<T> {
-        if (this.closedAndDrained) {
+        const isWrite = isWriteLedgerOperation(operation);
+        if (this.closedAndDrained || (this.closed && !isWrite)) {
             return Promise.reject(new Error('UsageLedger is closed'));
         }
         return new Promise((resolve, reject) => {
@@ -282,7 +316,9 @@ export class UsageLedger {
                     this.destroyWorker(new Error(bt('ledger.err.timeout')));
                 }
             }, timeoutMs);
-            this.inflight = { id, resolve, reject, timer };
+            let markDone!: () => void;
+            const done = new Promise<void>((res) => { markDone = res; });
+            this.inflight = { id, operation, isWrite, resolve, reject, timer, done, markDone };
             worker.postMessage({
                 id,
                 locale: getActiveLocale(),
@@ -419,6 +455,22 @@ export class UsageLedger {
         return this.request('load-quota-snapshots', undefined, options);
     }
 
+    private async waitWithTimeout(promise: Promise<unknown>, ms: number): Promise<void> {
+        if (ms <= 0) return;
+        let timer: NodeJS.Timeout | undefined;
+        try {
+            await Promise.race([
+                promise.catch(() => {}),
+                new Promise<void>((resolve) => {
+                    timer = setTimeout(resolve, ms);
+                    timer.unref?.();
+                }),
+            ]);
+        } finally {
+            if (timer) clearTimeout(timer);
+        }
+    }
+
     private async drainAndTerminateWorker(timeoutMs: number, markClosed: boolean): Promise<void> {
         if (markClosed) {
             this.closed = true;
@@ -428,35 +480,27 @@ export class UsageLedger {
         this.backfillDeferredSinceMs = null;
         this.cancelIdleBackfill();
         const waitMs = Math.max(0, Math.floor(timeoutMs));
-        let queueTimer: NodeJS.Timeout | undefined;
-        try {
-            await Promise.race([
-                this.workerQueue.catch(() => {}),
-                new Promise<void>((resolve) => {
-                    queueTimer = setTimeout(resolve, waitMs);
-                    queueTimer.unref?.();
-                }),
-            ]);
-        } finally {
-            if (queueTimer) clearTimeout(queueTimer);
+        await this.waitWithTimeout(this.workerQueue, waitMs);
+
+        // 若仍有合法写事务在途或已在关闭前入队，额外给予有界宽限窗口等待提交完成，避免粗暴终止 Worker 破坏短写事务。
+        if (this.inflight?.isWrite || this.queuedWriteCount > 0) {
+            const writeGraceMs = Math.min(
+                CLOSE_ACTIVE_WRITE_GRACE_MAX_MS,
+                Math.max(CLOSE_ACTIVE_WRITE_GRACE_MIN_MS, waitMs),
+            );
+            const activeWriteTarget = this.inflight?.isWrite ? this.inflight.done : this.workerQueue;
+            await this.waitWithTimeout(activeWriteTarget, writeGraceMs);
+            if (this.queuedWriteCount > 0) {
+                await this.waitWithTimeout(this.workerQueue, Math.min(CLOSE_ACTIVE_WRITE_GRACE_MIN_MS, writeGraceMs));
+            }
         }
+
         if (markClosed) {
             this.closedAndDrained = true;
         }
         this.destroyWorker();
         if (this.pendingTerminate) {
-            let termTimer: NodeJS.Timeout | undefined;
-            try {
-                await Promise.race([
-                    this.pendingTerminate.catch(() => {}),
-                    new Promise<void>((resolve) => {
-                        termTimer = setTimeout(resolve, Math.min(1000, waitMs));
-                        termTimer.unref?.();
-                    }),
-                ]);
-            } finally {
-                if (termTimer) clearTimeout(termTimer);
-            }
+            await this.waitWithTimeout(this.pendingTerminate, Math.max(1000, Math.min(3000, waitMs || 1000)));
         }
     }
 

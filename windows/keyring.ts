@@ -16,7 +16,7 @@ import { Win32HelperError } from './errors.js';
 
 const CRED_ERROR_NOT_FOUND = 1168;
 
-const CSHARP_CREDMAN_SOURCE = String.raw`
+export const CSHARP_CREDMAN_SOURCE = String.raw`
 using System;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -109,6 +109,37 @@ function encodeB64(value: string): string {
   return Buffer.from(value, 'utf8').toString('base64');
 }
 
+const STRICT_BASE64_RE = /^[A-Za-z0-9+/=]*$/;
+
+function assertValidBase64Arg(arg: string): string {
+  if (!STRICT_BASE64_RE.test(arg)) {
+    throw new Win32HelperError('INVALID_ARGS', 'credman protocol argument must be valid base64');
+  }
+  return arg;
+}
+
+/** 对 targetName 进行 UTF-8 Base64 编码，防止含换行或特殊字符时在协议中发生字段错位。 */
+export function encodeCredManTargetB64(service: string, account: string): string {
+  return encodeB64(targetName(service, account));
+}
+
+/** 解析 C# ReadB64 输出：区分 NOT_FOUND（null）、空凭据（""）与正常 UTF-8 凭据。 */
+export function parseCredManReadOutput(out: string): string | null {
+  const trimmed = out.trim();
+  if (trimmed === 'NOT_FOUND') return null;
+  if (trimmed.startsWith('ERR:')) {
+    const code = trimmed.slice(4);
+    throw new Win32HelperError('CRED_READ_FAILED', `credman read failed (win32 ${code})`);
+  }
+  const [status, payload] = out.split(/\r?\n/);
+  if (status?.trim() !== 'OK' || payload === undefined) return null;
+  const sepIdx = payload.indexOf('|');
+  if (sepIdx < 0) return null;
+  const blobB64 = payload.slice(0, sepIdx);
+  if (!blobB64) return '';
+  return Buffer.from(blobB64, 'base64').toString('utf8');
+}
+
 export type CredManInvokeFn = (
   action: 'read' | 'write' | 'delete',
   argsB64: string[],
@@ -122,13 +153,14 @@ async function defaultInvokeCredMan(
 ): Promise<string> {
   const cachedAsm = await ensureCompiledCSharpAssembly('agb-credman', CSHARP_CREDMAN_SOURCE);
   const loader = buildVerifiedAssemblyLoadSnippet(cachedAsm, CSHARP_CREDMAN_SOURCE);
+  const safeArgs = argsB64.map(a => assertValidBase64Arg(a ?? ''));
   let callExpr = '';
   if (action === 'read') {
-    callExpr = `[Console]::Out.Write([AgbCredMan]::ReadB64('${argsB64[0] ?? ''}'))`;
+    callExpr = `[Console]::Out.Write([AgbCredMan]::ReadB64('${safeArgs[0] ?? ''}'))`;
   } else if (action === 'write') {
-    callExpr = `[Console]::Out.Write([AgbCredMan]::WriteB64('${argsB64[0] ?? ''}', '${argsB64[1] ?? ''}', '${argsB64[2] ?? ''}'))`;
+    callExpr = `[Console]::Out.Write([AgbCredMan]::WriteB64('${safeArgs[0] ?? ''}', '${safeArgs[1] ?? ''}', '${safeArgs[2] ?? ''}'))`;
   } else {
-    callExpr = `[Console]::Out.Write([AgbCredMan]::DeleteTargetB64('${argsB64[0] ?? ''}'))`;
+    callExpr = `[Console]::Out.Write([AgbCredMan]::DeleteTargetB64('${safeArgs[0] ?? ''}'))`;
   }
   const script = `
 $ErrorActionPreference='Stop'
@@ -152,18 +184,8 @@ export class WindowsCredentialAdapter implements KeychainAdapter {
   }
 
   async readPassword(service: string, account: string): Promise<string | null> {
-    const out = await this.invokeFn('read', [encodeB64(targetName(service, account))]);
-    const trimmed = out.trim();
-    if (trimmed === 'NOT_FOUND') return null;
-    if (trimmed.startsWith('ERR:')) {
-      const code = trimmed.slice(4);
-      throw new Win32HelperError('CRED_READ_FAILED', `credman read failed (win32 ${code})`);
-    }
-    const [status, payload] = out.split('\n');
-    if (status?.trim() !== 'OK' || !payload) return null;
-    const [blobB64] = payload.split('|');
-    if (!blobB64) return null;
-    return Buffer.from(blobB64, 'base64').toString('utf8');
+    const out = await this.invokeFn('read', [encodeCredManTargetB64(service, account)]);
+    return parseCredManReadOutput(out);
   }
 
   async writePassword(service: string, account: string, password: string): Promise<void> {
@@ -176,7 +198,7 @@ export class WindowsCredentialAdapter implements KeychainAdapter {
     }
     const out = (await this.invokeFn(
       'write',
-      [encodeB64(targetName(service, account)), encodeB64(account), encodeB64(password)],
+      [encodeCredManTargetB64(service, account), encodeB64(account), encodeB64(password)],
       8_000,
     )).trim();
     if (out === 'OK') return;
@@ -191,7 +213,7 @@ export class WindowsCredentialAdapter implements KeychainAdapter {
   }
 
   async deletePasswordWithStatus(service: string, account: string): Promise<{ deleted: boolean }> {
-    const out = (await this.invokeFn('delete', [encodeB64(targetName(service, account))])).trim();
+    const out = (await this.invokeFn('delete', [encodeCredManTargetB64(service, account)])).trim();
     if (out === 'OK') return { deleted: true };
     if (out === 'NOT_FOUND') return { deleted: false };
     if (out.startsWith('ERR:')) {

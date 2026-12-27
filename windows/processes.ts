@@ -68,6 +68,113 @@ function pathMatchesPrefix(targetPath: string, prefix: string): boolean {
   return normExe === normPre || normExe.startsWith(normPre + '\\');
 }
 
+/** 对进入日志、诊断或进程快照的命令行敏感参数（CSRF/Token/口令与代理 URL 账密）进行脱敏。 */
+export function redactProcessCommandLine(cmdLine: string): string {
+  if (!cmdLine) return '';
+  let out = cmdLine.replace(
+    /--(csrf[_-]token|auth[_-]token|access[_-]token|refresh[_-]token|api[_-]key|token|password|secret|bearer)(?:=|\s+)(?:"[^"]*"|'[^']*'|[^\s"']+)/gi,
+    '--$1=[REDACTED]',
+  );
+  out = out.replace(
+    /((?:^|\s|["'])--proxy-server)(=|\s+)(?:"([^"]*)"|'([^']*)'|([^\s"']+))/gi,
+    (full, flag: string, _sep: string, dq?: string, sq?: string, bare?: string) => {
+      const raw = dq ?? sq ?? bare ?? '';
+      if (!raw.trim()) return full;
+      const clean = redactProxyEntryOrRules(raw);
+      if (clean) return `${flag}=${clean}`;
+      if (raw.includes('@')) return `${flag}=[REDACTED]`;
+      return full;
+    },
+  );
+  out = out.replace(
+    /((?:https?|socks5h?|socks4a?|socks|ftp|wss?):\/\/)[^\s/?#"';@]+@([^\s/?#"';]+)/gi,
+    '$1[REDACTED]@$2',
+  );
+  return out;
+}
+
+function parseJsonArrayOutput(stdout: string): Array<Record<string, unknown>> {
+  const trimmed = stdout.trim();
+  if (!trimmed) return [];
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (Array.isArray(parsed)) {
+      return parsed.filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object');
+    }
+    if (parsed && typeof parsed === 'object') {
+      return [parsed as Record<string, unknown>];
+    }
+  } catch {
+    return [];
+  }
+  return [];
+}
+
+/** 解析 PowerShell ConvertTo-Json 输出的进程列表，支持命令行含 | 或换行且默认脱敏敏感参数。 */
+export function parseProcessInfoJson(stdout: string, options?: { redact?: boolean }): ProcessInfo[] {
+  const shouldRedact = options?.redact !== false;
+  const list: ProcessInfo[] = [];
+  for (const item of parseJsonArrayOutput(stdout)) {
+    const pid = Number(item.pid);
+    if (!Number.isInteger(pid) || pid <= 0) continue;
+    const ppidRaw = Number(item.ppid);
+    const rawCmd = typeof item.cmd === 'string' ? item.cmd : '';
+    list.push({
+      pid,
+      ppid: Number.isInteger(ppidRaw) && ppidRaw >= 0 ? ppidRaw : 0,
+      name: typeof item.name === 'string' ? item.name : '',
+      path: normalizePath(typeof item.path === 'string' ? item.path : ''),
+      commandLine: shouldRedact ? redactProcessCommandLine(rawCmd) : rawCmd,
+    });
+  }
+  return list;
+}
+
+/** 解析 PowerShell ConvertTo-Json 输出的进程命令行快照，默认脱敏敏感参数。 */
+export function parseProcessCommandsJson(
+  stdout: string,
+  options?: { redact?: boolean },
+): { pid: number; command: string }[] {
+  const shouldRedact = options?.redact !== false;
+  const list: { pid: number; command: string }[] = [];
+  for (const item of parseJsonArrayOutput(stdout)) {
+    const pid = Number(item.pid);
+    if (!Number.isInteger(pid) || pid <= 0) continue;
+    const rawCmd = typeof item.command === 'string' ? item.command : '';
+    if (!rawCmd) continue;
+    list.push({
+      pid,
+      command: shouldRedact ? redactProcessCommandLine(rawCmd) : rawCmd,
+    });
+  }
+  return list;
+}
+
+/** 解析 PowerShell ConvertTo-Json 输出的完整进程树，命令行统一脱敏。 */
+export function parseProcessTreeJson(stdout: string): Array<{
+  pid: number;
+  ppid: number;
+  exeName: string;
+  exePath: string;
+  cmdLine: string;
+}> {
+  const list: Array<{ pid: number; ppid: number; exeName: string; exePath: string; cmdLine: string }> = [];
+  for (const item of parseJsonArrayOutput(stdout)) {
+    const pid = Number(item.pid);
+    if (!Number.isInteger(pid) || pid <= 0) continue;
+    const ppidRaw = Number(item.ppid);
+    const rawCmd = typeof item.cmd === 'string' ? item.cmd : '';
+    list.push({
+      pid,
+      ppid: Number.isInteger(ppidRaw) && ppidRaw >= 0 ? ppidRaw : 0,
+      exeName: typeof item.name === 'string' ? item.name : '',
+      exePath: normalizePath(typeof item.path === 'string' ? item.path : ''),
+      cmdLine: redactProcessCommandLine(rawCmd),
+    });
+  }
+  return list;
+}
+
 /** 查询所有符合根路径或进程名匹配的运行中 Antigravity 相关进程。 */
 export async function findProcessesUnderRoots(
   rootPaths: string[],
@@ -79,39 +186,33 @@ export async function findProcessesUnderRoots(
   }
   const script = `
 $ErrorActionPreference='SilentlyContinue'
-Get-CimInstance Win32_Process |
+[Console]::OutputEncoding=[System.Text.Encoding]::UTF8
+$items = @(Get-CimInstance Win32_Process |
   Where-Object { $_.Name -match '^(Antigravity|language_server|agy)' -or ($_.ExecutablePath -like '*antigravity*') } |
   ForEach-Object {
-    $p = $_.ExecutablePath
-    if (-not $p) { $p = '' }
-    $cl = $_.CommandLine
-    if (-not $cl) { $cl = '' }
-    [Console]::Out.Write("PID=$($_.ProcessId)|PPID=$($_.ParentProcessId)|NAME=$($_.Name)|PATH=$p|CMD=$cl\`n")
-  }
+    [pscustomobject]@{
+      pid = [int]$_.ProcessId
+      ppid = [int]$_.ParentProcessId
+      name = if ($_.Name) { [string]$_.Name } else { '' }
+      path = if ($_.ExecutablePath) { [string]$_.ExecutablePath } else { '' }
+      cmd = if ($_.CommandLine) { [string]$_.CommandLine } else { '' }
+    }
+  })
+if ($items.Count -eq 0) { [Console]::Out.Write('[]') }
+else { [Console]::Out.Write((ConvertTo-Json -InputObject $items -Compress -Depth 3)) }
 `.trim();
   const stdout = await requirePowerShell(script, { timeoutMs: 12_000 });
-  const list: ProcessInfo[] = [];
-  for (const line of stdout.split('\n')) {
-    const match = line.match(/^PID=(\d+)\|PPID=(\d+)\|NAME=([^|]*)\|PATH=([^|]*)\|CMD=(.*)$/);
-    if (!match) continue;
-    list.push({
-      pid: Number(match[1]),
-      ppid: Number(match[2]),
-      name: match[3] ?? '',
-      path: normalizePath(match[4] ?? ''),
-      commandLine: match[5] ?? '',
-    });
-  }
+  const list = parseProcessInfoJson(stdout, { redact: true });
   procCache = { at: now, value: list };
   return filterProcesses(list, rootPaths, options?.imageNames);
 }
 
-function filterProcesses(list: ProcessInfo[], rootPaths: string[], imageNames?: string[]): ProcessInfo[] {
-  const roots = rootPaths.map(normalizePath).map(p => p.toLowerCase());
-  const names = (imageNames ?? []).map(n => n.toLowerCase());
+export function filterProcesses(list: ProcessInfo[], rootPaths: string[], imageNames?: string[]): ProcessInfo[] {
+  const roots = rootPaths.map(normalizePathLower).filter(Boolean);
+  const names = (imageNames ?? []).map(n => n.toLowerCase()).filter(Boolean);
   return list.filter(p => {
-    const lower = p.path.toLowerCase();
-    if (roots.some(root => lower.startsWith(root))) return true;
+    const lower = normalizePathLower(p.path);
+    if (lower && roots.some(root => lower === root || lower.startsWith(root + '\\'))) return true;
     if (names.includes(p.name.toLowerCase())) return true;
     return false;
   });
@@ -123,24 +224,26 @@ export async function isApplicationRunning(rootPaths: string[], executableNames 
   return list.length > 0;
 }
 
-/** 获取进程命令行快照（仅用于向后兼容旧版调用）。 */
-export async function listProcessCommands(): Promise<{ pid: number; command: string }[]> {
+/** 获取进程命令行快照（仅用于向后兼容旧版调用，默认脱敏敏感参数）。 */
+export async function listProcessCommands(options?: { redact?: boolean }): Promise<{ pid: number; command: string }[]> {
   const script = `
 $ErrorActionPreference='SilentlyContinue'
-Get-CimInstance Win32_Process | ForEach-Object {
+[Console]::OutputEncoding=[System.Text.Encoding]::UTF8
+$items = @(Get-CimInstance Win32_Process | ForEach-Object {
   $cl = $_.CommandLine
   if (-not $cl) { $cl = $_.ExecutablePath }
-  if ($cl) { [Console]::Out.Write("PID=$($_.ProcessId)|CMD=$cl\`n") }
-}
+  if ($cl) {
+    [pscustomobject]@{
+      pid = [int]$_.ProcessId
+      command = [string]$cl
+    }
+  }
+})
+if ($items.Count -eq 0) { [Console]::Out.Write('[]') }
+else { [Console]::Out.Write((ConvertTo-Json -InputObject $items -Compress -Depth 3)) }
 `.trim();
   const stdout = await requirePowerShell(script, { timeoutMs: 8_000 });
-  const list: { pid: number; command: string }[] = [];
-  for (const line of stdout.split('\n')) {
-    const match = line.match(/^PID=(\d+)\|CMD=(.*)$/);
-    if (!match) continue;
-    list.push({ pid: Number(match[1]), command: match[2] ?? '' });
-  }
-  return list;
+  return parseProcessCommandsJson(stdout, { redact: options?.redact !== false });
 }
 
 /** 枚举完整活跃进程树（pid, ppid, exeName, exePath, cmdLine），供隧道与进程隔离检测。 */
@@ -153,28 +256,21 @@ export async function listProcessTree(): Promise<Array<{
 }>> {
   const script = `
 $ErrorActionPreference='SilentlyContinue'
-Get-CimInstance Win32_Process | ForEach-Object {
-  $p = $_.ExecutablePath; if (-not $p) { $p = '' }
-  $cl = $_.CommandLine; if (-not $cl) { $cl = '' }
-  [Console]::Out.Write("PID=$($_.ProcessId)|PPID=$($_.ParentProcessId)|NAME=$($_.Name)|PATH=$p|CMD=$cl\`n")
-}
+[Console]::OutputEncoding=[System.Text.Encoding]::UTF8
+$items = @(Get-CimInstance Win32_Process | ForEach-Object {
+  [pscustomobject]@{
+    pid = [int]$_.ProcessId
+    ppid = [int]$_.ParentProcessId
+    name = if ($_.Name) { [string]$_.Name } else { '' }
+    path = if ($_.ExecutablePath) { [string]$_.ExecutablePath } else { '' }
+    cmd = if ($_.CommandLine) { [string]$_.CommandLine } else { '' }
+  }
+})
+if ($items.Count -eq 0) { [Console]::Out.Write('[]') }
+else { [Console]::Out.Write((ConvertTo-Json -InputObject $items -Compress -Depth 3)) }
 `.trim();
   const stdout = await requirePowerShell(script, { timeoutMs: 10_000 });
-  const list: Array<{ pid: number; ppid: number; exeName: string; exePath: string; cmdLine: string }> = [];
-  for (const line of stdout.split('\n')) {
-    const match = line.match(/^PID=(\d+)\|PPID=(\d+)\|NAME=([^|]*)\|PATH=([^|]*)\|CMD=(.*)$/);
-    if (!match) continue;
-    const pid = Number(match[1]);
-    if (!Number.isInteger(pid) || pid <= 0) continue;
-    list.push({
-      pid,
-      ppid: Number(match[2]) || 0,
-      exeName: match[3] ?? '',
-      exePath: normalizePath(match[4] ?? ''),
-      cmdLine: (match[5] ?? '').replace(/--(csrf[_-]token|auth[_-]token|access[_-]token|refresh[_-]token|api[_-]key|token|password|secret|bearer)(?:=|\s+)(?:"[^"]*"|'[^']*'|[^\s"']+)/gi, '--$1=[REDACTED]'),
-    });
-  }
-  return list;
+  return parseProcessTreeJson(stdout);
 }
 
 /** 查询所有回环监听端口按 PID 分组。 */
@@ -308,7 +404,7 @@ export async function inspectLanguageServers(exeFilter?: string): Promise<LsInsp
       pid: item.pid,
       ppid: item.ppid,
       exePath: item.exePath,
-      cmdLine: item.cmdLine,
+      cmdLine: redactProcessCommandLine(item.cmdLine),
       ports: portsByPid.get(item.pid) ?? [],
       csrfToken: item.csrfToken,
       creationTime: item.creationTime,
@@ -334,6 +430,7 @@ export async function listAppProcesses(prefixes: string[] = []): Promise<Array<{
   exePath: string;
   cmdLine: string;
   role: 'ui' | 'detached_daemon' | 'crashpad' | 'other';
+  creationTime: number | null;
 }>> {
   const pebs = await inspectAntigravityPebs({
     includeEnv: false,
@@ -351,6 +448,7 @@ export async function listAppProcesses(prefixes: string[] = []): Promise<Array<{
     exePath: string;
     cmdLine: string;
     role: 'ui' | 'detached_daemon' | 'crashpad' | 'other';
+    creationTime: number | null;
   }> = [];
 
   for (const item of pebs) {
@@ -391,8 +489,9 @@ export async function listAppProcesses(prefixes: string[] = []): Promise<Array<{
       pid: item.pid,
       ppid: item.ppid,
       exePath: item.exePath,
-      cmdLine: item.cmdLine,
+      cmdLine: redactProcessCommandLine(item.cmdLine),
       role,
+      creationTime: item.creationTime,
     });
   }
   return results.sort((a, b) => a.pid - b.pid);

@@ -90,8 +90,9 @@ const TERMINAL_STEP_STATUSES = new Set([3, 5]);
 // 对含大量重复分块的中等 BLOB（<=64MB），在连续 chunk 读取超过阈值后只物化一次并用 subarray 零拷贝切片，
 // 避免百次内存分配与页错误开销，同时保持超大 BLOB（>64MB）的内存有界性。
 const MAX_MATERIALIZED_BLOB_BYTES = 64 * 1024 * 1024;
-// 用量离线扫描单行只投影一次并随即释放，允许更高临时物化上限以消除 >64MB 行数百次 SQLite substr 整列拷贝导致的 4s+ 超时。
-const USAGE_MAX_MATERIALIZED_BLOB_BYTES = 256 * 1024 * 1024;
+// 用量离线扫描单行只投影一次并随即释放，保持单行临时物化上限低于 Worker 堆限制以避免超大 BLOB 触发 OOM。
+const USAGE_MAX_MATERIALIZED_BLOB_BYTES = 96 * 1024 * 1024;
+export const USAGE_SCAN_MAX_TOTAL_BUFFER_BYTES = 48 * 1024 * 1024;
 const SUBSTR_FALLBACK_CALL_THRESHOLD = 3;
 
 export function createSqlBlobChunkReader(
@@ -1024,6 +1025,7 @@ if (typeof workerData?.path === 'string' && workerData.path.length > 0) {
 export interface UsageWorkerScanRequest {
   dbPath: string;
   inlineBlobLimitBytes?: number;
+  maxTotalBufferBytes?: number;
 }
 
 export interface UsageWorkerScanRow {
@@ -1038,6 +1040,7 @@ export interface UsageWorkerScanResult {
   error?: string;
   changedDuringRead?: boolean;
   countExceeded?: number;
+  bufferBudgetExceeded?: boolean;
   trajectoryType?: number;
   forkStepIndex?: number;
   forkParentCascadeId?: string;
@@ -1284,16 +1287,28 @@ export function hasInlineGenerationTimestamp(buf: Uint8Array, maxValidSec = Math
 function executeUsageScan(req: UsageWorkerScanRequest): { result: UsageWorkerScanResult; transfers: ArrayBuffer[] } {
   const inlineLimit = req.inlineBlobLimitBytes ?? 262_144;
   const maxDirectBlob = 16_777_216;
+  const maxTotalBufferBytes =
+    typeof req.maxTotalBufferBytes === 'number' && Number.isFinite(req.maxTotalBufferBytes) && req.maxTotalBufferBytes > 0
+      ? Math.floor(req.maxTotalBufferBytes)
+      : USAGE_SCAN_MAX_TOTAL_BUFFER_BYTES;
   const db = new DatabaseSync(req.dbPath, { readOnly: true });
   const transfers = new Set<ArrayBuffer>();
+  let accumulatedBytes = 0;
+  let budgetExceeded = false;
   const detachBuf = (u8: Uint8Array | null | undefined): Uint8Array | null => {
     if (!u8 || u8.byteLength === 0) return null;
+    if (accumulatedBytes + u8.byteLength > maxTotalBufferBytes) {
+      budgetExceeded = true;
+      return null;
+    }
     if (u8.buffer instanceof ArrayBuffer && u8.byteOffset === 0 && u8.byteLength === u8.buffer.byteLength) {
       transfers.add(u8.buffer);
+      accumulatedBytes += u8.byteLength;
       return u8;
     }
     const copy = Uint8Array.from(u8);
     if (copy.buffer instanceof ArrayBuffer) transfers.add(copy.buffer);
+    accumulatedBytes += copy.byteLength;
     return copy;
   };
 
@@ -1392,6 +1407,7 @@ function executeUsageScan(req: UsageWorkerScanRequest): { result: UsageWorkerSca
               USAGE_PROTO_LIMITS
             );
             const detached = detachBuf(projected.data);
+            if (budgetExceeded) break;
             if (!mayNeedSteps && (!detached || !hasInlineGenerationTimestamp(detached, maxValidSec))) {
               mayNeedSteps = true;
             }
@@ -1402,6 +1418,7 @@ function executeUsageScan(req: UsageWorkerScanRequest): { result: UsageWorkerSca
           }
         }
         const detached = detachBuf(rawBlob);
+        if (budgetExceeded) break;
         if (!mayNeedSteps && (!detached || !hasInlineGenerationTimestamp(detached, maxValidSec))) {
           mayNeedSteps = true;
         }
@@ -1422,6 +1439,7 @@ function executeUsageScan(req: UsageWorkerScanRequest): { result: UsageWorkerSca
           USAGE_PROTO_LIMITS
         );
         const detached = detachBuf(projected.data);
+        if (budgetExceeded) break;
         if (!mayNeedSteps && (!detached || !hasInlineGenerationTimestamp(detached, maxValidSec))) {
           mayNeedSteps = true;
         }
@@ -1431,6 +1449,7 @@ function executeUsageScan(req: UsageWorkerScanRequest): { result: UsageWorkerSca
           fullRowStmt ??= db.prepare('SELECT data AS data FROM gen_metadata WHERE idx = ?');
           const full = fullRowStmt.get(idx) as { data?: Uint8Array } | undefined;
           const detached = detachBuf(full?.data);
+          if (budgetExceeded) break;
           if (!mayNeedSteps && (!detached || !hasInlineGenerationTimestamp(detached, maxValidSec))) {
             mayNeedSteps = true;
           }
@@ -1440,6 +1459,22 @@ function executeUsageScan(req: UsageWorkerScanRequest): { result: UsageWorkerSca
           genRows.push({ idx, size, data_blob: null });
         }
       }
+    }
+
+    if (budgetExceeded) {
+      endReadTx();
+      return {
+        result: {
+          ok: false,
+          bufferBudgetExceeded: true,
+          error: bt('scanner.err.batch_budget_exceeded'),
+          ...forkMetaFields,
+          genRows: [],
+          stepSchemaOk: true,
+          stepRows: [],
+        },
+        transfers: [],
+      };
     }
 
     let stepSchemaOk = true;
@@ -1467,7 +1502,26 @@ function executeUsageScan(req: UsageWorkerScanRequest): { result: UsageWorkerSca
             }
             if (size <= 0) continue;
             if (size <= inlineLimit) {
-              stepRows.push({ idx, size, data_blob: detachBuf(sraw.data_blob) });
+              const rawStepBlob = sraw.data_blob as Uint8Array | null | undefined;
+              if (rawStepBlob && size > 16_384) {
+                try {
+                  const projected = projectProtobuf(
+                    rawStepBlob.byteLength,
+                    (offset, length) => rawStepBlob.subarray(offset, offset + length),
+                    STEP_PROJECTION,
+                    USAGE_PROTO_LIMITS
+                  );
+                  const detached = detachBuf(projected.data);
+                  if (budgetExceeded) break;
+                  stepRows.push({ idx, size, data_blob: detached, projected: true });
+                  continue;
+                } catch {
+                  // 就地投影失败时回退原始内联 BLOB
+                }
+              }
+              const detached = detachBuf(rawStepBlob);
+              if (budgetExceeded) break;
+              stepRows.push({ idx, size, data_blob: detached });
               continue;
             }
             try {
@@ -1483,12 +1537,16 @@ function executeUsageScan(req: UsageWorkerScanRequest): { result: UsageWorkerSca
                 STEP_PROJECTION,
                 USAGE_PROTO_LIMITS
               );
-              stepRows.push({ idx, size, data_blob: detachBuf(projected.data), projected: true });
+              const detached = detachBuf(projected.data);
+              if (budgetExceeded) break;
+              stepRows.push({ idx, size, data_blob: detached, projected: true });
             } catch {
               if (size <= maxDirectBlob) {
                 stepFullStmt ??= db.prepare('SELECT metadata AS data FROM steps WHERE idx = ?');
                 const full = stepFullStmt.get(idx) as { data?: Uint8Array } | undefined;
-                stepRows.push({ idx, size, data_blob: detachBuf(full?.data) });
+                const detached = detachBuf(full?.data);
+                if (budgetExceeded) break;
+                stepRows.push({ idx, size, data_blob: detached });
               } else {
                 stepRows.push({ idx, size, data_blob: null });
               }
@@ -1499,6 +1557,22 @@ function executeUsageScan(req: UsageWorkerScanRequest): { result: UsageWorkerSca
         stepSchemaOk = false;
         stepError = (err as Error).message;
       }
+    }
+
+    if (budgetExceeded) {
+      endReadTx();
+      return {
+        result: {
+          ok: false,
+          bufferBudgetExceeded: true,
+          error: bt('scanner.err.batch_budget_exceeded'),
+          ...forkMetaFields,
+          genRows: [],
+          stepSchemaOk: true,
+          stepRows: [],
+        },
+        transfers: [],
+      };
     }
 
     endReadTx();
