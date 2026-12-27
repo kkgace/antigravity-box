@@ -25,6 +25,14 @@ import { probeAgyCliTargets } from '../core/agy-cli-sync.js';
 import { computeStandbyCooldownEstimate } from '../core/account-policy.js';
 import { UsageStatsManager } from '../core/usage.js';
 import { CacheMaintenance } from '../core/maintenance.js';
+import {
+  createBackupArchive,
+  previewBackupRestore,
+  restoreBackupArchive,
+  type BackupCreateOptions,
+  type BackupScope,
+  type RestoreConflictStrategy,
+} from '../core/backup-migration.js';
 import { GoogleAccountLogin } from '../core/account-oauth.js';
 import {
   mergeLiveQuotaWithSaved,
@@ -1125,6 +1133,63 @@ export class Backend {
   /** 按快照原样恢复清理过的缓存（Antigravity 未退出时核心层会安全拒绝）。 */
   async maintenanceRestore(snapshotId: unknown) {
     return this.maintenance.restore(snapshotId);
+  }
+
+  /** P0-4: 创建会话与本地配置一致性快照备份（.zip，零凭据、SQLite VACUUM INTO 一致性导出）。 */
+  async createBackupArchive(
+    targetZipPath: string,
+    options: Omit<BackupCreateOptions, 'targetZipPath' | 'geminiDir' | 'stateDir'>,
+  ) {
+    return createBackupArchive({
+      ...options,
+      targetZipPath,
+      geminiDir: this.geminiDir,
+      stateDir: this.stateDir,
+      appVersion: options.appVersion ?? (this.appVersion || '0.2.4'),
+    });
+  }
+
+  /** P0-4: 校验 .zip 完整性与逐文件 SHA-256，并生成导入差异预览。 */
+  async previewBackupRestore(zipPath: string, options?: { selectedScopes?: BackupScope[] }) {
+    return previewBackupRestore({
+      zipPath,
+      selectedScopes: options?.selectedScopes,
+      geminiDir: this.geminiDir,
+      stateDir: this.stateDir,
+      appPath: this.target.appPath,
+    });
+  }
+
+  /** P0-4: 按选定冲突策略执行安全恢复（涉及官方数据前强制检查 Antigravity 已退出，覆盖前入回收站快照）。 */
+  async restoreBackupArchive(
+    zipPath: string,
+    options: {
+      conflictStrategy: RestoreConflictStrategy;
+      selectedScopes?: BackupScope[];
+      expectedArchiveSha256?: string;
+    },
+  ) {
+    return restoreBackupArchive({
+      zipPath,
+      conflictStrategy: options.conflictStrategy,
+      selectedScopes: options.selectedScopes,
+      expectedArchiveSha256: options.expectedArchiveSha256,
+      geminiDir: this.geminiDir,
+      stateDir: this.stateDir,
+      appPath: this.target.appPath,
+      fallbackTrashDir: join(cacheDir(), 'maintenance-trash'),
+      onBeforeBoxLedgerOverwrite: async () => {
+        const ledger = (this.usageManager as unknown as {
+          ledger?: { recycleWorker?: (ms?: number) => Promise<void> };
+        }).ledger;
+        await ledger?.recycleWorker?.(1500).catch(() => {});
+      },
+      onAfterRestore: async () => {
+        this.usageManager.invalidateCache();
+        await this.syncPreferencesCache().catch(() => {});
+        this.onRuntimePreferencesChanged?.();
+      },
+    });
   }
 
   async dashboardSummary() {

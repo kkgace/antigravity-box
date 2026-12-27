@@ -19,12 +19,20 @@ import {
   handleAccountScanLocal,
   type AccountTransferDialogHost,
 } from './ipc-account-guards.js';
+import {
+  BackupPreviewTokenStore,
+  handleBackupCreate,
+  handleBackupExecuteRestore,
+  handleBackupPreviewRestore,
+  type BackupDialogHost,
+} from './ipc-backup-guards.js';
 import { redactWindowsPaths, sanitizeExportPayload } from './security.js';
 
 type Handler = (payload: any) => Promise<Record<string, unknown>>;
 
 export interface RouterHooks {
   getDialogTarget?: () => BrowserWindow | null;
+  backupDialogs?: BackupDialogHost;
   onPrivacyMaskChanged?: (enabled: boolean) => void;
   onAntigravityLaunching?: () => Promise<number | undefined> | number | undefined;
   onAntigravityLaunchFailed?: (token?: number) => void;
@@ -38,6 +46,16 @@ function sanitize(error: unknown): string {
 }
 
 export function createRouter(backend: Backend, hud?: HudService, hooks: RouterHooks = {}) {
+  const backupPreviewTokens = new BackupPreviewTokenStore();
+  const resolveBackupDialogs = (): BackupDialogHost => {
+    if (hooks.backupDialogs) return hooks.backupDialogs;
+    const target = hooks.getDialogTarget?.() ?? BrowserWindow.getFocusedWindow() ?? undefined;
+    return {
+      showSaveDialog: (opts) => target ? dialog.showSaveDialog(target, opts) : dialog.showSaveDialog(opts),
+      showOpenDialog: (opts) => target ? dialog.showOpenDialog(target, opts) : dialog.showOpenDialog(opts),
+    };
+  };
+
   const handlers: Record<string, Handler> = {
     ping: async () => ({ pid: process.pid }),
     status: async () => {
@@ -465,6 +483,11 @@ export function createRouter(backend: Backend, hud?: HudService, hooks: RouterHo
       Array.isArray(p?.names) && p.names.length > 0 ? p.names.map(String) : undefined,
     ) as unknown as Record<string, unknown>,
     maintenance_restore: async (p) => backend.maintenanceRestore(String(p?.snapshotId ?? '')) as unknown as Record<string, unknown>,
+
+    // P0-4 安全备份与迁移：强制原生 .zip 对话框 + 预览令牌绑定，严禁渲染层传任意读写路径。
+    backup_create: async (p) => handleBackupCreate(p, backend, resolveBackupDialogs()),
+    backup_preview_restore: async (p) => handleBackupPreviewRestore(p, backend, resolveBackupDialogs(), backupPreviewTokens),
+    backup_execute_restore: async (p) => handleBackupExecuteRestore(p, backend, backupPreviewTokens),
 
     set_application_channel: async () => ({
       applicationChannel: 'stable',

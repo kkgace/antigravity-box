@@ -493,6 +493,35 @@ if (!gotLock) {
 
     route = createRouter(backend, hud, {
       getDialogTarget: () => getAliveMainWindow(),
+      backupDialogs: {
+        showSaveDialog: async (opts) => {
+          const aliveMain = getAliveMainWindow();
+          const aliveTray = getAliveTrayWindow();
+          const target = aliveMain && aliveMain.isVisible() ? aliveMain : (aliveMain ?? aliveTray);
+          const safeDefault = opts.defaultPath.replace(/[\\/]/g, '_').replace(/[\x00-\x1f\x7f<>:"|?*]/g, '_');
+          const safeOpts = {
+            title: opts.title,
+            defaultPath: safeDefault.toLowerCase().endsWith('.zip') ? safeDefault : `${safeDefault}.zip`,
+            filters: [{ name: 'AntigravityBox Backup (ZIP)', extensions: ['zip'] }],
+          };
+          return target && !target.isDestroyed()
+            ? dialog.showSaveDialog(target, safeOpts)
+            : dialog.showSaveDialog(safeOpts);
+        },
+        showOpenDialog: async (opts) => {
+          const aliveMain = getAliveMainWindow();
+          const aliveTray = getAliveTrayWindow();
+          const target = aliveMain && aliveMain.isVisible() ? aliveMain : (aliveMain ?? aliveTray);
+          const safeOpts = {
+            title: opts.title,
+            properties: ['openFile' as const],
+            filters: [{ name: 'AntigravityBox Backup (ZIP)', extensions: ['zip'] }],
+          };
+          return target && !target.isDestroyed()
+            ? dialog.showOpenDialog(target, safeOpts)
+            : dialog.showOpenDialog(safeOpts);
+        },
+      },
       onPrivacyMaskChanged: broadcastPrivacyMask,
       onAntigravityLaunching: async () => {
         const { opts } = await getSplashDisplayOptions();
