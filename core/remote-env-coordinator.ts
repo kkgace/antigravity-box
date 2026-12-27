@@ -80,7 +80,7 @@ export interface RemoteEnvCoordinatorDeps {
 }
 
 /**
- * SSH 远端环境快照聚合、按需用量同步触发与远端配额探测协调器（零汉化模块依赖）。
+ * SSH 远端环境快照聚合、按需用量同步触发与远端配额探测协调器。
  */
 export class RemoteEnvCoordinator {
   private lastConnectedRemoteEnvs = new Map<string, { hostLabel: string; state: string; email: string }>();

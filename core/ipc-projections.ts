@@ -281,6 +281,8 @@ export function projectSingleUsagePeriod(
     totalTokens: m.total_tokens,
     requestCount: m.request_count,
     estimatedUsd: m.estimated_usd,
+    cacheSavingsUsd: m.cache_savings_usd ?? 0,
+    cache_savings_usd: m.cache_savings_usd ?? 0,
     priced: m.priced === true,
     partiallyPriced: m.partiallyPriced === true,
     unpricedTokens: m.unpriced_tokens ?? 0,
@@ -319,6 +321,9 @@ export function projectSingleUsagePeriod(
   const speedDurationSeconds = p.speed_duration_seconds ?? p.totals.speed_duration_seconds ?? 0;
   const cacheDenom = p.totals.input_tokens + p.totals.cached_tokens + (p.totals.cache_write_tokens ?? 0);
   const cacheHitRate = cacheDenom > 0 ? Math.round((p.totals.cached_tokens / cacheDenom) * 1000) / 10 : 0;
+  const cacheSavingsUsd = typeof p.cache_savings_usd === 'number'
+    ? p.cache_savings_usd
+    : Math.round(byModel.reduce((s, m) => s + (m.cacheSavingsUsd ?? 0), 0) * 1e8) / 1e8;
   const lastScannedAt = (usage.availability === 'cached'
     ? usage.generated_at
     : (usage.last_attempt_at ?? usage.generated_at)) ?? 0;
@@ -344,6 +349,8 @@ export function projectSingleUsagePeriod(
     cacheWriteTokens: p.totals.cache_write_tokens ?? 0,
     requestCount: p.totals.request_count,
     estimatedUsd: p.estimated_usd,
+    cacheSavingsUsd,
+    cache_savings_usd: cacheSavingsUsd,
     cacheHitRate,
     avgOutputTps,
     avg_output_tps: avgOutputTps,

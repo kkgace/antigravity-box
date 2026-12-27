@@ -56,6 +56,7 @@ export interface ModelTokenUsage {
   total_tokens: number;
   request_count: number;
   estimated_usd: number;
+  cache_savings_usd?: number;
   priced?: boolean;
   partiallyPriced?: boolean;
   unpriced_tokens?: number;
@@ -183,6 +184,7 @@ export interface EnvironmentShareBreakdown {
 export interface TokenUsagePeriod {
   totals: TokenUsageTotals;
   estimated_usd: number;
+  cache_savings_usd?: number;
   avg_output_tps?: number | null;
   median_output_tps?: number | null;
   speed_sample_count?: number;

@@ -239,6 +239,18 @@ export function normalizeGroupMemberKey(raw: string): string {
   return text.replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
 }
 
+const GEMINI_DESC_CODENAMES = new Set(['argon', 'carbon', 'neon', 'hydrogen', 'helium']);
+
+function expandGeminiCodenameKeys(normKey: string): string[] {
+  const keys = [normKey];
+  // 2.43.1 分组描述省略版本号（如 "Gemini Neon"），双向展开无版本号别名以便匹配 gemini-4-neon 等 ID。
+  const versioned = normKey.match(/^gemini-\d+(?:-\d+)?-([a-z][a-z0-9]*)$/);
+  if (versioned?.[1] && GEMINI_DESC_CODENAMES.has(versioned[1])) {
+    keys.push(`gemini-${versioned[1]}`);
+  }
+  return keys;
+}
+
 export function findGroupForModelByDescription(
   model: { model_id?: string; name?: string; display_name?: string | null },
   groups: NormalizedGroup[],
@@ -248,7 +260,11 @@ export function findGroupForModelByDescription(
   for (const raw of [model.model_id, model.name, model.display_name]) {
     if (typeof raw !== 'string' || !raw.trim()) continue;
     const key = normalizeGroupMemberKey(raw);
-    if (key) candidateKeys.add(key);
+    if (key) {
+      for (const expanded of expandGeminiCodenameKeys(key)) {
+        candidateKeys.add(expanded);
+      }
+    }
   }
   if (candidateKeys.size === 0) return null;
   for (const group of groups) {
@@ -256,8 +272,9 @@ export function findGroupForModelByDescription(
     if (labels.length === 0) continue;
     for (const label of labels) {
       const normLabel = normalizeGroupMemberKey(label);
-      if (normLabel && candidateKeys.has(normLabel)) {
-        return group;
+      if (!normLabel) continue;
+      for (const expanded of expandGeminiCodenameKeys(normLabel)) {
+        if (candidateKeys.has(expanded)) return group;
       }
     }
   }
@@ -298,6 +315,14 @@ export function extractStandaloneGeminiCodename(raw: string): string | null {
   if (geminiMatch) {
     const codename = geminiMatch[1]!.toLowerCase();
     if (!SHARED_GEMINI_CODENAMES.has(codename)) return codename;
+  }
+  // 2.43.1 起部分模型显示名省略主版本号（如 "Gemini Neon"）。
+  const unversionedMatch = text.match(/\bgemini[\s_-]+([a-z]{3,20})\b/i);
+  if (unversionedMatch) {
+    const codename = unversionedMatch[1]!.toLowerCase();
+    if (!SHARED_GEMINI_CODENAMES.has(codename) && codename !== 'models' && codename !== 'model') {
+      return codename;
+    }
   }
   const orchMatch = text.match(/\borchestrator(?:[\s_-]+|\s*\(\s*)([a-z][a-z0-9]*)\b/i);
   if (orchMatch) {

@@ -1,5 +1,5 @@
-// AntigravityBox 打包前校验：构建产物自洽 + 双运行时注入包契约完整。
-// 任何一项失败都应中止 NSIS 打包，避免发出版本缺词典/缺引擎。
+// AntigravityBox 打包前校验：构建产物自洽 + HUD / 皮肤运行时注入包契约完整。
+// 任何一项失败都应中止 NSIS 打包，避免发出版本缺运行时或主题资产。
 import { readFile, access } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
@@ -10,12 +10,18 @@ const dist = join(root, 'dist');
 const required = [
   'electron/main.js',
   'electron/preload.cjs',
-  'core/engine.js',
+  'electron/splash.js',
+  'core/splash-controller.js',
   'core/hud-runtime.js',
+  'core/skin.js',
   'core/controller.js',
-  'core/dictionary.js',
-  'dict/base.json',
+  'assets/theme-plugin/plugin.json',
+  'assets/theme-plugin/themes/google-light.json',
+  'assets/theme-plugin/themes/google-dark.json',
+  'assets/theme-plugin/assets/home-aura.svg',
+  'assets/theme-plugin/assets/logo.svg',
   'renderer/index.html',
+  'renderer/splash.html',
   'renderer/app.js',
   'renderer/icon.png',
   'runtime/hud-manager.js',
@@ -33,15 +39,17 @@ for (const rel of required) {
   }
 }
 
-const [engine, hudRuntime] = await Promise.all([
-  readFile(join(dist, 'core', 'engine.js'), 'utf8'),
+const [hudRuntime, skinRuntime, splashHtml] = await Promise.all([
   readFile(join(dist, 'core', 'hud-runtime.js'), 'utf8'),
+  readFile(join(dist, 'core', 'skin.js'), 'utf8'),
+  readFile(join(dist, 'renderer', 'splash.html'), 'utf8'),
 ]);
 const checks = [
-  ['engine.js __GRAVITYBOX_ENGINE_V1__', engine.includes('__GRAVITYBOX_ENGINE_V1__')],
-  ['engine.js __GRAVITYBOX_BOOT__', engine.includes('__GRAVITYBOX_BOOT__')],
   ['hud-runtime.js bootstrapGravityBoxHud', hudRuntime.includes('bootstrapGravityBoxHud')],
-  ['hud-runtime.js __GRAVITYBOX_HUD_RUNTIME__', hudRuntime.includes('__GRAVITYBOX_HUD_RUNTIME__') || hudRuntime.includes('bootstrapGravityBoxHud')],
+  ['hud-runtime.js __GRAVITYBOX_HUD_V1__', hudRuntime.includes('__GRAVITYBOX_HUD_V1__')],
+  ['skin.js __AGBOX_SKIN_V1__', skinRuntime.includes('__AGBOX_SKIN_V1__')],
+  ['splash.html Google blue #4285F4', splashHtml.includes('#4285F4')],
+  ['splash.html prefers-reduced-motion', splashHtml.includes('prefers-reduced-motion')],
 ];
 for (const [name, ok] of checks) {
   if (ok) console.log(`ok      ${name}`);
@@ -52,4 +60,4 @@ if (failed > 0) {
   console.error(`\nverify 失败：${failed} 项缺失 — 请先运行 npm run build`);
   process.exit(1);
 }
-console.log('\nverify 通过：打包产物与双运行时完整');
+console.log('\nverify 通过：打包产物与 HUD / 皮肤运行时完整');

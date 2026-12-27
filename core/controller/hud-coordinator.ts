@@ -48,7 +48,7 @@ export class HudCoordinator {
     this.hudBootCache.clear();
   }
 
-  public bootHud(url: string, standalone: boolean): string {
+  public bootHud(url: string, standalone = true): string {
     const page = new URL(url);
     const effectiveHudLocale = this.deps.getEffectiveHudLocale();
     const key = `hud:${page.origin}${page.pathname}:${this.hudRuntimeId}:${standalone}:${effectiveHudLocale}`;
@@ -118,8 +118,9 @@ export class HudCoordinator {
     session: PageSession,
     contextId: number,
     navGeneration: number,
-    opts: { locale: string; standalone: boolean; syncEngineBootFlag?: boolean; swallowNonStaleError?: boolean }
+    opts: { locale: string; standalone?: boolean; swallowNonStaleError?: boolean }
   ): Promise<void> {
+    const standalone = opts.standalone !== false;
     const evalIsolated = (expression: string) =>
       this.deps.evaluateInIsolatedWorld(session, contextId, navGeneration, expression);
     const expectedHudRuntimeId = this.hudRuntimeId || 'runtime';
@@ -130,7 +131,7 @@ export class HudCoordinator {
       return null;
     });
     if (!currentHud?.active || currentHud.runtimeId !== expectedHudRuntimeId) {
-      const injectPromise = evalIsolated(this.bootHud(session.url, opts.standalone));
+      const injectPromise = evalIsolated(this.bootHud(session.url, standalone));
       if (opts.swallowNonStaleError) {
         await injectPromise.catch(err => {
           if (err instanceof StaleExecutionContextError) throw err;
@@ -139,10 +140,7 @@ export class HudCoordinator {
         await injectPromise;
       }
     }
-    const bootFlagPrefix = opts.syncEngineBootFlag
-      ? '(globalThis.__GRAVITYBOX_BOOT__&&(globalThis.__GRAVITYBOX_BOOT__.hudEnabled=true)),'
-      : '';
-    const syncExpr = `(${bootFlagPrefix}globalThis.__GRAVITYBOX_ATTACH_HUD__?.(), globalThis.__GRAVITYBOX_HUD_V1__?.setStandalone?.(${opts.standalone}), globalThis.__GRAVITYBOX_HUD_V1__?.setLanguage?.(${JSON.stringify(opts.locale)}), globalThis.__GRAVITYBOX_HUD_V1__?.setEnabled?.(true), globalThis.__GRAVITYBOX_HUD_V1__?.syncAllSessions?.())`;
+    const syncExpr = `(globalThis.__GRAVITYBOX_ATTACH_HUD__?.(), globalThis.__GRAVITYBOX_HUD_V1__?.setStandalone?.(${standalone}), globalThis.__GRAVITYBOX_HUD_V1__?.setLanguage?.(${JSON.stringify(opts.locale)}), globalThis.__GRAVITYBOX_HUD_V1__?.setEnabled?.(true), globalThis.__GRAVITYBOX_HUD_V1__?.syncAllSessions?.())`;
     const syncPromise = evalIsolated(syncExpr);
     if (opts.swallowNonStaleError) {
       await syncPromise.catch(err => {
@@ -157,26 +155,25 @@ export class HudCoordinator {
     session: PageSession,
     contextId: number,
     navGeneration: number,
-    opts?: { syncEngineBootFlag?: boolean; detachBridge?: boolean }
+    opts?: { detachBridge?: boolean }
   ): Promise<void> {
     if (opts?.detachBridge) {
       this.hudBridge.detachTarget(session.targetId);
     }
-    const expr = opts?.syncEngineBootFlag
-      ? '((globalThis.__GRAVITYBOX_BOOT__&&(globalThis.__GRAVITYBOX_BOOT__.hudEnabled=false)),globalThis.__GRAVITYBOX_HUD_V1__?.dispose?.())'
-      : 'globalThis.__GRAVITYBOX_HUD_V1__?.dispose?.()';
-    await this.deps.evaluateInIsolatedWorld(session, contextId, navGeneration, expr).catch(err => {
-      if (err instanceof StaleExecutionContextError) throw err;
-    });
+    await this.deps
+      .evaluateInIsolatedWorld(session, contextId, navGeneration, 'globalThis.__GRAVITYBOX_HUD_V1__?.dispose?.()')
+      .catch(err => {
+        if (err instanceof StaleExecutionContextError) throw err;
+      });
   }
 
-  /** 纯 HUD 轻量通道：零词典、跳过官包校验，直接独立挂载并卸载残留翻译引擎。 */
-  public async bootstrapHudOnlySession(session: PageSession, frame: { id: string; url: string }): Promise<void> {
+  /** 独立 HUD 页面引导：校验本地页面身份后在隔离世界中挂载并同步 HUD。 */
+  public async bootstrapSession(session: PageSession, frame: { id: string; url: string }): Promise<void> {
     const isRemote = session.sourceKind === 'remote';
     const endpoint = this.deps.getEndpoint();
     if (!this.deps.getFixture() && endpoint && !isRemote) {
       const activeApp = this.deps.activeAppPath();
-      if (!await this.deps.checkPageService(frame.url, activeApp)) {
+      if (!(await this.deps.checkPageService(frame.url, activeApp))) {
         throw new Error(this.deps.t('controller.err.page_unverified'));
       }
     }
@@ -220,21 +217,14 @@ export class HudCoordinator {
     const evalHudIsolated = (expression: string) =>
       this.deps.evaluateInIsolatedWorld(session, hudContextId, navGeneration, expression);
     try {
-      await evalHudIsolated('(globalThis.__GRAVITYBOX_PENDING_BOOT__?.cancel?.(),globalThis.__GRAVITYBOX_ENGINE_V1__?.dispose?.({keepHud:true}))');
       const effectiveHudLocale = this.deps.getEffectiveHudLocale();
       const expectedHudRuntimeId = this.hudRuntimeId || 'runtime';
-      if (existingHud?.active && existingHud.runtimeId === expectedHudRuntimeId) {
-        await evalHudIsolated(
-          `(globalThis.__GRAVITYBOX_HUD_V1__?.setStandalone?.(true),globalThis.__GRAVITYBOX_HUD_V1__?.setLanguage?.(${JSON.stringify(effectiveHudLocale)}),globalThis.__GRAVITYBOX_HUD_V1__?.setEnabled?.(true),globalThis.__GRAVITYBOX_HUD_V1__?.syncAllSessions?.())`
-        );
-      } else {
+      if (!existingHud?.active || existingHud.runtimeId !== expectedHudRuntimeId) {
         await evalHudIsolated(this.bootHud(session.url, true));
-        await evalHudIsolated(
-          `(globalThis.__GRAVITYBOX_HUD_V1__?.setStandalone?.(true),globalThis.__GRAVITYBOX_HUD_V1__?.setLanguage?.(${JSON.stringify(effectiveHudLocale)}),globalThis.__GRAVITYBOX_HUD_V1__?.setEnabled?.(true),globalThis.__GRAVITYBOX_HUD_V1__?.syncAllSessions?.())`
-        );
       }
-      session.languageMode = 'en';
-      session.bootedConservative = undefined;
+      await evalHudIsolated(
+        `(globalThis.__GRAVITYBOX_HUD_V1__?.setStandalone?.(true),globalThis.__GRAVITYBOX_HUD_V1__?.setLanguage?.(${JSON.stringify(effectiveHudLocale)}),globalThis.__GRAVITYBOX_HUD_V1__?.setEnabled?.(true),globalThis.__GRAVITYBOX_HUD_V1__?.syncAllSessions?.())`
+      );
     } catch (err) {
       if (err instanceof StaleExecutionContextError) {
         if (!session.detaching && !this.deps.isStopped()) this.deps.scheduleSync(300);

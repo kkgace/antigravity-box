@@ -1,0 +1,7 @@
+{
+  "name": "agbox-google-theme",
+  "displayName": "Google Theme (AntigravityBox)",
+  "description": "Google Material 3 light and dark color presets with an animated four-color ambient home wallpaper, managed by AntigravityBox.",
+  "version": "1.0.0",
+  "logo": "assets/logo.svg"
+}

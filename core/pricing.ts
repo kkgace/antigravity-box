@@ -426,6 +426,41 @@ function validateContextTiers(tiers: unknown, key: string): void {
   }
 }
 
+/**
+ * 计算 Prompt Cache 净节省金额（USD）：
+ * 读取毛节省（标准输入单价 - 缓存读取单价）扣除缓存写入相对标准输入的溢价，最低为 0。
+ */
+export function calculateCacheSavingsUsd(
+  cachedTokens: number,
+  cacheWriteTokens: number,
+  pricing: ApiPricing | ApiPricingInterval[] | null | undefined,
+  timestampSeconds = Math.floor(Date.now() / 1000),
+  promptTokensForTier?: number
+): number {
+  if (!pricing) return 0;
+  if (!Number.isFinite(cachedTokens) || cachedTokens < 0) return 0;
+  if (!Number.isFinite(cacheWriteTokens) || cacheWriteTokens < 0) return 0;
+  let resolvedPricing: ApiPricing | null;
+  if (Array.isArray(pricing) || (Array.isArray(pricing.intervals) && pricing.intervals.length > 0)) {
+    resolvedPricing = resolvePricingForTimestamp(pricing, timestampSeconds);
+  } else {
+    resolvedPricing = pricing;
+  }
+  if (!resolvedPricing) return 0;
+  const effective =
+    typeof promptTokensForTier === 'number' && Number.isFinite(promptTokensForTier) && promptTokensForTier >= 0
+      ? resolveContextTierPricing(resolvedPricing, promptTokensForTier)
+      : resolvedPricing;
+  if (!Number.isFinite(effective.input) || !Number.isFinite(effective.cached)) return 0;
+  const readSaved = cachedTokens * Math.max(0, effective.input - effective.cached);
+  const writeExtra =
+    cacheWriteTokens > 0 && Number.isFinite(effective.cacheWrite)
+      ? cacheWriteTokens * Math.max(0, effective.cacheWrite! - effective.input)
+      : 0;
+  const net = Math.max(0, (readSaved - writeExtra) / 1_000_000);
+  return Math.round(net * 1e8) / 1e8;
+}
+
 export function calculateEstimatedUsd(
   inputTokens: number,
   outputTokens: number,

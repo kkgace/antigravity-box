@@ -61,7 +61,7 @@ try {
     mode: final?.mode,
     windows: final?.windows,
     appVersion: final?.appVersion,
-    translation: final?.translationEnabled,
+    hud: final?.hudEnabled,
     message: String(final?.message ?? '').slice(0, 80),
   }));
 } finally {

@@ -47,17 +47,15 @@ export interface CdpSessionManagerDeps {
     localBrowserContextIds: ReadonlySet<string>;
   }) => Promise<RemoteWindowVerification>;
   getStatus: () => AssistantStatus;
-  isObserveOnly: () => boolean;
-  isDormant: () => boolean;
   isHudEnabled: () => boolean;
+  isSkinEnabled?: () => boolean;
   getBootScript: (url: string, session?: PageSession) => string;
-  getRegistrationMeta: (session: PageSession) => { verifiedBundle: boolean; fullTranslation: boolean };
-  onEndpointConnected: (endpoint: Endpoint) => Promise<void>;
+  getSkinBootScript?: (url: string) => string;
+  onEndpointConnected?: (endpoint: Endpoint) => Promise<void>;
   onTargetAttached: (session: PageSession) => Promise<void>;
   onTargetDetached: (targetId: string) => void;
   onTargetContextCleared: (targetId: string) => void;
   onTargetOriginChanged: (targetId: string, origin: string) => void;
-  onLanguageChanged: (session: PageSession, mode: string) => void;
   onHudBridgeBinding: (targetId: string, payload: string) => void;
   onQueueBootstrap: (session: PageSession, reportUnhandledError?: boolean) => Promise<void>;
   onSyncCompleted: () => void;
@@ -138,6 +136,10 @@ export class CdpSessionManager {
       ...params,
       localBrowserContextIds: this.localBrowserContextIds,
     });
+  }
+
+  private isIdleWithoutEnhancements(): boolean {
+    return !this.deps.isHudEnabled() && !this.deps.isSkinEnabled?.();
   }
 
   public closeProfileWatchers(): void {
@@ -256,17 +258,16 @@ export class CdpSessionManager {
           const inspected = await this.inspectAppBundle(this.activeAppPath()).catch(() => undefined);
           if (this.stopped) return;
           if (inspected?.version) status.appVersion = inspected.version;
-          if (this.deps.isObserveOnly()) {
+          if (this.isIdleWithoutEnhancements()) {
             this.deps.publish('paused', this.deps.t('status.paused_keep'));
             this.retry(60_000);
           } else {
             this.deps.publish('debug-port-missing', this.deps.t('status.debug_port_missing'));
-            // 指数退避（1s → 2s → 4s → ... → 30s），同时 DevToolsActivePort FSWatcher 仍可毫秒级即时唤醒
             this.retry();
           }
           return;
         }
-        if (this.deps.isObserveOnly()) {
+        if (this.isIdleWithoutEnhancements()) {
           this.deps.publish('paused', this.deps.t('status.paused_keep'));
         } else {
           this.deps.publish('waiting', this.deps.t('status.waiting_app'));
@@ -280,7 +281,9 @@ export class CdpSessionManager {
         this.retry(30000);
         return;
       }
-      await this.deps.onEndpointConnected(this.endpoint);
+      if (this.deps.onEndpointConnected) {
+        await this.deps.onEndpointConnected(this.endpoint);
+      }
       const browser = (this.browser = new CDP(this.endpoint.browserURL));
       await browser.connect();
       if (this.stopped) {
@@ -297,7 +300,6 @@ export class CdpSessionManager {
         if (info?.type && info.type !== 'page') return;
         if (info?.targetId && typeof info.url === 'string') {
           const existing = this.pages.get(info.targetId);
-          // 仅标题变化（如流式标题刷新）但 URL 未变时跳过重型 /json/list + Target.getTargets 同步
           if (existing && existing.url === info.url) return;
         }
         this.scheduleSync();
@@ -333,8 +335,6 @@ export class CdpSessionManager {
   public retry(delay?: number): void {
     clearTimeout(this.reconnection);
     if (this.stopped) return;
-    /* 显式传入延迟时（例如"版本未适配，30 秒后再试"）不要再去倍增基数，
-       否则会把共享的 reconnectionDelay 顶到上限，污染断线重连路径。 */
     const wait = delay ?? this.reconnectionDelay;
     this.reconnection = setTimeout(() => {
       void this.tryConnect();
@@ -414,8 +414,6 @@ export class CdpSessionManager {
               } catch {}
               session.url = target.url;
               if (session.sourceKind === 'remote' && prevOrigin !== nextOrigin) {
-                session.bundleSha256 = undefined;
-                session.verifiedBundle = undefined;
                 if (!this.deps.verifyRemoteWindow) {
                   const recheck = await probeMainWorldSshRemote(session.cdp, 800);
                   if (!recheck.ready || recheck.kind !== 'ssh') {
@@ -428,8 +426,7 @@ export class CdpSessionManager {
                 if (nextOrigin) this.deps.onTargetOriginChanged(id, nextOrigin);
                 this.remoteRegistry.upsertConnectedRemoteSession(session);
               }
-              // 生产环境 SPA 同 origin 切换对话路径无需经 CDP WS 重传整本词典与引擎脚本
-              if (!this.deps.isObserveOnly() && (prevOrigin !== nextOrigin || prevIsFixture !== nextIsFixture)) {
+              if (this.deps.isHudEnabled() && (prevOrigin !== nextOrigin || prevIsFixture !== nextIsFixture)) {
                 await this.refreshRegistration(session);
               }
             }
@@ -596,20 +593,18 @@ export class CdpSessionManager {
           });
           await cdp.send('Page.enable');
           await cdp.send('Runtime.enable');
-          await cdp.send('Runtime.addBinding', { name: '__gravityboxLanguageChanged', executionContextName: WORLD });
           await cdp.send('Runtime.addBinding', { name: '__gravityboxWindowFocus', executionContextName: WORLD });
           await this.deps.onTargetAttached(session);
           cdp.on('Runtime.bindingCalled', event => {
-            if (event.name === '__gravityboxLanguageChanged' && event.executionContextId === session.contextId && ['zh', 'en'].includes(event.payload)) {
-              this.deps.onLanguageChanged(session, event.payload);
-            } else if (event.name === '__gravityboxWindowFocus' && event.executionContextId === session.contextId) {
+            if (event.name === '__gravityboxWindowFocus' && event.executionContextId === session.contextId) {
               const focusChanged = this.remoteRegistry.recordWindowFocus(session, Date.now());
               this.scheduleFocusPublish(focusChanged);
             } else if (event.name === HUD_BRIDGE_BINDING_NAME && this.deps.isHudEnabled() && event.executionContextId === session.contextId) {
               this.deps.onHudBridgeBinding(target.id, event.payload);
             }
           });
-          if (!this.deps.isObserveOnly()) await this.refreshRegistration(session);
+          if (this.deps.isHudEnabled()) await this.refreshRegistration(session);
+          if (this.deps.isSkinEnabled?.()) await this.applySkinRegistration(session);
           await this.deps.onQueueBootstrap(session, false);
         } catch (error) {
           tempCdp?.close();
@@ -751,36 +746,50 @@ export class CdpSessionManager {
   }
 
   public async applyDocumentRegistration(session: PageSession): Promise<void> {
-    if (session.detaching || this.deps.isDormant() || this.stopped) return;
+    if (session.detaching || this.stopped) return;
     if (session.registration) {
-      await session.cdp.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: session.registration });
+      await session.cdp.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: session.registration }).catch(() => {});
       session.registration = undefined;
     }
-    if (session.detaching || this.deps.isDormant() || this.stopped) return;
+    if (session.detaching || !this.deps.isHudEnabled() || this.stopped) return;
     const bootSource = this.deps.getBootScript(session.url, session);
-    if (!bootSource) {
-      session.registeredVerifiedBundle = undefined;
-      session.registeredFullTranslation = false;
-      return;
-    }
+    if (!bootSource) return;
     const registered = await session.cdp.send('Page.addScriptToEvaluateOnNewDocument', {
       source: bootSource,
       worldName: WORLD,
     });
-    if (session.detaching || this.deps.isDormant() || this.stopped) {
-      await session.cdp.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: registered.identifier });
+    if (session.detaching || !this.deps.isHudEnabled() || this.stopped) {
+      await session.cdp.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: registered.identifier }).catch(() => {});
       return;
     }
     session.registration = registered.identifier;
-    const meta = this.deps.getRegistrationMeta(session);
-    session.registeredVerifiedBundle = meta.verifiedBundle;
-    session.registeredFullTranslation = meta.fullTranslation;
   }
 
   public refreshRegistration(session: PageSession): Promise<void> {
     if (session.detaching) return Promise.resolve();
     session.updateChain = session.updateChain.catch(() => {}).then(() => this.applyDocumentRegistration(session));
     return session.updateChain;
+  }
+
+  /** 独立注册/注销 L2 皮肤增强脚本，生命周期与 HUD 解耦。 */
+  public async applySkinRegistration(session: PageSession): Promise<void> {
+    if (session.detaching || this.stopped) return;
+    if (session.skinRegistration) {
+      await session.cdp.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: session.skinRegistration }).catch(() => {});
+      session.skinRegistration = undefined;
+    }
+    if (session.detaching || this.stopped || !this.deps.isSkinEnabled?.()) return;
+    const skinSource = this.deps.getSkinBootScript?.(session.url) ?? '';
+    if (!skinSource) return;
+    const registered = await session.cdp.send('Page.addScriptToEvaluateOnNewDocument', {
+      source: skinSource,
+      worldName: WORLD,
+    });
+    if (session.detaching || this.stopped || !this.deps.isSkinEnabled?.()) {
+      await session.cdp.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: registered.identifier }).catch(() => {});
+      return;
+    }
+    session.skinRegistration = registered.identifier;
   }
 
   public async detach(session: PageSession): Promise<void> {
@@ -792,6 +801,11 @@ export class CdpSessionManager {
       if (session.registration) {
         await session.cdp.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: session.registration });
       }
+      if (session.skinRegistration) {
+        await session.cdp.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: session.skinRegistration }).catch(() => {});
+        session.skinRegistration = undefined;
+      }
+      session.skinMounted = false;
       let ctxId = session.contextId;
       if (!isValidExecutionContextId(ctxId)) {
         const tree = await session.cdp.send('Page.getFrameTree');
@@ -801,7 +815,7 @@ export class CdpSessionManager {
       if (!isValidExecutionContextId(ctxId)) throw new Error(this.deps.t('cdp.connection_closed'));
       await this.invokeIsolatedEvaluate(
         session.cdp,
-        '(globalThis.__GRAVITYBOX_PENDING_BOOT__?.cancel(),globalThis.__GRAVITYBOX_ENGINE_V1__?.dispose(),globalThis.__GRAVITYBOX_HUD_V1__?.dispose())',
+        '(globalThis.__GRAVITYBOX_HUD_V1__?.dispose?.(),globalThis.__AGBOX_SKIN_V1__?.dispose?.())',
         ctxId
       );
     } catch {

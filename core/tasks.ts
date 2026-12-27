@@ -60,9 +60,9 @@ export class Tasks {
         task.state = result?.ok === false ? (result?.partial || result?.acceptedCount > 0 ? 'partial' : 'failed') : 'succeeded';
         task.message = result?.message ?? bt('tasks.completed');
       } catch (error) {
-        const cancelled=current.abort.signal.aborted||(kind==='deep-scan'&&(error as Error).name==='UserIntervention');
+        const cancelled = current.abort.signal.aborted;
         task.state = cancelled ? 'cancelled' : 'failed';
-        task.message = cancelled ? (kind==='deep-scan'?bt('tasks.cancelled_deep_scan'):bt('tasks.cancelled')) : sanitizeError((error as Error)?.message || bt('common.action_incomplete')).slice(0, 240);
+        task.message = cancelled ? bt('tasks.cancelled') : sanitizeError((error as Error)?.message || bt('common.action_incomplete')).slice(0, 240);
       } finally { task.updatedAt = new Date().toISOString(); this.current = undefined; this.notify(); }
     })();
     return task.id;

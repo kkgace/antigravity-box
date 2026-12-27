@@ -3,9 +3,10 @@ node_modules/
 dist/
 release/
 
-# dev-only: locally extracted Antigravity UI string snapshots & coverage reports
+# dev-only: local snapshots & reports
 ui-strings/
 reports/
+vendor/
 
 # diagnostics & logs
 .dbg/

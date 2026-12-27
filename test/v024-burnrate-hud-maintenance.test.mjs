@@ -55,7 +55,7 @@ test('estimateQuotaBurnRate computes steady/fast/critical ETA and ignores reset 
 test('Backend persists and normalizes dailyBudgetUsd runtime preference', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'agbox-budget-'));
   try {
-    const backend = new Backend({ stateDir: dir, engineScript: join(process.cwd(), 'dist/core/engine.js') });
+    const backend = new Backend({ stateDir: dir });
     assert.equal((await backend.config()).dailyBudgetUsd, 0);
 
     await backend.savePreferences({ dailyBudgetUsd: 12.567 });

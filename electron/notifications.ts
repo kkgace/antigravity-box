@@ -28,6 +28,8 @@ class NotificationGate {
   }
   /** 清除某键的冷却(配额恢复健康后重新布防)。 */
   clear(key: string): void { this.lastFired.delete(key); }
+  /** 清空全部冷却记录（测试用）。 */
+  clearAll(): void { this.lastFired.clear(); }
 }
 
 function showNotification(deps: NotifyDeps, title: string, body: string): void {
@@ -49,8 +51,17 @@ function showNotification(deps: NotifyDeps, title: string, body: string): void {
 }
 
 const quotaGate = new NotificationGate();
+const resetGate = new NotificationGate();
 const budgetGate = new NotificationGate();
 const updateGate = new NotificationGate();
+
+const quotaResetTracker = new Map<string, { remaining: number; resetTime: string | null }>();
+
+/** 清空配额重置跟踪基线与去重闸门（仅供单元测试重置状态）。 */
+export function resetQuotaResetTrackerForTests(): void {
+  quotaResetTracker.clear();
+  resetGate.clearAll?.();
+}
 
 /**
  * 配额阈值提醒:复用 auto_switch_recommend 的同一套融合配额/阈值语义。
@@ -82,6 +93,60 @@ export async function checkQuotaThresholdNotification(backend: Backend, deps: No
     });
   } catch { /* 推荐服务暂不可用:静默,下轮再试 */ }
   return false;
+}
+
+/**
+ * 配额重置恢复提醒：
+ * 首次采样仅建立基线不误报；当此前 ≤50% 的 5h/周配额恢复至 ≥85% 且伴随显著抬升或重置时间推进时发送一次通知。
+ */
+export async function checkQuotaResetNotification(
+  backend: Pick<Backend, 'accountList'>,
+  deps: NotifyDeps,
+  resetNotifyEnabled = true,
+  nowMs = Date.now(),
+): Promise<boolean> {
+  if (!deps.enabled() || !resetNotifyEnabled) return false;
+  let fired = false;
+  try {
+    const list = await backend.accountList({ forceLive: false }) as { accounts?: Array<Record<string, any>> };
+    const accounts = Array.isArray(list?.accounts) ? list.accounts : [];
+    for (const acct of accounts) {
+      const email = typeof acct?.email === 'string' ? acct.email.trim() : '';
+      if (!email) continue;
+      const groups = Array.isArray(acct?.quotaGroups) ? acct.quotaGroups : [];
+      for (const group of groups) {
+        const groupKey = String(group?.key || group?.displayName || 'pool');
+        const groupLabel = String(group?.displayName || groupKey);
+        const windows = Array.isArray(group?.windows) ? group.windows : [];
+        for (const win of windows) {
+          if (win?.period !== '5h' && win?.period !== 'weekly') continue;
+          if (win?.known === false || typeof win?.remaining !== 'number' || !Number.isFinite(win.remaining)) continue;
+          if (win.remaining < 0 || win.remaining > 1) continue;
+          const resetTime = typeof win.resetTime === 'string' && win.resetTime.trim() ? win.resetTime : null;
+          const trackKey = `${email.toLowerCase()}|${groupKey}|${win.period}`;
+          const prev = quotaResetTracker.get(trackKey);
+          quotaResetTracker.set(trackKey, { remaining: win.remaining, resetTime });
+          if (!prev) continue;
+          const crossedResetAt = Boolean(prev.resetTime && !Number.isNaN(Date.parse(prev.resetTime)) && Date.parse(prev.resetTime) <= nowMs);
+          const resetTimeChanged = Boolean(prev.resetTime && resetTime && prev.resetTime !== resetTime);
+          const bigJump = win.remaining - prev.remaining >= 0.35;
+          if (prev.remaining <= 0.5 && win.remaining >= 0.85 && (bigJump || crossedResetAt || resetTimeChanged)) {
+            const gateKey = `reset:${trackKey}:${resetTime || Math.floor(nowMs / 1_800_000)}`;
+            const periodLabel = win.period === '5h' ? '5 小时' : '每周';
+            const didFire = resetGate.fire(gateKey, 30 * 60_000, () => {
+              showNotification(
+                deps,
+                '配额已重置恢复',
+                `${email} 的 ${groupLabel}（${periodLabel}）配额已恢复至 ${Math.round(win.remaining * 100)}%。`,
+              );
+            });
+            if (didFire) fired = true;
+          }
+        }
+      }
+    }
+  } catch { /* 配额读取暂不可用时静默，下轮再试 */ }
+  return fired;
 }
 
 /** 每日费用预算预警：当日估算 USD 达到设定上限时每个自然日最多提醒一次。 */

@@ -25,7 +25,7 @@ import {
     type ThinkingEffortLevel,
 } from './model-identity.js';
 import { computeEventOutputTps, formatCustomRangeCacheKey, WeightedSpeedTracker, roundOutputTps } from './usage-speed.js';
-import { DEFAULT_API_PRICES, computeActivePricingWindowSignature, lookupPricingEntry, resolveContextTierPricing, resolvePricingForTimestamp, matchPricingKeys, calculateEstimatedUsd, priceStatus, type ApiPricing, type ApiPricingEntry } from './pricing.js';
+import { DEFAULT_API_PRICES, computeActivePricingWindowSignature, lookupPricingEntry, resolveContextTierPricing, resolvePricingForTimestamp, matchPricingKeys, calculateEstimatedUsd, calculateCacheSavingsUsd, priceStatus, type ApiPricing, type ApiPricingEntry } from './pricing.js';
 import { bt, getActiveLocale } from './i18n.js';
 import { cleanHostLabel } from './ssh-context.js';
 
@@ -1340,10 +1340,14 @@ export function aggregateLedger(db: DatabaseSync, options: AggregateOptions): To
             const entry = lookupPricingEntry(options.prices, model.model)?.entry;
             const price = resolvePricingForTimestamp(entry, now, model.model);
             const speed = speedTracker.summary();
+            const cacheSavingsUsd = (isPriced || isPartial) && price
+                ? calculateCacheSavingsUsd(model.cached_tokens, model.cache_write_tokens ?? 0, price, now)
+                : 0;
             return {
                 ...model,
                 ...(thinking_effort ? { thinking_effort } : {}),
                 estimated_usd: Math.round(model.estimated_usd * 1e8) / 1e8,
+                cache_savings_usd: cacheSavingsUsd,
                 priced: isPriced,
                 ...(isPartial ? { partiallyPriced: true } : {}),
                 ...(isPriced || isPartial ? {
@@ -1769,6 +1773,7 @@ export function aggregateLedger(db: DatabaseSync, options: AggregateOptions): To
         customResult.priced_models = customResult.by_model.filter(model => model.priced).length;
         customResult.unpriced_models = customResult.by_model.length - customResult.priced_models;
         customResult.estimated_usd = Math.round(customResult.estimated_usd * 1e8) / 1e8;
+        customResult.cache_savings_usd = Math.round(customResult.by_model.reduce((acc, m) => acc + (m.cache_savings_usd ?? 0), 0) * 1e8) / 1e8;
         customResult.environment_breakdown = buildPeriodEnvironmentBreakdown(
             customEnvCounter.localTokens,
             customEnvCounter.sshTokens,
@@ -2009,6 +2014,7 @@ export function aggregateLedger(db: DatabaseSync, options: AggregateOptions): To
         result.priced_models = result.by_model.filter(model => model.priced).length;
         result.unpriced_models = result.by_model.length - result.priced_models;
         result.estimated_usd = Math.round(result.estimated_usd * 1e8) / 1e8;
+        result.cache_savings_usd = Math.round(result.by_model.reduce((acc, m) => acc + (m.cache_savings_usd ?? 0), 0) * 1e8) / 1e8;
         result.environment_breakdown = buildPeriodEnvironmentBreakdown(
             envCounter.localTokens,
             envCounter.sshTokens,

@@ -1,0 +1,395 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:" />
+  <title>Antigravity</title>
+  <style>
+    :root {
+      --card-bg: rgba(255, 255, 255, 0.94);
+      --card-border: rgba(218, 220, 224, 0.9);
+      --card-shadow: 0 20px 56px rgba(32, 33, 36, 0.16), 0 4px 16px rgba(32, 33, 36, 0.08);
+      --fg: #202124;
+      --fg-muted: #5F6368;
+      --ring-stroke: rgba(66, 133, 244, 0.24);
+      --core-fill: #FFFFFF;
+      --core-stroke: rgba(32, 33, 36, 0.08);
+      --track-bg: rgba(32, 33, 36, 0.08);
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --card-bg: rgba(31, 31, 31, 0.94);
+        --card-border: rgba(255, 255, 255, 0.11);
+        --card-shadow: 0 24px 64px rgba(0, 0, 0, 0.48), 0 6px 20px rgba(0, 0, 0, 0.30);
+        --fg: #E8EAED;
+        --fg-muted: #9AA0A6;
+        --ring-stroke: rgba(138, 180, 248, 0.28);
+        --core-fill: #282A2C;
+        --core-stroke: rgba(255, 255, 255, 0.14);
+        --track-bg: rgba(232, 234, 237, 0.10);
+      }
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html,
+    body {
+      width: 100%;
+      height: 100%;
+      background: transparent;
+      overflow: hidden;
+      font-family: "Google Sans Flex", "Google Sans", "Google Sans Text", Roboto, "Noto Sans SC", "Microsoft YaHei UI", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      user-select: none;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    body {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .anchor {
+      position: fixed;
+      width: 0;
+      height: 0;
+      opacity: 0;
+      pointer-events: none;
+    }
+
+    /* 通过 URL #theme-locale 锚点强制切换深浅与中英，零 JS 脚本 */
+    #light-zh:target ~ .stage,
+    #light-en:target ~ .stage {
+      --card-bg: rgba(255, 255, 255, 0.94);
+      --card-border: rgba(218, 220, 224, 0.9);
+      --card-shadow: 0 20px 56px rgba(32, 33, 36, 0.16), 0 4px 16px rgba(32, 33, 36, 0.08);
+      --fg: #202124;
+      --fg-muted: #5F6368;
+      --ring-stroke: rgba(66, 133, 244, 0.24);
+      --core-fill: #FFFFFF;
+      --core-stroke: rgba(32, 33, 36, 0.08);
+      --track-bg: rgba(32, 33, 36, 0.08);
+    }
+
+    #dark-zh:target ~ .stage,
+    #dark-en:target ~ .stage {
+      --card-bg: rgba(31, 31, 31, 0.94);
+      --card-border: rgba(255, 255, 255, 0.11);
+      --card-shadow: 0 24px 64px rgba(0, 0, 0, 0.48), 0 6px 20px rgba(0, 0, 0, 0.30);
+      --fg: #E8EAED;
+      --fg-muted: #9AA0A6;
+      --ring-stroke: rgba(138, 180, 248, 0.28);
+      --core-fill: #282A2C;
+      --core-stroke: rgba(255, 255, 255, 0.14);
+      --track-bg: rgba(232, 234, 237, 0.10);
+    }
+
+    .stage {
+      width: 340px;
+      height: 204px;
+      border-radius: 28px;
+      background: var(--card-bg);
+      border: 1px solid var(--card-border);
+      box-shadow: var(--card-shadow);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      padding: 20px 24px 18px;
+      position: relative;
+      overflow: hidden;
+      opacity: 1;
+      transform: translateY(0) scale(1);
+      transition: opacity 280ms cubic-bezier(0.2, 0, 0, 1), transform 280ms cubic-bezier(0.2, 0, 0, 1);
+      animation: stage-in 320ms cubic-bezier(0.2, 0, 0, 1) both;
+    }
+
+    .stage::before {
+      content: "";
+      position: absolute;
+      inset: -40px -20px auto;
+      height: 110px;
+      background:
+        radial-gradient(ellipse at 25% 40%, rgba(66, 133, 244, 0.18), transparent 62%),
+        radial-gradient(ellipse at 75% 40%, rgba(234, 67, 53, 0.14), transparent 62%),
+        radial-gradient(ellipse at 55% 70%, rgba(52, 168, 83, 0.12), transparent 65%);
+      pointer-events: none;
+    }
+
+    @keyframes stage-in {
+      from {
+        opacity: 0;
+        transform: translateY(8px) scale(0.96);
+      }
+      to {
+        opacity: 1;
+        transform: translateY(0) scale(1);
+      }
+    }
+
+    .logo-rig {
+      width: 84px;
+      height: 84px;
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      z-index: 1;
+    }
+
+    .orbit {
+      width: 84px;
+      height: 84px;
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      animation: orbit-lock 620ms cubic-bezier(0.22, 1, 0.36, 1) 1.05s both;
+    }
+
+    @keyframes orbit-lock {
+      from { transform: rotate(0deg) scale(1); }
+      to { transform: rotate(90deg) scale(1); }
+    }
+
+    .ring-svg {
+      position: absolute;
+      inset: 0;
+      width: 84px;
+      height: 84px;
+      opacity: 0;
+      transform: scale(0.76);
+      animation: ring-reveal 560ms cubic-bezier(0.2, 0, 0, 1) 1.12s both, core-pulse 2.4s ease-in-out 1.75s infinite;
+    }
+
+    @keyframes ring-reveal {
+      to {
+        opacity: 1;
+        transform: scale(1);
+      }
+    }
+
+    @keyframes core-pulse {
+      0%, 100% { transform: scale(1); opacity: 1; }
+      50% { transform: scale(1.045); opacity: 0.88; }
+    }
+
+    .dot {
+      position: absolute;
+      left: 50%;
+      top: 50%;
+      width: 14px;
+      height: 14px;
+      margin: -7px 0 0 -7px;
+      border-radius: 50%;
+      will-change: transform;
+    }
+
+    .dot-blue {
+      background: #4285F4;
+      box-shadow: 0 2px 10px rgba(66, 133, 244, 0.45);
+      animation:
+        bounce-blue 1.05s cubic-bezier(0.36, 0.07, 0.19, 0.97) 0s both,
+        converge-blue 600ms cubic-bezier(0.22, 1, 0.36, 1) 1.05s forwards;
+    }
+
+    .dot-red {
+      background: #EA4335;
+      box-shadow: 0 2px 10px rgba(234, 67, 53, 0.42);
+      animation:
+        bounce-red 1.05s cubic-bezier(0.36, 0.07, 0.19, 0.97) 0.08s both,
+        converge-red 600ms cubic-bezier(0.22, 1, 0.36, 1) 1.05s forwards;
+    }
+
+    .dot-yellow {
+      background: #FBBC04;
+      box-shadow: 0 2px 10px rgba(251, 188, 4, 0.42);
+      animation:
+        bounce-yellow 1.05s cubic-bezier(0.36, 0.07, 0.19, 0.97) 0.16s both,
+        converge-yellow 600ms cubic-bezier(0.22, 1, 0.36, 1) 1.05s forwards;
+    }
+
+    .dot-green {
+      background: #34A853;
+      box-shadow: 0 2px 10px rgba(52, 168, 83, 0.42);
+      animation:
+        bounce-green 1.05s cubic-bezier(0.36, 0.07, 0.19, 0.97) 0.24s both,
+        converge-green 600ms cubic-bezier(0.22, 1, 0.36, 1) 1.05s forwards;
+    }
+
+    @keyframes bounce-blue {
+      0%, 100% { transform: translate(-33px, 0) scale(1); }
+      30% { transform: translate(-33px, -16px) scale(1.08); }
+      62% { transform: translate(-33px, 2px) scale(0.96); }
+    }
+
+    @keyframes bounce-red {
+      0%, 100% { transform: translate(-11px, 0) scale(1); }
+      30% { transform: translate(-11px, -16px) scale(1.08); }
+      62% { transform: translate(-11px, 2px) scale(0.96); }
+    }
+
+    @keyframes bounce-yellow {
+      0%, 100% { transform: translate(11px, 0) scale(1); }
+      30% { transform: translate(11px, -16px) scale(1.08); }
+      62% { transform: translate(11px, 2px) scale(0.96); }
+    }
+
+    @keyframes bounce-green {
+      0%, 100% { transform: translate(33px, 0) scale(1); }
+      30% { transform: translate(33px, -16px) scale(1.08); }
+      62% { transform: translate(33px, 2px) scale(0.96); }
+    }
+
+    @keyframes converge-blue {
+      from { transform: translate(-33px, 0) scale(1); }
+      to { transform: translate(0, -22px) scale(0.96); }
+    }
+
+    @keyframes converge-red {
+      from { transform: translate(-11px, 0) scale(1); }
+      to { transform: translate(22px, 0) scale(0.96); }
+    }
+
+    @keyframes converge-yellow {
+      from { transform: translate(11px, 0) scale(1); }
+      to { transform: translate(0, 22px) scale(0.96); }
+    }
+
+    @keyframes converge-green {
+      from { transform: translate(33px, 0) scale(1); }
+      to { transform: translate(-22px, 0) scale(0.96); }
+    }
+
+    .brand {
+      text-align: center;
+      z-index: 1;
+      opacity: 0;
+      transform: translateY(6px);
+      animation: text-in 480ms cubic-bezier(0.2, 0, 0, 1) 1.18s forwards;
+    }
+
+    @keyframes text-in {
+      to {
+        opacity: 1;
+        transform: translateY(0);
+      }
+    }
+
+    .title {
+      font-size: 19px;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+      color: var(--fg);
+      line-height: 1.25;
+    }
+
+    .subtitle {
+      margin-top: 3px;
+      font-size: 12px;
+      color: var(--fg-muted);
+      line-height: 1.3;
+    }
+
+    .subtitle .en {
+      display: none;
+    }
+
+    #light-en:target ~ .stage .subtitle .zh,
+    #dark-en:target ~ .stage .subtitle .zh {
+      display: none;
+    }
+
+    #light-en:target ~ .stage .subtitle .en,
+    #dark-en:target ~ .stage .subtitle .en {
+      display: inline;
+    }
+
+    .progress-track {
+      width: 140px;
+      height: 3px;
+      border-radius: 999px;
+      background: var(--track-bg);
+      overflow: hidden;
+      margin-top: 2px;
+      z-index: 1;
+    }
+
+    .progress-bar {
+      width: 200%;
+      height: 100%;
+      border-radius: 999px;
+      background: linear-gradient(90deg, #4285F4 0%, #EA4335 25%, #FBBC04 50%, #34A853 75%, #4285F4 100%);
+      animation: shimmer 1.45s linear infinite;
+    }
+
+    @keyframes shimmer {
+      from { transform: translateX(-50%); }
+      to { transform: translateX(0%); }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .stage,
+      .orbit,
+      .ring-svg,
+      .dot,
+      .brand,
+      .progress-bar {
+        animation: none !important;
+        transition: none !important;
+      }
+
+      .ring-svg,
+      .brand {
+        opacity: 1;
+        transform: none;
+      }
+
+      .dot-blue { transform: translate(0, -22px) scale(0.96); }
+      .dot-red { transform: translate(22px, 0) scale(0.96); }
+      .dot-yellow { transform: translate(0, 22px) scale(0.96); }
+      .dot-green { transform: translate(-22px, 0) scale(0.96); }
+      .progress-bar { width: 100%; }
+    }
+  </style>
+</head>
+<body>
+  <span id="light-zh" class="anchor"></span>
+  <span id="light-en" class="anchor"></span>
+  <span id="dark-zh" class="anchor"></span>
+  <span id="dark-en" class="anchor"></span>
+
+  <main class="stage" aria-label="Antigravity">
+    <div class="logo-rig">
+      <div class="orbit">
+        <svg class="ring-svg" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 84 84" width="84" height="84" aria-hidden="true">
+          <circle cx="42" cy="42" r="22" fill="none" stroke="var(--ring-stroke)" stroke-width="2" />
+          <circle cx="42" cy="42" r="7" fill="var(--core-fill)" stroke="var(--core-stroke)" stroke-width="1.5" />
+        </svg>
+        <span class="dot dot-blue"></span>
+        <span class="dot dot-red"></span>
+        <span class="dot dot-yellow"></span>
+        <span class="dot dot-green"></span>
+      </div>
+    </div>
+
+    <div class="brand">
+      <div class="title">Antigravity</div>
+      <div class="subtitle">
+        <span class="zh">正在启动工作台…</span>
+        <span class="en">Starting workspace…</span>
+      </div>
+    </div>
+
+    <div class="progress-track" aria-hidden="true">
+      <div class="progress-bar"></div>
+    </div>
+  </main>
+</body>
+</html>

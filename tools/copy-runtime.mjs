@@ -1,5 +1,4 @@
-// AntigravityBox — 生成 dist/core/engine.js（翻译引擎）与 dist/core/hud-runtime.js（独立 HUD 运行时）。
-// Ported from Enzoo404/gravitybox tools/copy-runtime.mjs (MIT License).
+// AntigravityBox — 生成 dist/core/hud-runtime.js（独立对话 HUD）与 dist/core/skin.js（L2 皮肤增强层）。
 // 并校验 runtime/hud-i18n.js 与 assets/i18n/*.json#hud 双源一致。
 import { readFile, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
@@ -7,19 +6,6 @@ import { dirname, join } from 'node:path';
 import { Script, runInNewContext } from 'node:vm';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
-
-const ENGINE_MODULE_FILES = [
-  'engine-protection-rules.js',
-  'engine-template-rules-core.js',
-  'engine-template-rules-legacy.js',
-  'engine-template-rules-recent.js',
-  'engine-template-rules.js',
-  'engine-translation-core.js',
-  'engine-inline-groups.js',
-  'engine-ui-helpers.js',
-  'engine-audit-collect.js',
-  'engine-scheduler.js',
-];
 
 const HUD_RUNTIME_FILES = [
   'hud-i18n.js',
@@ -95,35 +81,27 @@ async function loadAndSyncHudI18n(rawHudI18nSource) {
 }
 
 export async function copyRuntime(distCoreDir = join(root, 'dist', 'core')) {
-  const [engineModuleSources, engineMainSource, deepScanSource] = await Promise.all([
+  const [skinSource, hudSources, formatSource] = await Promise.all([
+    readFile(join(root, 'runtime', 'skin.js'), 'utf8').then(stripEsmForClassicRuntime),
     Promise.all(
-      ENGINE_MODULE_FILES.map(async (name) =>
-        stripEsmForClassicRuntime(await readFile(join(root, 'runtime', name), 'utf8')),
-      ),
+      HUD_RUNTIME_FILES.map(async (name) => {
+        const raw = await readFile(join(root, 'runtime', name), 'utf8');
+        const synced = name === 'hud-i18n.js' ? await loadAndSyncHudI18n(raw) : raw;
+        return stripEsmForClassicRuntime(synced);
+      }),
     ),
-    readFile(join(root, 'runtime', 'engine.js'), 'utf8'),
-    readFile(join(root, 'runtime', 'deep-scan.js'), 'utf8'),
-  ]);
-  const hudSources = await Promise.all(
-    HUD_RUNTIME_FILES.map(async (name) => {
-      const raw = await readFile(join(root, 'runtime', name), 'utf8');
-      const synced = name === 'hud-i18n.js' ? await loadAndSyncHudI18n(raw) : raw;
-      return stripEsmForClassicRuntime(synced);
-    }),
-  );
-  const [regexSafetySource, formatSource] = await Promise.all([
-    readFile(join(distCoreDir, 'regex-safety.js'), 'utf8').then(stripEsmForClassicRuntime),
     readFile(join(distCoreDir, 'metric-format.js'), 'utf8').then(stripEsmForClassicRuntime),
   ]);
-  const engineBundle = `(function bootstrapGravityBoxEngineBundle() {\n'use strict';\n${regexSafetySource}\n${engineModuleSources.join('\n')}\n${engineMainSource}\n})();\n${deepScanSource}`;
+
   const hudBundle = `(function bootstrapGravityBoxHud() {\n'use strict';\n${formatSource}\n${hudSources.join('\n')}\n})();`;
+  const skinBundle = `(function bootstrapAntigravityBoxSkin() {\n'use strict';\n${skinSource}\n})();`;
 
   // 语法闸门：两份合并产物必须均能作为经典脚本解析。
-  new Script(engineBundle, { filename: 'AntigravityBox-engine.js' });
   new Script(hudBundle, { filename: 'AntigravityBox-hud-runtime.js' });
+  new Script(skinBundle, { filename: 'AntigravityBox-skin.js' });
 
   await Promise.all([
-    writeFile(join(distCoreDir, 'engine.js'), engineBundle, 'utf8'),
     writeFile(join(distCoreDir, 'hud-runtime.js'), hudBundle, 'utf8'),
+    writeFile(join(distCoreDir, 'skin.js'), skinBundle, 'utf8'),
   ]);
 }

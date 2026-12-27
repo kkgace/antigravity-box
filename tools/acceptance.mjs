@@ -9,11 +9,11 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const node = process.execPath;
 
 const stages = [
-  { name: '构建 (tsc + staging + engine.js + ICO)', cmd: [node, join(root, 'tools', 'build.mjs')] },
+  { name: '构建 (tsc + staging + hud-runtime/skin + ICO)', cmd: [node, join(root, 'tools', 'build.mjs')] },
   { name: '打包产物完整性', cmd: [node, join(root, 'tools', 'verify.mjs')] },
-  { name: '单元测试 (116 项,移植自上游)', cmd: [node, join(root, 'tools', 'run-tests.mjs')] },
+  { name: '单元测试', cmd: [node, join(root, 'tools', 'run-tests.mjs')] },
   { name: 'e2e 数据链 (凭据/配额/用量/发现,真实环境)', cmd: [node, join(root, 'tools', 'e2e-check.mjs')] },
-  { name: 'e2e HUD 引擎 (注入包/词典/状态机/语言链)', cmd: [node, join(root, 'tools', 'e2e-hud.mjs')] },
+  { name: 'e2e HUD 运行时 (注入包/状态机/语言链)', cmd: [node, join(root, 'tools', 'e2e-hud.mjs')] },
   { name: 'e2e M3 只读 (切换就绪/恢复协议/维护扫描与清理链路/账本)', cmd: [node, join(root, 'tools', 'e2e-m3.mjs')] },
 ];
 

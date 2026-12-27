@@ -109,7 +109,7 @@ const ACTIVITY_GRACE_WINDOW_MS = 15_000;
 
 /**
  * CDP HUD 双向通信与多窗口/多分栏会话协调桥
- * 复用 Controller 维护的 PageSession CDP 通道与 GRAVITYBOX-localization-v1 隔离世界
+ * 复用 Controller 维护的 PageSession CDP 通道与 GRAVITYBOX-hud-v1 隔离世界
  */
 export class CdpHudBridge implements ICdpHudBridge {
   private readonly engine: ConversationMetricsEngine;
@@ -495,7 +495,7 @@ export class CdpHudBridge implements ICdpHudBridge {
     targetId: string,
     cdp?: CDP,
     getContextId?: () => number | undefined,
-    worldName = 'GRAVITYBOX-localization-v1',
+    worldName = 'GRAVITYBOX-hud-v1',
     meta?: HudTargetMeta
   ): Promise<void> {
     if (this.disposed || !cdp || !getContextId) return;

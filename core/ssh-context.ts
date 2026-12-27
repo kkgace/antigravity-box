@@ -5,7 +5,6 @@ import { homedir } from 'node:os';
 import { basename, join, win32 as win32Path } from 'node:path';
 import { promisify } from 'node:util';
 import type { CDP } from './cdp.js';
-import { compareLayers } from './dictionary.js';
 import { defaultAntigravityProfileDir, isWindows, processTree, type Win32ProcessTreeEntry } from './platform/index.js';
 
 const execFileRaw = promisify(execFile);
@@ -80,9 +79,11 @@ export function cleanHostLabel(raw: unknown): string {
  */
 export function supportsSshRemoteBridge(appVersion: string | undefined): boolean {
   if (typeof appVersion !== 'string') return false;
-  const trimmed = appVersion.trim();
-  if (!/^\d+\.\d+\.\d+/.test(trimmed)) return false;
-  return compareLayers(`${trimmed}.json`, '2.33.0.json') >= 0;
+  const match = appVersion.trim().match(/^(\d+)\.(\d+)\.(\d+)/);
+  if (!match) return false;
+  const major = Number(match[1]);
+  const minor = Number(match[2]);
+  return major > 2 || (major === 2 && minor >= 33);
 }
 
 /**

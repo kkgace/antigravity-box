@@ -7,13 +7,11 @@ import {
   type QuotaData,
 } from './accounts.js';
 import type { RemoteSessionState } from './controller.js';
-import type { DictionaryFeedManager } from './dictionary-feed.js';
 import type { ActiveIpcIdentity } from './ipc/context.js';
 import { isAutoQuotaRefreshMinutes } from './remote-env-coordinator.js';
 import type { UsageStatsManager } from './usage.js';
 
 export type PricingSyncTriggerReason = 'startup' | 'timer' | 'unpriced' | 'enabled' | 'proxy_updated';
-export type DictionarySyncTriggerReason = 'startup' | 'timer' | 'enabled' | 'proxy_updated';
 
 export interface PricingSyncSchedulerDeps {
   usageManager: Pick<
@@ -27,7 +25,7 @@ export interface PricingSyncSchedulerDeps {
 }
 
 /**
- * 远端模型定价表自动同步调度器（零汉化模块依赖）。
+ * 远端模型定价表自动同步调度器。
  */
 export class PricingSyncScheduler {
   private inFlight: Promise<void> | null = null;
@@ -68,70 +66,6 @@ export class PricingSyncScheduler {
         this.startupTimer = undefined;
         this.schedule('startup');
       }, this.deps.startupDelayMs ?? 3_000);
-      this.startupTimer.unref?.();
-    }
-    if (!this.periodicTimer) {
-      this.periodicTimer = setInterval(
-        () => this.schedule('timer'),
-        this.deps.periodicIntervalMs ?? 3_600_000,
-      );
-      this.periodicTimer.unref?.();
-    }
-  }
-
-  dispose(): void {
-    if (this.startupTimer) {
-      clearTimeout(this.startupTimer);
-      this.startupTimer = undefined;
-    }
-    if (this.periodicTimer) {
-      clearInterval(this.periodicTimer);
-      this.periodicTimer = undefined;
-    }
-  }
-}
-
-export interface DictionarySyncSchedulerDeps {
-  dictionaryFeed: Pick<DictionaryFeedManager, 'isAutoSyncEnabled' | 'isAutoSyncDue' | 'syncNow'>;
-  isStopping: () => boolean;
-  isFixture: () => boolean;
-  isLocalizationActive?: () => boolean;
-  isNetworkDisabled?: () => boolean;
-  startupDelayMs?: number;
-  periodicIntervalMs?: number;
-}
-
-/**
- * 独立词典热同步调度器：与配额、定价及 SSH 调度完全隔离，便于官中成熟后独立关闭或卸载。
- */
-export class DictionarySyncScheduler {
-  private inFlight: Promise<void> | null = null;
-  private startupTimer: ReturnType<typeof setTimeout> | undefined;
-  private periodicTimer: ReturnType<typeof setInterval> | undefined;
-
-  constructor(private readonly deps: DictionarySyncSchedulerDeps) {}
-
-  schedule(_reason: DictionarySyncTriggerReason): void {
-    if (this.deps.isStopping() || this.deps.isFixture() || !this.deps.dictionaryFeed.isAutoSyncEnabled()) return;
-    if (this.deps.isLocalizationActive && !this.deps.isLocalizationActive()) return;
-    if (this.deps.isNetworkDisabled?.() ?? process.env.GRAVITYBOX_DISABLE_AUTO_DICTIONARY_NETWORK === '1') return;
-    if (!this.deps.dictionaryFeed.isAutoSyncDue()) return;
-    if (this.inFlight) return;
-    this.inFlight = (async () => {
-      try {
-        await this.deps.dictionaryFeed.syncNow({ force: false });
-      } catch {}
-    })().finally(() => {
-      this.inFlight = null;
-    });
-  }
-
-  start(): void {
-    if (!this.startupTimer) {
-      this.startupTimer = setTimeout(() => {
-        this.startupTimer = undefined;
-        this.schedule('startup');
-      }, this.deps.startupDelayMs ?? 4_000);
       this.startupTimer.unref?.();
     }
     if (!this.periodicTimer) {

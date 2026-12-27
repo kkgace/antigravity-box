@@ -54,7 +54,7 @@ let endpoint;
     const mode = String(final?.mode ?? '');
     const windows = final?.windows ?? 0;
     const acceptable = mode === 'connected' ? true : mode === 'legacy-blocked' ? true : false;
-    record('hud.live_injection', acceptable, `mode=${mode} windows=${windows} appVersion=${final?.appVersion ?? '?'} translation=${final?.translationEnabled ?? '?'} message=${String(final?.message ?? '').slice(0, 60)}`);
+    record('hud.live_injection', acceptable, `mode=${mode} windows=${windows} appVersion=${final?.appVersion ?? '?'} hud=${final?.hudEnabled ?? '?'} message=${String(final?.message ?? '').slice(0, 60)}`);
   } catch (error) {
     record('hud.live_injection', false, error.message);
   } finally {

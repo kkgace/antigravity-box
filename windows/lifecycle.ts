@@ -225,7 +225,7 @@ async function verifyDevToolsPortReady(appPath: string, profile: string, timeout
 /** 上游 safeRelaunchAntigravityForDebug 的 Windows 等价闭环流程（已获用户确认后调用）。 */
 export async function safeRelaunchForDebug(
   appPath: string,
-  options?: LaunchOptions & { profile?: string },
+  options?: LaunchOptions & { profile?: string; onBeforeLaunch?: () => void | Promise<void> },
 ): Promise<{ ok: boolean; phase: string; debugPortVerified?: boolean }> {
   const target = applicationTarget();
   const resolvedAppPath = appPath || target.appPath;
@@ -235,6 +235,8 @@ export async function safeRelaunchForDebug(
   await requestGracefulQuit(resolvedAppPath);
   const uiExited = await waitForWindowedExit(resolvedAppPath);
   if (!uiExited) return { ok: false, phase: 'quit-timeout' };
+
+  try { await options?.onBeforeLaunch?.(); } catch { /* 动画钩子异常不阻断启动 */ }
 
   for (let attempt = 0; attempt < 3; attempt++) {
     try {

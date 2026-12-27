@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 900" preserveAspectRatio="xMidYMid slice">
+  <defs>
+    <radialGradient id="orb-blue" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#4285F4" stop-opacity="0.32"/>
+      <stop offset="48%" stop-color="#4285F4" stop-opacity="0.11"/>
+      <stop offset="100%" stop-color="#4285F4" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="orb-red" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#EA4335" stop-opacity="0.28"/>
+      <stop offset="48%" stop-color="#EA4335" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#EA4335" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="orb-yellow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#FBBC04" stop-opacity="0.28"/>
+      <stop offset="48%" stop-color="#FBBC04" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#FBBC04" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="orb-green" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#34A853" stop-opacity="0.29"/>
+      <stop offset="48%" stop-color="#34A853" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#34A853" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <style>
+    .aura-orb {
+      transform-box: fill-box;
+      transform-origin: center;
+      will-change: transform;
+    }
+    .orb-blue {
+      animation: drift-blue 22s ease-in-out infinite alternate;
+    }
+    .orb-red {
+      animation: drift-red 26s ease-in-out infinite alternate;
+    }
+    .orb-yellow {
+      animation: drift-yellow 30s ease-in-out infinite alternate;
+    }
+    .orb-green {
+      animation: drift-green 34s ease-in-out infinite alternate;
+    }
+    @keyframes drift-blue {
+      0% { transform: translate3d(-40px, -25px, 0) scale(1); }
+      50% { transform: translate3d(55px, 35px, 0) scale(1.08); }
+      100% { transform: translate3d(20px, -45px, 0) scale(0.96); }
+    }
+    @keyframes drift-red {
+      0% { transform: translate3d(45px, -30px, 0) scale(1.02); }
+      50% { transform: translate3d(-50px, 40px, 0) scale(0.95); }
+      100% { transform: translate3d(-20px, -20px, 0) scale(1.07); }
+    }
+    @keyframes drift-yellow {
+      0% { transform: translate3d(-30px, 40px, 0) scale(0.96); }
+      50% { transform: translate3d(45px, -35px, 0) scale(1.09); }
+      100% { transform: translate3d(60px, 25px, 0) scale(1); }
+    }
+    @keyframes drift-green {
+      0% { transform: translate3d(35px, 30px, 0) scale(1.05); }
+      50% { transform: translate3d(-45px, -40px, 0) scale(0.94); }
+      100% { transform: translate3d(-15px, 45px, 0) scale(1.03); }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .aura-orb {
+        animation: none !important;
+      }
+    }
+  </style>
+  <g>
+    <circle class="aura-orb orb-blue" cx="380" cy="240" r="460" fill="url(#orb-blue)"/>
+    <circle class="aura-orb orb-red" cx="1220" cy="210" r="430" fill="url(#orb-red)"/>
+    <circle class="aura-orb orb-yellow" cx="1080" cy="590" r="420" fill="url(#orb-yellow)"/>
+    <circle class="aura-orb orb-green" cx="520" cy="600" r="440" fill="url(#orb-green)"/>
+  </g>
+</svg>

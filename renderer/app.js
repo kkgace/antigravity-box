@@ -159,7 +159,7 @@ function extractSummaryMetrics(periodObj) {
     totalTokens,
     requestCount,
     estimatedUsd,
-    cacheSavingsUsd: s.cacheSavingsUsd ?? periodObj.cacheSavingsUsd ?? 0,
+    cacheSavingsUsd: s.cacheSavingsUsd ?? s.cache_savings_usd ?? periodObj.cacheSavingsUsd ?? 0,
     cacheHitRate,
     avgOutputTps,
     byModel: periodObj.byModel ?? s.byModel ?? s.by_model ?? [],
@@ -181,22 +181,15 @@ function renderConnBadge(hud, accounts) {
   const info = el('conn-info');
   if (!pill || !info) return;
   const conn = hud?.connectionState;
-  const loc = hud?.localizationState;
   const hudSt = hud?.hudState;
   const verified = accounts?.identityState === 'verified';
 
   let label = t('未连接 / 需重启');
   let cls = 'muted';
   if (conn === 'connected') {
-    if (loc === 'native_upstream') {
-      label = t('已连接 · 官方中文');
-      cls = 'teal';
-    } else if (loc === 'active' || loc === 'adaptive') {
-      label = hudSt === 'active' ? t('已连接 · 汉化 + HUD') : `${t('已连接')} · ${t('页面汉化')}`;
+    if (hudSt === 'active') {
+      label = t('已连接 · HUD');
       cls = 'good';
-    } else if (hudSt === 'active') {
-      label = t('已连接 · 仅 HUD');
-      cls = 'blue';
     } else {
       label = t('已连接');
       cls = 'good';
@@ -302,7 +295,7 @@ async function renderOverview() {
 
   const needsRelaunch = hud?.connectionState === 'debug_port_missing' || hud?.mode === 'debug-port-missing';
   const hudClass = hud?.connectionState === 'connected'
-    ? (hud?.localizationState === 'native_upstream' ? 'teal' : hud?.localizationState === 'paused' ? 'blue' : 'good')
+    ? (hud?.hudState === 'active' ? 'good' : 'blue')
     : needsRelaunch ? 'warn' : 'muted';
   const partialPricing = (today?.byModel ?? []).some(m => m.partiallyPriced || m.priced === false);
   const burn = email ? history?.burnRates?.[email] : null;
@@ -322,10 +315,10 @@ async function renderOverview() {
     <p class="page-sub">${t('当前账号、双周期配额与今日消耗一屏尽览')}</p>
     ${needsRelaunch ? `
     <div class="relaunch-banner">
-      <span>${t('Antigravity 当前未开启调试端口，点击「一键安全重启」以激活汉化与 HUD')}</span>
+      <span>${t('Antigravity 当前未开启调试端口，点击「一键安全重启」以激活 HUD 与界面增强')}</span>
       <button class="btn small primary" id="ov-safe-relaunch">${t('一键安全重启 Antigravity')}</button>
     </div>` : ''}
-    ${hud ? `<div class="hud-strip"><span class="dot ${hudClass}"></span><span>${t('界面汉化 / HUD:')}${escapeHtml(hud?.localizationState === 'native_upstream' ? t('已连接 · 官方中文') : (hud?.message || hud?.mode || '—'))}</span><span class="hud-hint">${hud?.windows ? `${hud.windows} ${langIsEn() ? 'window(s)' : '个窗口'}` : ''}</span></div>` : ''}
+    ${hud ? `<div class="hud-strip"><span class="dot ${hudClass}"></span><span>${t('对话 HUD:')}${escapeHtml(hud?.message || hud?.mode || '—')}</span><span class="hud-hint">${hud?.windows ? `${hud.windows} ${langIsEn() ? 'window(s)' : '个窗口'}` : ''}</span></div>` : ''}
     <div class="card">
       <div class="acct">
         <div class="head">
@@ -345,7 +338,7 @@ async function renderOverview() {
       <div class="card metric"><div class="label">${t('今日 Token')}</div><div class="value">${fmtTokens(today?.totalTokens)}</div><div class="hint">${t('历史累计')} ${fmtTokens(all?.totalTokens)} · ${fmtTps(today?.avgOutputTps)}</div></div>
       <div class="card metric"><div class="label">${t('今日费用估算')}${partialPricing ? ` <span class="badge free">${t('部分计价')}</span>` : ''}</div><div class="value">${fmtUsd(today?.estimatedUsd)}</div><div class="hint">${t('历史累计')} ${fmtUsd(all?.estimatedUsd)}</div></div>
       <div class="card metric"><div class="label">${t('今日请求数')}</div><div class="value">${fmtTokens(today?.requestCount)}</div><div class="hint">${t('历史累计')} ${fmtTokens(all?.requestCount)}</div></div>
-      <div class="card metric"><div class="label">${t('今日缓存命中')}</div><div class="value">${today ? today.cacheHitRate + '%' : '—'}</div><div class="hint">${t('越高越省额度')}</div></div>
+      <div class="card metric"><div class="label">${t('今日缓存命中')}</div><div class="value">${today ? today.cacheHitRate + '%' : '—'}</div><div class="hint">${((today?.cacheSavingsUsd ?? 0) > 0 || (all?.cacheSavingsUsd ?? 0) > 0) ? `${t('已省')} ${fmtUsd(today?.cacheSavingsUsd ?? 0)} · ${t('历史省')} ${fmtUsd(all?.cacheSavingsUsd ?? 0)}` : t('越高越省额度')}</div></div>
     </div>
     <div class="grid cols-2">
       <div class="card"><h2>${t('今日 Token 明细')}</h2>${tokenBreakdownRows(today)}</div>
@@ -831,7 +824,7 @@ async function renderUsage() {
       <div class="card metric"><div class="label">${t('总 Token')}</div><div class="value">${fmtTokens(p?.totalTokens)}</div><div class="hint">${t('输出速度')}：${fmtTps(p?.avgOutputTps)}</div></div>
       <div class="card metric"><div class="label">${t('费用估算')}</div><div class="value">${fmtUsd(p?.estimatedUsd)}</div></div>
       <div class="card metric"><div class="label">${t('请求数')}</div><div class="value">${fmtTokens(p?.requestCount)}</div></div>
-      <div class="card metric"><div class="label">${t('缓存命中')}</div><div class="value">${p ? p.cacheHitRate + '%' : '—'}</div></div>
+      <div class="card metric"><div class="label">${t('缓存命中')}</div><div class="value">${p ? p.cacheHitRate + '%' : '—'}</div><div class="hint">${(p?.cacheSavingsUsd ?? 0) > 0 ? `${t('已省')} ${fmtUsd(p.cacheSavingsUsd)}` : t('越高越省额度')}</div></div>
     </div>
     <div class="card req-cache-row">
       <div class="req-stat"><span class="label">${t('请求数')}</span><span class="val">${fmtTokens(p?.requestCount)}</span></div>
@@ -1284,14 +1277,13 @@ function renderStorage() {
 async function renderSettings() {
   const root = el('page-settings');
   const cfg = state.config ?? {};
-  let hud = { mode: 'off', message: '', windows: 0, hudEnabled: false, translationEnabled: true };
-  let dictSync = null;
+  let hud = { mode: 'off', message: '', windows: 0, hudEnabled: false };
   let proxyInfo = cfg.proxy ?? { mode: 'off', manualUrl: '', effectiveUrl: null };
+  let skinInfo = { installed: false, pluginDirName: 'agbox-google-theme', installPath: '', version: null, skinEnhance: Boolean(cfg.skinEnhance), bootSplash: cfg.bootSplash !== false };
   try { hud = await invoke('hud_status'); } catch {}
-  try { dictSync = (await invoke('dictionary_sync_status')).status; } catch {}
   try { proxyInfo = (await invoke('proxy_get')).proxy; } catch {}
+  try { skinInfo = await invoke('skin_status'); } catch {}
 
-  const isNativeUpstream = hud?.localizationState === 'native_upstream';
   const quotaInterval = Number(cfg.quotaRefreshIntervalMinutes ?? 0);
 
   root.innerHTML = `
@@ -1301,7 +1293,7 @@ async function renderSettings() {
     <div class="card">
       <h2>${t('通用')}</h2>
       <div class="setting-row">
-        <div class="info"><div class="title">${t('显示语言')}</div><div class="desc">${t('AntigravityBox 自身界面语言')}</div></div>
+        <div class="info"><div class="title">${t('显示语言')}</div><div class="desc">${t('AntigravityBox 控制台与对话 HUD 显示语言')}</div></div>
         <select id="cfg-language">
           <option value="system">${t('跟随系统')}</option>
           <option value="zh-Hans">${t('简体中文')}</option>
@@ -1332,25 +1324,12 @@ async function renderSettings() {
 
     <div class="card">
       <h2>${t('Antigravity 增强')}</h2>
-      ${isNativeUpstream ? `<div class="info-box"><span>${t('Antigravity 已处于官方简体中文界面，自动避让本地词典注入')}</span></div>` : ''}
-      <div class="setting-row">
-        <div class="info"><div class="title">${t('Antigravity 界面汉化（独立开关）')}</div><div class="desc">${t('与悬浮 HUD 解耦；关闭时不再向 Antigravity 注入中文翻译词典')}</div></div>
-        <label class="switch"><input type="checkbox" id="cfg-translation" ${hud.translationEnabled !== false ? 'checked' : ''} /><span class="slider"></span></label>
-      </div>
       <div class="setting-row">
         <div class="info"><div class="title">${t('悬浮状态栏 (HUD)')}</div><div class="desc">${t('在 Antigravity 对话面板显示实时模型/配额/速度浮层')}</div></div>
         <label class="switch"><input type="checkbox" id="cfg-hud" ${hud.hudEnabled !== false ? 'checked' : ''} /><span class="slider"></span></label>
       </div>
       <div class="setting-row">
-        <div class="info"><div class="title">${t('Antigravity 界面语言')}</div><div class="desc">${t('翻译引擎把英文界面按此目标语言汉化(英文 = 关闭翻译)')}</div></div>
-        <select id="cfg-app-language">
-          <option value="system">${t('跟随系统')}</option>
-          <option value="zh-Hans">${t('简体中文')}</option>
-          <option value="en">${t('关闭翻译(English)')}</option>
-        </select>
-      </div>
-      <div class="setting-row">
-        <div class="info"><div class="title">${t('重新注入')}</div><div class="desc">${t('在 Antigravity 界面上重新应用翻译与 HUD 状态栏')}</div></div>
+        <div class="info"><div class="title">${t('重新注入')}</div><div class="desc">${t('在 Antigravity 界面上重新应用 HUD 状态栏与界面增强')}</div></div>
         <button class="btn small" id="cfg-reapply">${t('执行')}</button>
       </div>
       ${hud.mode === 'debug-port-missing' || hud.connectionState === 'debug_port_missing' ? `
@@ -1388,6 +1367,39 @@ async function renderSettings() {
     </div>
 
     <div class="card">
+      <h2>${t('Google 色系皮肤')}</h2>
+      <div class="setting-row">
+        <div class="info">
+          <div class="title">${t('Google 主题插件（深浅自适应 + 极光首页壁纸）')} · <span style="font-size:12px;color:${skinInfo.installed ? 'var(--ok, #188038)' : 'var(--fg-muted)'}">${skinInfo.installed ? `${t('已安装')}${skinInfo.version ? ` v${escapeHtml(skinInfo.version)}` : ''}` : t('未安装')}</span></div>
+          <div class="desc">${t('安装到 ~/.gemini/config/plugins/agbox-google-theme；安装后在 Antigravity「设置 › Appearance › Preset」选择 Google（深浅自动切换，不修改官方安装包）')}</div>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;justify-content:flex-end;">
+          <button class="btn small" id="cfg-skin-reveal" ${skinInfo.installed ? '' : 'hidden'}>${t('打开目录')}</button>
+          <button class="btn small" id="cfg-skin-uninstall" ${skinInfo.installed ? '' : 'hidden'}>${t('卸载')}</button>
+          <button class="btn small primary" id="cfg-skin-install">${skinInfo.installed ? t('重新安装') : t('安装主题插件')}</button>
+        </div>
+      </div>
+      <div class="setting-row">
+        <div class="info">
+          <div class="title">${t('Google 界面增强层')}</div>
+          <div class="desc">${t('注入 Google Sans / Noto Sans SC 字体栈、24px 圆角输入框、底部四色焦点渐变细线与细滚动条（不覆写主题底色，关闭立即还原）')}</div>
+        </div>
+        <label class="switch"><input type="checkbox" id="cfg-skin-enhance" ${skinInfo.skinEnhance ? 'checked' : ''} /><span class="slider"></span></label>
+      </div>
+      <div class="setting-row">
+        <div class="info">
+          <div class="title">${t('Google 开机动画')}</div>
+          <div class="desc">${t('通过本软件启动或安全重启 Antigravity 时播放 Google 四色汇聚开机动画（透明穿透不抢焦点，页面就绪自动淡出）')}</div>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;justify-content:flex-end;">
+          <button class="btn small" id="cfg-splash-preview">${t('预览动画')}</button>
+          <button class="btn small" id="cfg-splash-launch">${t('启动 Antigravity')}</button>
+          <label class="switch"><input type="checkbox" id="cfg-boot-splash" ${(skinInfo.bootSplash ?? (cfg.bootSplash !== false)) ? 'checked' : ''} /><span class="slider"></span></label>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
       <h2>${t('刷新与同步')}</h2>
       <div class="setting-row">
         <div class="info"><div class="title">${t('配额刷新间隔')}</div><div class="desc">${t('后台定时刷新已保存账号的配额;单账号保持手动即可')}</div></div>
@@ -1405,6 +1417,10 @@ async function renderSettings() {
         <label class="switch"><input type="checkbox" id="cfg-notify" ${cfg.notificationsEnabled !== false ? 'checked' : ''} /><span class="slider"></span></label>
       </div>
       <div class="setting-row">
+        <div class="info"><div class="title">${t('配额重置恢复提醒')}</div><div class="desc">${t('当低水位或已耗尽的 5 小时 / 每周配额完成重置恢复时推送桌面通知')}</div></div>
+        <label class="switch"><input type="checkbox" id="cfg-notify-reset" ${cfg.quotaResetNotifyEnabled !== false ? 'checked' : ''} /><span class="slider"></span></label>
+      </div>
+      <div class="setting-row">
         <div class="info"><div class="title">${t('每日费用预警上限 (USD)')}</div><div class="desc">${t('当日估算消费达到该金额时发送一次系统通知，填 0 关闭')}</div></div>
         <input type="number" id="cfg-daily-budget" min="0" step="0.5" value="${Number(cfg.dailyBudgetUsd ?? 0)}" style="width:110px" />
       </div>
@@ -1419,34 +1435,6 @@ async function renderSettings() {
           <label class="switch"><input type="checkbox" id="cfg-pricing" ${cfg.autoRemotePricingSync ? 'checked' : ''} /><span class="slider"></span></label>
         </div>
       </div>
-      <div class="setting-row">
-        <div class="info">
-          <div class="title">${t('词典远程热更新（纯数据）')}</div>
-          <div class="desc">${t('仅拉取官方公开仓库的 JSON 纯数据词条（默认关闭，绝不自动下载可执行代码）')}${dictSync ? ` · ${dictSync.entryCount ?? 0} ${t('条词条')}` : ''}</div>
-        </div>
-        <div style="display:flex;gap:8px;align-items:center;">
-          <button class="btn small" id="cfg-dict-sync-now">${t('立即同步词典')}</button>
-          <button class="btn small" id="cfg-dict-clear">${t('清除远端缓存')}</button>
-          <label class="switch"><input type="checkbox" id="cfg-dict-auto" ${dictSync?.autoSyncEnabled ? 'checked' : ''} /><span class="slider"></span></label>
-        </div>
-      </div>
-    </div>
-
-    <div class="card">
-      <div class="card-head-row">
-        <h2>${t('个人词典')}</h2>
-        <span style="font-size:12px;color:var(--fg-muted)">${t('英文原文 → 中文译文;保存后 HUD 词典自动重载,必要时点「重新注入」立即应用')}</span>
-      </div>
-      <div style="display:flex;gap:8px;margin-bottom:10px;">
-        <input type="text" id="pd-key" placeholder="${t('英文原文(界面上的英文文本)')}" style="flex:1" />
-        <input type="text" id="pd-value" placeholder="${t('译文')}" style="flex:1" />
-        <button class="btn primary small" id="pd-add">${t('添加')}</button>
-      </div>
-      <div style="display:flex;gap:8px;margin-bottom:10px;align-items:center;">
-        <input type="text" id="pd-search" placeholder="${t('搜索词条…')}" style="width:240px" />
-        <span id="pd-count" style="font-size:12px;color:var(--fg-muted)"></span>
-      </div>
-      <div id="pd-list"></div>
     </div>`;
 
   el('cfg-language').value = cfg.language ?? 'system';
@@ -1473,15 +1461,6 @@ async function renderSettings() {
   autostart.onchange = async () => { await window.agbox.setAutostart(autostart.checked); };
   el('cfg-reveal').onclick = () => window.agbox.revealPath(state.status?.stateDir ?? '');
 
-  el('cfg-translation').onchange = async () => {
-    const sw = el('cfg-translation');
-    sw.disabled = true;
-    try {
-      await invoke('translation_set', { enabled: sw.checked });
-      await refreshHudStatus();
-    } catch (e) { alert(`${t('切换失败:')}${e.message}`); sw.checked = !sw.checked; }
-    sw.disabled = false;
-  };
   el('cfg-hud').onchange = async () => {
     const sw = el('cfg-hud');
     sw.disabled = true;
@@ -1491,12 +1470,53 @@ async function renderSettings() {
     } catch (e) { alert(`${t('切换失败:')}${e.message}`); sw.checked = !sw.checked; }
     sw.disabled = false;
   };
-  el('cfg-app-language').value = hud.configuredLanguage ?? 'system';
-  el('cfg-app-language').onchange = async () => {
-    await runWithSpinner('cfg-app-language', async () => {
-      await invoke('language_set', { language: el('cfg-app-language').value });
-      await refreshHudStatus();
+  el('cfg-skin-install').onclick = () => runWithSpinner('cfg-skin-install', async () => {
+    try {
+      await invoke('skin_plugin_install');
+      alert(t('主题插件已安装，请在 Antigravity「设置 › Appearance › Preset」选择 Google 启用。'));
+    } catch (e) { alert(`${t('操作失败:')}${e.message}`); }
+    await renderSettings();
+  });
+  el('cfg-skin-uninstall').onclick = async () => {
+    if (!window.confirm(t('确认卸载 Google 主题插件？这只会删除 agbox-google-theme 目录，不会修改其他插件或配置。'))) return;
+    await runWithSpinner('cfg-skin-uninstall', async () => {
+      try {
+        await invoke('skin_plugin_uninstall');
+      } catch (e) { alert(`${t('操作失败:')}${e.message}`); }
+      await renderSettings();
     });
+  };
+  el('cfg-skin-reveal').onclick = () => {
+    if (skinInfo.installPath) window.agbox.revealPath(skinInfo.installPath);
+  };
+  el('cfg-skin-enhance').onchange = async () => {
+    const sw = el('cfg-skin-enhance');
+    sw.disabled = true;
+    try {
+      await invoke('skin_enhance_set', { enabled: sw.checked });
+      await refreshHudStatus();
+    } catch (e) { alert(`${t('切换失败:')}${e.message}`); sw.checked = !sw.checked; }
+    sw.disabled = false;
+  };
+  el('cfg-splash-preview').onclick = () => {
+    void invoke('skin_splash_preview');
+  };
+  el('cfg-splash-launch').onclick = () => runWithSpinner('cfg-splash-launch', async () => {
+    try {
+      const res = await invoke('antigravity_launch');
+      if (res?.alreadyRunning) {
+        alert(t('Antigravity 已在运行中；如需立即查看动画效果可点击「预览动画」。'));
+      }
+    } catch (e) { alert(`${t('操作失败:')}${e.message}`); }
+  });
+  el('cfg-boot-splash').onchange = async () => {
+    const sw = el('cfg-boot-splash');
+    sw.disabled = true;
+    try {
+      await invoke('config_set', { patch: { bootSplash: sw.checked } });
+      state.config = await invoke('config_get');
+    } catch (e) { alert(`${t('切换失败:')}${e.message}`); sw.checked = !sw.checked; }
+    sw.disabled = false;
   };
   el('cfg-reapply').onclick = () => runWithSpinner('cfg-reapply', async () => {
     await invoke('reapply');
@@ -1545,6 +1565,10 @@ async function renderSettings() {
     await invoke('config_set', { patch: { notificationsEnabled: el('cfg-notify').checked } });
     state.config = await invoke('config_get');
   };
+  el('cfg-notify-reset').onchange = async () => {
+    await invoke('config_set', { patch: { quotaResetNotifyEnabled: el('cfg-notify-reset').checked } });
+    state.config = await invoke('config_get');
+  };
   el('cfg-daily-budget').onchange = async () => {
     const val = Math.max(0, Number(el('cfg-daily-budget').value) || 0);
     el('cfg-daily-budget').value = String(Math.round(val * 100) / 100);
@@ -1563,69 +1587,6 @@ async function renderSettings() {
     await invoke('pricing_sync_now');
     await refreshUsage();
   });
-  el('cfg-dict-auto').onchange = async () => {
-    await invoke('dictionary_sync_set', { enabled: el('cfg-dict-auto').checked });
-    await renderSettings();
-  };
-  el('cfg-dict-sync-now').onclick = () => runWithSpinner('cfg-dict-sync-now', async () => {
-    await invoke('dictionary_sync_check');
-    await renderSettings();
-  });
-  el('cfg-dict-clear').onclick = () => runWithSpinner('cfg-dict-clear', async () => {
-    await invoke('dictionary_sync_clear');
-    await renderSettings();
-  });
-
-  el('pd-add').onclick = () => runWithSpinner('pd-add', async () => {
-    const key = el('pd-key').value.trim();
-    const value = el('pd-value').value;
-    if (!key || !value.trim()) throw new Error(t('请填写英文原文与译文'));
-    const current = (await invoke('dict_personal_get')).entries ?? {};
-    await invoke('dict_personal_save', { entries: { ...current, [key]: value } });
-    el('pd-key').value = '';
-    el('pd-value').value = '';
-    await renderPersonalDict();
-  });
-  el('pd-search').addEventListener('input', () => renderPdList());
-  await renderPersonalDict();
-}
-
-let pdEntries = {};
-
-async function renderPersonalDict() {
-  const res = await invoke('dict_personal_get');
-  pdEntries = res.entries ?? {};
-  el('pd-count').textContent = `${res.count} ${t('条词条')}`;
-  renderPdList();
-}
-
-function renderPdList() {
-  const box = el('pd-list');
-  if (!box) return;
-  const q = (el('pd-search')?.value ?? '').trim().toLowerCase();
-  const keys = Object.keys(pdEntries)
-    .filter(k => !q || k.toLowerCase().includes(q) || String(pdEntries[k]).toLowerCase().includes(q))
-    .slice(0, 100);
-  if (!keys.length) {
-    box.innerHTML = `<div class="empty">${q ? t('没有匹配的词条') : t('暂无个人词条 — 上方添加后立即生效')}</div>`;
-    return;
-  }
-  box.innerHTML = `<table><thead><tr><th>${t('英文原文')}</th><th>${t('译文')}</th><th style="width:70px"></th></tr></thead><tbody>
-    ${keys.map(k => `<tr>
-      <td class="mono" style="max-width:360px;overflow-wrap:anywhere">${escapeHtml(k)}</td>
-      <td style="max-width:360px;overflow-wrap:anywhere">${escapeHtml(pdEntries[k])}</td>
-      <td><button class="btn small pd-del" data-key="${escapeHtml(k)}">${t('删除')}</button></td>
-    </tr>`).join('')}
-  </tbody></table>
-  ${Object.keys(pdEntries).length > 100 ? `<div class="empty">${t('仅显示前')} 100 ${t('条,请用搜索缩小范围')}</div>` : ''}`;
-  for (const btn of box.querySelectorAll('.pd-del')) {
-    btn.onclick = () => runWithSpinner(null, async () => {
-      const next = { ...pdEntries };
-      delete next[btn.dataset.key];
-      await invoke('dict_personal_save', { entries: next });
-      await renderPersonalDict();
-    });
-  }
 }
 
 /* ---------------- About (模块化至 pages/about.js) ---------------- */

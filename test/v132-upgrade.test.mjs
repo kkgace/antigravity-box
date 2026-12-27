@@ -146,12 +146,12 @@ test('代理口令脱敏、双运行时契约与 Windows PEB 导出完整性', a
   assert.equal(normalizeManualProxyUrl('127.0.0.1:7890'), 'http://127.0.0.1:7890');
   assert.equal(redactProxyUrl('http://alice:supersecret@127.0.0.1:7890/'), 'http://alice:[REDACTED]@127.0.0.1:7890');
 
-  const [engineCode, hudCode, pebMod] = await Promise.all([
-    readFile(new URL('../dist/core/engine.js', import.meta.url), 'utf8'),
+  const [skinCode, hudCode, pebMod] = await Promise.all([
+    readFile(new URL('../dist/core/skin.js', import.meta.url), 'utf8'),
     readFile(new URL('../dist/core/hud-runtime.js', import.meta.url), 'utf8'),
     import('../dist/windows/peb-env.js'),
   ]);
-  assert.match(engineCode, /__GRAVITYBOX_ENGINE_V1__/);
+  assert.match(skinCode, /__AGBOX_SKIN_V1__/);
   assert.match(hudCode, /bootstrapGravityBoxHud/);
   assert.equal(typeof pebMod.inspectAntigravityPebs, 'function');
   assert.equal(typeof pebMod.checkWin32FileOwner, 'function');
