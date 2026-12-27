@@ -38,10 +38,21 @@ import {
   mergeLiveQuotaWithSaved,
   normalizeSubscriptionTier,
   projectAccountForIpcNormalized,
+  projectInsightsReport,
   projectQuotaContract,
   projectUsagePeriodSummary,
   projectUsageSessionDiagnostics,
 } from '../core/ipc-projections.js';
+import {
+  DEFAULT_SUBSCRIPTION_MONTHLY_USD,
+  InsightsReportCache,
+  computeInsightsStorageFingerprint,
+  loadRawQuotaHistoryPoints,
+  normalizeInsightsPeriod,
+  normalizeSubscriptionMonthlyUsd,
+  type InsightsReport,
+} from '../core/insights.js';
+import { computeActivePricingWindowSignature } from '../core/pricing.js';
 import {
   diagnoseUsageSessions,
   type SessionSortBy,
@@ -183,6 +194,7 @@ export class Backend {
   maintenance: CacheMaintenance;
   oauthLogin: GoogleAccountLogin;
   readonly conversationSearchIndex: ConversationSearchIndex;
+  readonly insightsCache = new InsightsReportCache();
   private readonly credentialProtector?: CredentialProtector;
   private probeCache: { at: number; value: Awaited<ReturnType<AccountsManager['probeLiveLanguageServer']>> } | null = null;
   private identityProbeCache: { at: number; value: Awaited<ReturnType<AccountsManager['probeLiveLanguageServer']>> } | null = null;
@@ -291,7 +303,10 @@ export class Backend {
         appPath: this.target.appPath,
         fallbackTrashDir: join(cacheDir(), 'maintenance-trash'),
         archiveDatabases: (dbPaths) => this.usageManager.archiveDatabasesBeforeClear(dbPaths),
-        onMutated: () => { this.usageManager.invalidateCache(); },
+        onMutated: () => {
+          this.usageManager.invalidateCache();
+          this.insightsCache.invalidate();
+        },
       },
     );
     this.oauthLogin = new GoogleAccountLogin((token, signal) => this.accountsManager.addAccountFromOAuth(token, signal));
@@ -692,6 +707,52 @@ export class Backend {
     return projectUsageSessionDiagnostics(report);
   }
 
+  /** P1-3: 个人使用洞察聚合（四大 Bento 维度 + Zero-PII 投影 + 账本指纹内存缓存）。 */
+  async insightsReport(options: {
+    period?: unknown;
+    subscriptionMonthlyUsd?: unknown;
+    force?: boolean;
+    nowSec?: number;
+  } = {}): Promise<InsightsReport> {
+    await this.ensurePreferencesReady();
+    const period = normalizeInsightsPeriod(options.period);
+    const configured = await this.configStore.readRuntimePreferences().catch(() => ({} as { insightsSubscriptionMonthlyUsd?: number }));
+    const rawSub =
+      options.subscriptionMonthlyUsd !== undefined && options.subscriptionMonthlyUsd !== null && options.subscriptionMonthlyUsd !== ''
+        ? options.subscriptionMonthlyUsd
+        : (typeof configured.insightsSubscriptionMonthlyUsd === 'number'
+            ? configured.insightsSubscriptionMonthlyUsd
+            : DEFAULT_SUBSCRIPTION_MONTHLY_USD);
+    const subscriptionMonthlyUsd = normalizeSubscriptionMonthlyUsd(rawSub);
+    const nowSec = typeof options.nowSec === 'number' && Number.isFinite(options.nowSec) && options.nowSec > 0
+      ? Math.floor(options.nowSec)
+      : Math.floor(Date.now() / 1000);
+
+    if (options.force === true) {
+      await this.syncAccountContextToUsage({ forceProbe: false }).catch(() => {});
+      await this.usageManager.getUsageSummary(true).catch(() => null);
+    }
+
+    const prices = await this.usageManager.getBillingPricingTable();
+    const pricingSignature = computeActivePricingWindowSignature(prices, nowSec);
+
+    const report = await this.insightsCache.getOrCompute({
+      period,
+      subscriptionMonthlyUsd,
+      nowSec,
+      force: options.force === true,
+      getFingerprint: () => computeInsightsStorageFingerprint(this.stateDir, { pricingSignature }),
+      loadInputs: async (boundsStartSec) => {
+        const [events, quotaHistoryPoints] = await Promise.all([
+          this.usageManager.loadLedgerEvents(),
+          loadRawQuotaHistoryPoints(this.stateDir, boundsStartSec),
+        ]);
+        return { events, prices, quotaHistoryPoints };
+      },
+    });
+    return projectInsightsReport(report);
+  }
+
   /** 官方额度等效估算：针对指定（或当前活动）账号计算各模型池 5h / 周满额等效用量。 */
   async quotaEquivalence(options: {
     accountId?: string;
@@ -817,7 +878,9 @@ export class Backend {
   }
 
   async pricingSyncNow() {
-    return this.usageManager.syncRemotePricing(undefined, true);
+    const res = await this.usageManager.syncRemotePricing(undefined, true);
+    this.insightsCache.invalidate();
+    return res;
   }
 
   /** 读取当前网络代理配置及实际生效 URL（已对口令脱敏）。 */
@@ -981,6 +1044,9 @@ export class Backend {
       dailyBudgetUsd: Number.isFinite(configured.dailyBudgetUsd) && Number(configured.dailyBudgetUsd) > 0
         ? Math.round(Number(configured.dailyBudgetUsd) * 100) / 100
         : 0,
+      insightsSubscriptionMonthlyUsd: typeof configured.insightsSubscriptionMonthlyUsd === 'number' && Number.isFinite(configured.insightsSubscriptionMonthlyUsd)
+        ? Math.max(0, Math.round(configured.insightsSubscriptionMonthlyUsd * 100) / 100)
+        : DEFAULT_SUBSCRIPTION_MONTHLY_USD,
       hotkeyEnabled: configured.hotkeyEnabled !== false,
       syncAgyCliOnSwitch: configured.syncAgyCliOnSwitch !== false,
       // P1-2: 焦点感知智能通知与可选 Webhook（Webhook 严格默认关闭，UI 仅返回脱敏 URL 与域名）
@@ -1279,6 +1345,7 @@ export class Backend {
     }));
     const valid = accounts.filter((a): a is NonNullable<typeof a> => a !== null);
     const result = await appendQuotaSnapshot(this.stateDir, valid);
+    if (result.ok) this.insightsCache.invalidate();
     return { ok: result.ok, accounts: valid.length };
   }
 
@@ -1381,6 +1448,7 @@ export class Backend {
       },
       onAfterRestore: async () => {
         this.usageManager.invalidateCache();
+        this.insightsCache.invalidate();
         await this.syncPreferencesCache().catch(() => {});
         this.onRuntimePreferencesChanged?.();
       },

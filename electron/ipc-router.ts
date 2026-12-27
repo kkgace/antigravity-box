@@ -3,7 +3,7 @@
  * 统一将渲染层请求分发到 Backend 与 HudService，所有异常均脱敏后返回，绝不泄漏明文凭证或本机绝对路径。
  */
 import { writeFile } from 'node:fs/promises';
-import { app, BrowserWindow, clipboard, dialog, shell } from 'electron';
+import { app, BrowserWindow, clipboard, dialog, nativeImage, shell } from 'electron';
 import { Backend } from './backend.js';
 import { HudService } from './hud.js';
 import { sanitizeError } from '../core/files.js';
@@ -36,6 +36,11 @@ import {
   type CustomizationsDialogHost,
   type CustomizationsShellHost,
 } from './ipc-customizations-guards.js';
+import {
+  handleInsightsSavePng,
+  validateInsightsPngPayload,
+  type InsightsPngDialogHost,
+} from './ipc-insights-guards.js';
 import { redactWindowsPaths, sanitizeExportPayload } from './security.js';
 
 type Handler = (payload: any) => Promise<Record<string, unknown>>;
@@ -45,6 +50,7 @@ export interface RouterHooks {
   backupDialogs?: BackupDialogHost;
   customizationsDialogs?: CustomizationsDialogHost;
   customizationsShell?: CustomizationsShellHost;
+  insightsPngDialogs?: InsightsPngDialogHost;
   onPrivacyMaskChanged?: (enabled: boolean) => void;
   onAntigravityLaunching?: () => Promise<number | undefined> | number | undefined;
   onAntigravityLaunchFailed?: (token?: number) => void;
@@ -233,6 +239,29 @@ export function createRouter(backend: Backend, hud?: HudService, hooks: RouterHo
         cycleResetTime: p?.cycleResetTime,
       });
       return { diagnostics };
+    },
+    insights_report: async (p) => {
+      const report = await backend.insightsReport({
+        period: typeof p?.period === 'string' ? p.period : 'month',
+        subscriptionMonthlyUsd: p?.subscriptionMonthlyUsd,
+        force: p?.force === true,
+      });
+      return { report };
+    },
+    insights_save_png: async (p) => {
+      const target = hooks.getDialogTarget?.() ?? BrowserWindow.getFocusedWindow() ?? undefined;
+      const dialogs: InsightsPngDialogHost = hooks.insightsPngDialogs ?? {
+        showSaveDialog: (opts) => target ? dialog.showSaveDialog(target, opts) : dialog.showSaveDialog(opts),
+      };
+      return handleInsightsSavePng(p, dialogs);
+    },
+    insights_copy_png: async (p) => {
+      const checked = validateInsightsPngPayload(p);
+      if (!checked.ok) throw new Error(checked.error);
+      const image = nativeImage.createFromBuffer(checked.buffer);
+      if (image.isEmpty()) throw new Error('无法解码 PNG 图像数据');
+      clipboard.writeImage(image);
+      return { copied: true, bytes: checked.buffer.length };
     },
     usage_cancel: async () => ({ cancelled: backend.usageManager.cancelRead() }),
     usage_snapshot_release: async (p) => {

@@ -23,6 +23,7 @@ import { renderCustomizationsPage } from './pages/customizations.js';
 import { renderStoragePage } from './pages/storage.js';
 import { renderAboutPage } from './pages/about.js';
 import { renderUsagePage } from './pages/usage.js';
+import { renderInsightsPage } from './pages/insights.js';
 
 const state = {
   status: null,
@@ -33,6 +34,8 @@ const state = {
   usageCustom: null,          // { startDate?, endDate?, startSec?, endExclusiveSec?, cycleWindow?, cycleFamily?, cycleResetTime?, label? }
   usageBreakdownMode: 'model', // model | effort
   usagePeriodPopover: false,
+  insightsPeriod: 'month',     // week | month | 90d | year
+  insightsSubscriptionUsd: null,
   config: null,
   recommend: null,
   switchFlow: null,
@@ -1764,6 +1767,12 @@ async function renderSettings() {
   });
 }
 
+/* ---------------- Insights (模块化至 pages/insights.js) ---------------- */
+
+function renderInsights() {
+  return renderInsightsPage({ state, el, langIsEn });
+}
+
 /* ---------------- About (模块化至 pages/about.js) ---------------- */
 
 function renderAbout() {
@@ -1821,7 +1830,7 @@ async function refreshUsage() {
 
 function translateShell() {
   document.title = 'AntigravityBox';
-  const navMap = { overview: '总览', accounts: '账号', usage: '用量', conversations: '会话库', customizations: '规则与 MCP', storage: '存储', settings: '设置', about: '关于' };
+  const navMap = { overview: '总览', accounts: '账号', usage: '用量', insights: '洞察', conversations: '会话库', customizations: '规则与 MCP', storage: '存储', settings: '设置', about: '关于' };
   for (const btn of document.querySelectorAll('.nav-item')) {
     const span = btn.querySelector('span');
     if (span) span.textContent = t(navMap[btn.dataset.target] ?? btn.dataset.target);
@@ -1899,6 +1908,7 @@ async function renderActive() {
   if (page === 'overview') await renderOverview();
   else if (page === 'accounts') await renderAccounts();
   else if (page === 'usage') await renderUsage();
+  else if (page === 'insights') await renderInsights();
   else if (page === 'conversations') await renderConversations();
   else if (page === 'customizations') await renderCustomizations();
   else if (page === 'storage') await renderStorage();

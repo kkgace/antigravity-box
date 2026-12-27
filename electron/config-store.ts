@@ -28,6 +28,7 @@ export interface RuntimePreferencesData {
   notificationsEnabled?: boolean;
   quotaResetNotifyEnabled?: boolean;
   dailyBudgetUsd?: number;
+  insightsSubscriptionMonthlyUsd?: number;
   hotkeyEnabled?: boolean;
   syncAgyCliOnSwitch?: boolean;
   customWorkspaces?: string[];
@@ -70,6 +71,7 @@ export const ALLOWED_RUNTIME_PREFERENCE_KEYS: ReadonlySet<string> = new Set([
   'notificationsEnabled',
   'quotaResetNotifyEnabled',
   'dailyBudgetUsd',
+  'insightsSubscriptionMonthlyUsd',
   'hotkeyEnabled',
   'syncAgyCliOnSwitch',
   'customWorkspaces',
@@ -144,6 +146,11 @@ export function sanitizeRuntimePreferencesPatch(
   }
   if (typeof raw.dailyBudgetUsd === 'number' && Number.isFinite(raw.dailyBudgetUsd)) {
     out.dailyBudgetUsd = raw.dailyBudgetUsd > 0 ? Math.round(raw.dailyBudgetUsd * 100) / 100 : 0;
+  }
+  if (typeof raw.insightsSubscriptionMonthlyUsd === 'number' && Number.isFinite(raw.insightsSubscriptionMonthlyUsd)) {
+    out.insightsSubscriptionMonthlyUsd = raw.insightsSubscriptionMonthlyUsd > 0
+      ? Math.min(100_000, Math.round(raw.insightsSubscriptionMonthlyUsd * 100) / 100)
+      : 0;
   }
   if (Array.isArray(raw.customWorkspaces)) {
     const cleaned: string[] = [];
