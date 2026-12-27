@@ -5,7 +5,6 @@
  */
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
-import { clipboard } from 'electron';
 import { Controller, type ConnectedRemoteRpcTarget, type RemoteSessionState } from '../core/controller.js';
 import { exportConversationsFromDir } from '../core/conversation-export.js';
 import type {
@@ -22,6 +21,22 @@ export interface HudRuntimePreferences {
   language?: string;
   hudEnabled?: boolean;
   skinEnhance?: boolean;
+}
+
+type ClipboardWriter = { writeText(text: string): void };
+
+async function resolveElectronClipboard(): Promise<ClipboardWriter | null> {
+  try {
+    const mod = (await import('electron')) as unknown as {
+      clipboard?: ClipboardWriter;
+      default?: { clipboard?: ClipboardWriter } | string;
+    };
+    const clip = mod?.clipboard
+      ?? (typeof mod?.default === 'object' && mod.default !== null ? mod.default.clipboard : undefined);
+    return typeof clip?.writeText === 'function' ? clip : null;
+  } catch {
+    return null;
+  }
 }
 
 export class HudService {
@@ -177,7 +192,18 @@ export class HudService {
         includeSubagents: true,
         redactPrivacy,
       });
-      clipboard.writeText(result.content);
+      const clip = await resolveElectronClipboard();
+      if (!clip) {
+        return {
+          ok: false,
+          conversationId: req.conversationId,
+          paneSlotId: req.paneSlotId,
+          requestId: req.requestId,
+          format: result.format,
+          error: 'clipboard_unavailable',
+        };
+      }
+      clip.writeText(result.content);
       return {
         ok: true,
         conversationId: req.conversationId,
