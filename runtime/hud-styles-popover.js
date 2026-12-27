@@ -616,4 +616,129 @@ export const HUD_STYLES_POPOVER_CSS = `
 .hud-stage-item.is-active .hud-stage-bar-fill {
   opacity: 1;
 }
+
+/* v0.4.0 P0-2: Popover KV-Cache TTL、失败分类与 7 天匀速配额刻度条 */
+.hud-ttl-val.is-ttl-hot {
+  color: #16a34a;
+  font-weight: 600;
+}
+
+.hud-ttl-val.is-ttl-cooling {
+  color: #d97706;
+  font-weight: 600;
+}
+
+.hud-ttl-val.is-ttl-expiring {
+  color: #dc2626;
+  font-weight: 600;
+}
+
+.hud-ttl-val.is-ttl-expired {
+  color: var(--hud-text-muted);
+}
+
+.hud-failure-val.is-failure-warn {
+  color: #d97706;
+  font-weight: 600;
+}
+
+.hud-failure-val.is-failure-error {
+  color: var(--hud-danger-color, #dc2626);
+  font-weight: 600;
+}
+
+.hud-quota-section[hidden],
+.hud-weekly-pace-wrap[hidden] {
+  display: none !important;
+}
+
+.hud-weekly-pace-wrap {
+  margin-top: 7px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.hud-quota-bar-track {
+  position: relative;
+  width: 100%;
+  height: 6px;
+  border-radius: 9999px;
+  background-color: var(--hud-progress-track);
+  overflow: visible;
+}
+
+.hud-quota-bar-fill {
+  height: 100%;
+  border-radius: 9999px;
+  background-color: var(--hud-accent-blue);
+  transition: width 220ms ease, background-color 220ms ease;
+}
+
+.hud-quota-bar-fill.is-pace-ahead {
+  background-color: #f59e0b;
+}
+
+.hud-quota-bar-fill.is-pace-behind {
+  background-color: #22c55e;
+}
+
+.hud-quota-bar-fill.is-pace-on_pace {
+  background-color: var(--hud-accent-blue);
+}
+
+/* 7 天匀速基准参考刻度线 */
+.hud-quota-pace-tick {
+  position: absolute;
+  top: -2px;
+  bottom: -2px;
+  width: 2px;
+  margin-left: -1px;
+  border-radius: 1px;
+  background-color: var(--hud-text-primary);
+  box-shadow: 0 0 0 1px var(--hud-popover-bg);
+  pointer-events: none;
+  z-index: 2;
+}
+
+.hud-weekly-pace-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 10.5px;
+  line-height: 1.25;
+}
+
+.hud-weekly-pace-expected {
+  color: var(--hud-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.hud-pace-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  background-color: var(--hud-badge-bg);
+  color: var(--hud-text-secondary);
+}
+
+.hud-pace-badge.is-pace-ahead {
+  background-color: rgba(245, 158, 11, 0.16);
+  color: #d97706;
+}
+
+.hud-pace-badge.is-pace-behind {
+  background-color: rgba(34, 197, 94, 0.15);
+  color: #16a34a;
+}
+
+.hud-pace-badge.is-pace-on_pace {
+  background-color: rgba(59, 130, 246, 0.14);
+  color: var(--hud-accent-blue);
+}
 `;

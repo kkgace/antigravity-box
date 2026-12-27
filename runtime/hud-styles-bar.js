@@ -133,6 +133,9 @@ export const HUD_STYLES_BAR_CSS = `
 .capsule.is-skeleton .hud-status-dot,
 .capsule.is-skeleton .hud-compaction-badge,
 .capsule.is-skeleton .hud-cache-bust-badge,
+.capsule.is-skeleton .hud-cache-ttl-badge,
+.capsule.is-skeleton .hud-ttft-badge,
+.capsule.is-skeleton .hud-failure-badge,
 .capsule.is-skeleton .hud-ctx-model-tag,
 .capsule.is-skeleton .hud-subagent-tag {
   opacity: 0.35;
@@ -327,6 +330,98 @@ export const HUD_STYLES_BAR_CSS = `
 
 .capsule-tokens.has-cache-bust {
   border-color: rgba(220, 38, 38, 0.45);
+}
+
+/* v0.4.0 P0-2: KV-Cache 5 分钟 TTL 倒计时胶囊徽标（绿 hot / 黄 cooling / 红 expiring / 灰 expired） */
+.hud-cache-ttl-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 12.5px;
+  padding: 0 4.5px;
+  margin-left: 5px;
+  border-radius: 9999px;
+  font-size: 9.5px;
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: -0.01em;
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+  box-sizing: border-box;
+  border: 1px solid transparent;
+  transition: background-color 180ms ease, color 180ms ease, border-color 180ms ease;
+}
+
+.hud-cache-ttl-badge[hidden] {
+  display: none !important;
+}
+
+.hud-cache-ttl-badge.is-ttl-hot {
+  background-color: rgba(34, 197, 94, 0.14);
+  border-color: rgba(34, 197, 94, 0.38);
+  color: #16a34a;
+}
+
+.hud-cache-ttl-badge.is-ttl-cooling {
+  background-color: rgba(245, 158, 11, 0.16);
+  border-color: rgba(245, 158, 11, 0.45);
+  color: #d97706;
+}
+
+.hud-cache-ttl-badge.is-ttl-expiring {
+  background-color: rgba(239, 68, 68, 0.18);
+  border-color: rgba(239, 68, 68, 0.52);
+  color: #dc2626;
+}
+
+.hud-cache-ttl-badge.is-ttl-expired {
+  background-color: var(--hud-badge-bg);
+  border-color: var(--hud-divider);
+  color: var(--hud-text-muted);
+}
+
+/* v0.4.0 P0-2: TTFT 慢等待与失败分类胶囊徽标 */
+.hud-ttft-badge,
+.hud-failure-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 12.5px;
+  padding: 0 4.5px;
+  margin-left: 5px;
+  border-radius: 9999px;
+  font-size: 9px;
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: -0.01em;
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+  box-sizing: border-box;
+  border: 1px solid transparent;
+  transition: background-color 180ms ease, color 180ms ease, border-color 180ms ease;
+}
+
+.hud-ttft-badge[hidden],
+.hud-failure-badge[hidden] {
+  display: none !important;
+}
+
+.hud-ttft-badge.is-ttft-slow,
+.hud-failure-badge.is-failure-warn {
+  background-color: rgba(245, 158, 11, 0.16);
+  border-color: rgba(245, 158, 11, 0.46);
+  color: #d97706;
+}
+
+.hud-ttft-badge.is-ttft-stalled,
+.hud-failure-badge.is-failure-error {
+  background-color: rgba(239, 68, 68, 0.18);
+  border-color: rgba(239, 68, 68, 0.52);
+  color: #dc2626;
+}
+
+.capsule-session.has-failure-alert {
+  border-color: rgba(239, 68, 68, 0.45);
 }
 
 /* 常驻上下文胶囊模型归属短标 (仅 Orchestrator 双阶段或多模型切换时显示) */
@@ -718,13 +813,16 @@ export const HUD_STYLES_BAR_CSS = `
 .hud-container.is-ultra-compact .hud-turns,
 .hud-container.is-ultra-compact .hud-turn-dot,
 .hud-container.is-ultra-compact .hud-speed,
-.hud-container.is-ultra-compact .hud-tok-cache {
+.hud-container.is-ultra-compact .hud-tok-cache,
+.hud-container.is-ultra-compact .hud-cache-ttl-badge,
+.hud-container.is-ultra-compact .hud-ttft-badge {
   display: none !important;
 }
 
 .hud-container.is-micro-compact .capsule-donut,
 .hud-container.is-micro-compact .hud-subagent-sep,
-.hud-container.is-micro-compact .hud-ctx-model-tag {
+.hud-container.is-micro-compact .hud-ctx-model-tag,
+.hud-container.is-micro-compact .hud-failure-badge {
   display: none !important;
 }
 

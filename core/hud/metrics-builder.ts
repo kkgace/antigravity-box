@@ -5,7 +5,29 @@ import type {
   ConversationHudMetrics,
   HudActivityPhase,
   HudDataAvailability,
+  HudQuotaResetDisplay,
+  HudQuotaTelemetryInput,
+  HudQuotaWindowInput,
+  HudRealtimeTelemetry,
+  HudWeeklyPaceBenchmark,
+  HudWeeklyPaceStatus,
 } from './types.js';
+import {
+  DEFAULT_KV_CACHE_TTL_SECONDS,
+  DEFAULT_KV_CACHE_COOLING_SECONDS,
+  DEFAULT_KV_CACHE_EXPIRING_SECONDS,
+  CacheTtlTracker,
+  computeCacheTtlState,
+  extractLastModelCompletedAtMs,
+  formatCacheTtlCompact,
+} from './cache-ttl-tracker.js';
+import {
+  DEFAULT_TTFT_SLOW_SECONDS,
+  DEFAULT_TTFT_STALLED_SECONDS,
+  classifyHudFailure,
+  classifyTtftWait,
+  extractLatestTtftFromSteps,
+} from './failure-classifier.js';
 import {
   DEFAULT_API_PRICES,
   isTemporalPricingEntry,
@@ -41,8 +63,284 @@ import { resolveContextStagesAndActiveSlot, type LiveHudContextInfo } from './co
 import { computeHudSessionDiagnostics, type HudStepDiagnosticInput } from '../usage-diagnostics.js';
 
 const TURN_STEP_HANDOFF_GRACE_SEC = 600;
+const WEEKLY_WINDOW_DEFAULT_SECONDS = 7 * 86_400;
+const WEEKLY_PACE_DEFAULT_TOLERANCE_PCT = 5;
 
 export type { ComputeHudMetricsInput };
+export {
+  DEFAULT_KV_CACHE_TTL_SECONDS,
+  DEFAULT_KV_CACHE_COOLING_SECONDS,
+  DEFAULT_KV_CACHE_EXPIRING_SECONDS,
+  CacheTtlTracker,
+  computeCacheTtlState,
+  extractLastModelCompletedAtMs,
+  formatCacheTtlCompact,
+  DEFAULT_TTFT_SLOW_SECONDS,
+  DEFAULT_TTFT_STALLED_SECONDS,
+  classifyHudFailure,
+  classifyTtftWait,
+  extractLatestTtftFromSteps,
+};
+
+function pad2(n: number): string {
+  return n < 10 ? `0${n}` : String(n);
+}
+
+function parseTimestampToMs(raw: string | number | Date | null | undefined): number | null {
+  if (raw == null) return null;
+  if (raw instanceof Date) {
+    const ms = raw.getTime();
+    return Number.isFinite(ms) ? ms : null;
+  }
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw) || raw <= 0) return null;
+    // 秒级 Unix 时间戳自动转毫秒（小于 1e12 视为秒）
+    return raw < 1e12 ? Math.round(raw * 1000) : Math.round(raw);
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+      const num = Number(trimmed);
+      if (!Number.isFinite(num) || num <= 0) return null;
+      return num < 1e12 ? Math.round(num * 1000) : Math.round(num);
+    }
+    const parsed = Date.parse(trimmed);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
+function formatResetCountdownCompact(diffMs: number): string {
+  if (diffMs <= 0) return '0m';
+  if (diffMs < 60_000) return '<1m';
+  const totalMin = Math.floor(diffMs / 60_000);
+  const days = Math.floor(totalMin / (24 * 60));
+  const hours = Math.floor((totalMin % (24 * 60)) / 60);
+  const mins = totalMin % 60;
+  if (days > 0) return hours > 0 ? `${days}d ${hours}h` : `${days}d`;
+  if (hours > 0) return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
+  return `${mins}m`;
+}
+
+/**
+ * 计算并格式化精确本地重置时刻（严格遵循本机时区，准确区分当日 / 明日 / 跨多日）。
+ */
+export function formatLocalResetTime(
+  resetAt: string | number | Date | null | undefined,
+  nowMs: number = Date.now(),
+): HudQuotaResetDisplay | null {
+  const resetAtMs = parseTimestampToMs(resetAt);
+  if (resetAtMs === null) return null;
+  const safeNowMs = typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : Date.now();
+  const nowDate = new Date(safeNowMs);
+  const targetDate = new Date(resetAtMs);
+
+  const todayMidnightMs = new Date(
+    nowDate.getFullYear(),
+    nowDate.getMonth(),
+    nowDate.getDate(),
+  ).getTime();
+  const targetMidnightMs = new Date(
+    targetDate.getFullYear(),
+    targetDate.getMonth(),
+    targetDate.getDate(),
+  ).getTime();
+  const dayOffset = Math.round((targetMidnightMs - todayMidnightMs) / 86_400_000);
+  const isCrossDay = dayOffset !== 0;
+
+  const localClock = `${pad2(targetDate.getHours())}:${pad2(targetDate.getMinutes())}`;
+  const monthDay = `${pad2(targetDate.getMonth() + 1)}/${pad2(targetDate.getDate())}`;
+
+  let localLabelZh: string;
+  let localLabelEn: string;
+  let parenZh: string;
+  let parenEn: string;
+
+  if (dayOffset === 0) {
+    localLabelZh = `今日 ${localClock}`;
+    localLabelEn = `Today ${localClock}`;
+    parenZh = localClock;
+    parenEn = localClock;
+  } else if (dayOffset === 1) {
+    localLabelZh = `明日 ${localClock}`;
+    localLabelEn = `Tmrw ${localClock}`;
+    parenZh = localLabelZh;
+    parenEn = localLabelEn;
+  } else {
+    localLabelZh = `${monthDay} ${localClock}`;
+    localLabelEn = `${monthDay} ${localClock}`;
+    parenZh = localLabelZh;
+    parenEn = localLabelEn;
+  }
+
+  const diffMs = resetAtMs - safeNowMs;
+  const isOverdue = diffMs <= 0;
+  const remainingSeconds = isOverdue ? 0 : Math.ceil(diffMs / 1000);
+  const countdownCompact = formatResetCountdownCompact(diffMs);
+
+  const formattedZh = isOverdue ? '已重置' : `${countdownCompact} (${parenZh})`;
+  const formattedEn = isOverdue ? 'Reset' : `${countdownCompact} (${parenEn})`;
+
+  return {
+    resetAtIso: targetDate.toISOString(),
+    resetAtMs,
+    remainingSeconds,
+    isOverdue,
+    dayOffset,
+    isCrossDay,
+    localClock,
+    localLabelZh,
+    localLabelEn,
+    countdownCompact,
+    formattedZh,
+    formattedEn,
+  };
+}
+
+function clampPct(value: number): number {
+  return Math.max(0, Math.min(100, value));
+}
+
+function round1(value: number): number {
+  return Math.round(value * 10) / 10;
+}
+
+function resolveQuotaWindowPercentages(window: HudQuotaWindowInput | null | undefined): {
+  usedPct: number | null;
+  remainingPct: number | null;
+} {
+  if (!window) return { usedPct: null, remainingPct: null };
+  if (typeof window.usedPct === 'number' && Number.isFinite(window.usedPct)) {
+    const used = round1(clampPct(window.usedPct));
+    return { usedPct: used, remainingPct: round1(100 - used) };
+  }
+  if (typeof window.remainingPct === 'number' && Number.isFinite(window.remainingPct)) {
+    const remaining = round1(clampPct(window.remainingPct));
+    return { usedPct: round1(100 - remaining), remainingPct: remaining };
+  }
+  return { usedPct: null, remainingPct: null };
+}
+
+/**
+ * 计算 7 天匀速配额基准刻度（expectedPct vs actualPct 已消耗百分比偏差）。
+ */
+export function computeWeeklyQuotaPace(
+  input: HudQuotaWindowInput | null | undefined,
+  nowMs: number = Date.now(),
+): HudWeeklyPaceBenchmark | null {
+  if (!input) return null;
+  const { usedPct } = resolveQuotaWindowPercentages(input);
+  if (usedPct === null) return null;
+
+  const rawWindowSec = Number(input.windowSeconds);
+  const windowSeconds =
+    Number.isFinite(rawWindowSec) && rawWindowSec > 0
+      ? rawWindowSec
+      : WEEKLY_WINDOW_DEFAULT_SECONDS;
+  const windowMs = windowSeconds * 1000;
+  const safeNowMs = typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : Date.now();
+
+  const explicitStartMs = parseTimestampToMs(input.windowStartAt);
+  const resetAtMs = parseTimestampToMs(input.resetAt);
+  const windowStartMs =
+    explicitStartMs !== null
+      ? explicitStartMs
+      : resetAtMs !== null
+        ? resetAtMs - windowMs
+        : null;
+  if (windowStartMs === null) return null;
+
+  const elapsedMs = Math.max(0, Math.min(windowMs, safeNowMs - windowStartMs));
+  const elapsedRatio = windowMs > 0 ? elapsedMs / windowMs : 0;
+  const expectedPct = round1(clampPct(elapsedRatio * 100));
+  const actualPct = usedPct;
+  const deltaPct = round1(actualPct - expectedPct);
+
+  const rawTolerance = Number(input.tolerancePct);
+  const tolerancePct =
+    Number.isFinite(rawTolerance) && rawTolerance >= 0
+      ? rawTolerance
+      : WEEKLY_PACE_DEFAULT_TOLERANCE_PCT;
+
+  let paceStatus: HudWeeklyPaceStatus = 'on_pace';
+  if (deltaPct > tolerancePct) {
+    paceStatus = 'ahead';
+  } else if (deltaPct < -tolerancePct) {
+    paceStatus = 'behind';
+  }
+
+  const expectedRemainingPct = round1(100 - expectedPct);
+  const actualRemainingPct = round1(100 - actualPct);
+  const totalDays = Math.round((windowSeconds / 86_400) * 100) / 100;
+  const elapsedDays = Math.round((elapsedMs / 86_400_000) * 100) / 100;
+
+  const sign = deltaPct > 0 ? '+' : '';
+  const absText = Number.isInteger(deltaPct) ? String(deltaPct) : deltaPct.toFixed(1);
+  const formattedDelta = `${sign}${absText}%`;
+
+  const labelZh =
+    paceStatus === 'ahead'
+      ? `超前 ${formattedDelta}`
+      : paceStatus === 'behind'
+        ? `充裕 ${formattedDelta}`
+        : '匀速';
+  const labelEn =
+    paceStatus === 'ahead'
+      ? `Ahead ${formattedDelta}`
+      : paceStatus === 'behind'
+        ? `Under ${formattedDelta}`
+        : 'On pace';
+
+  return {
+    expectedPct,
+    actualPct,
+    deltaPct,
+    expectedRemainingPct,
+    actualRemainingPct,
+    tickPositionPct: expectedPct,
+    remainingTickPositionPct: expectedRemainingPct,
+    paceStatus,
+    elapsedDays,
+    totalDays,
+    formattedDelta,
+    labelZh,
+    labelEn,
+  };
+}
+
+function buildQuotaTelemetry(
+  quota: HudQuotaTelemetryInput | null | undefined,
+  nowMs: number,
+): HudRealtimeTelemetry['quota'] | undefined {
+  if (!quota || (!quota.fiveHour && !quota.weekly)) return undefined;
+  const out: NonNullable<HudRealtimeTelemetry['quota']> = {};
+  if (quota.fiveHour) {
+    const pct = resolveQuotaWindowPercentages(quota.fiveHour);
+    const reset = formatLocalResetTime(quota.fiveHour.resetAt, nowMs);
+    if (pct.usedPct !== null || reset !== null) {
+      out.fiveHour = {
+        usedPct: pct.usedPct,
+        remainingPct: pct.remainingPct,
+        reset,
+      };
+    }
+  }
+  if (quota.weekly) {
+    const pct = resolveQuotaWindowPercentages(quota.weekly);
+    const reset = formatLocalResetTime(quota.weekly.resetAt, nowMs);
+    const pace = computeWeeklyQuotaPace(quota.weekly, nowMs);
+    if (pct.usedPct !== null || reset !== null || pace !== null) {
+      out.weekly = {
+        usedPct: pct.usedPct,
+        remainingPct: pct.remainingPct,
+        reset,
+        pace,
+      };
+    }
+  }
+  return out.fiveHour || out.weekly ? out : undefined;
+}
 
 const NON_TOOL_STEP_TYPES = new Set([0, 1, 2, 14, 15, 23, 81, 98, 99, 101, 102, 104]);
 
@@ -503,7 +801,10 @@ export function buildConversationHudMetrics(input: ComputeHudMetricsInput): Conv
   const cacheHitRate = inputTokens > 0 ? cachedReadTokens / inputTokens : 0;
   const availability: HudDataAvailability = input.availability ?? 'ready';
   const isFrozenSnapshot = availability === 'cached' || availability === 'remote_stale';
-  const nowMs = Date.now();
+  const nowMs =
+    typeof input.nowMs === 'number' && Number.isFinite(input.nowMs)
+      ? input.nowMs
+      : Date.now();
   const observedAt = input.observedAt !== undefined ? input.observedAt : (availability === 'unavailable' ? null : nowMs);
   const lastSuccessAt = input.lastSuccessAt !== undefined ? input.lastSuccessAt : observedAt;
   const referenceNowMs =
@@ -1050,6 +1351,44 @@ export function buildConversationHudMetrics(input: ComputeHudMetricsInput): Conv
     usedRatio: hasObservedStepPrompt ? usedRatio : 0,
   });
 
+  const lastModelCompletedAtMs = extractLastModelCompletedAtMs(contextSteps);
+  const cacheTtlState = computeCacheTtlState(
+    lastModelCompletedAtMs,
+    referenceNowMs,
+    input.cacheTtlOptions,
+  );
+  const extractedTtft = extractLatestTtftFromSteps(contextSteps, {
+    ...input.ttftThresholds,
+    isStreaming: Boolean(input.isStreaming),
+    nowSeconds,
+  });
+  const ttftState =
+    extractedTtft.grade !== 'idle' || extractedTtft.isWaitingFirstToken
+      ? extractedTtft
+      : latestStepTtftInfo
+        ? classifyTtftWait(latestStepTtftInfo.seconds, input.ttftThresholds)
+        : extractedTtft;
+
+  const lastTurnHasStepError =
+    lastTurnStep?.status === CORTEX_STEP_STATUS.ERROR ||
+    lastTurnStep?.status === CORTEX_STEP_STATUS.INTERRUPTED;
+  const failureInput = input.latestError
+    ? {
+        ...input.latestError,
+        stepStatus: input.latestError.stepStatus ?? (lastTurnHasStepError ? lastTurnStep!.status : null),
+      }
+    : lastTurnHasStepError
+      ? { hasError: true, stepStatus: lastTurnStep!.status }
+      : null;
+  const failureState = classifyHudFailure(failureInput);
+  const quotaTelemetry = buildQuotaTelemetry(input.quota, referenceNowMs);
+  const realtimeTelemetry: HudRealtimeTelemetry = {
+    cacheTtl: cacheTtlState,
+    ttft: ttftState,
+    failure: failureState,
+    ...(quotaTelemetry ? { quota: quotaTelemetry } : {}),
+  };
+
   return {
     conversationId: input.conversationId || 'default',
     ...(input.paneSlotId ? { paneSlotId: input.paneSlotId } : {}),
@@ -1205,5 +1544,6 @@ export function buildConversationHudMetrics(input: ComputeHudMetricsInput): Conv
       },
     },
     diagnostics: hudDiagnostics,
+    telemetry: realtimeTelemetry,
   };
 }

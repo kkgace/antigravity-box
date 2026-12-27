@@ -1,5 +1,11 @@
-import { durationText } from './hud-metric-format.js';
-import { isRawNumber, finiteNonNeg, finiteInt, monotonicNowMs } from './hud-format.js';
+import { compactRate, durationText } from './hud-metric-format.js';
+import {
+  isRawNumber,
+  finiteNonNeg,
+  finiteInt,
+  monotonicNowMs,
+  computeHudCacheTtlSnapshot,
+} from './hud-format.js';
 
 /**
  * HUD 单调时钟与流式/Post-Idle 防倒退状态机。
@@ -9,6 +15,146 @@ import { isRawNumber, finiteNonNeg, finiteInt, monotonicNowMs } from './hud-form
 
 const sharedClockInstances = new Set();
 let sharedClockTimer = null;
+
+const sharedCacheTtlInstances = new Set();
+let sharedCacheTtlTimer = null;
+
+function ensureSharedCacheTtlClockRunning() {
+  if (sharedCacheTtlTimer || sharedCacheTtlInstances.size === 0) return;
+  sharedCacheTtlTimer = setInterval(() => {
+    for (const inst of [...sharedCacheTtlInstances]) {
+      try {
+        tickCacheTtlClockStep(inst);
+      } catch {}
+    }
+    if (sharedCacheTtlInstances.size === 0 && sharedCacheTtlTimer) {
+      clearInterval(sharedCacheTtlTimer);
+      sharedCacheTtlTimer = null;
+    }
+  }, 1000);
+  if (typeof sharedCacheTtlTimer?.unref === 'function') {
+    sharedCacheTtlTimer.unref();
+  }
+}
+
+export function unregisterSharedCacheTtlClock(inst) {
+  if (!inst) return;
+  sharedCacheTtlInstances.delete(inst);
+  inst.cacheTtlAnchor = null;
+  if (sharedCacheTtlInstances.size === 0 && sharedCacheTtlTimer) {
+    clearInterval(sharedCacheTtlTimer);
+    sharedCacheTtlTimer = null;
+  }
+}
+
+export function syncCacheTtlClockState(inst, metrics) {
+  if (!inst || !inst.shadow || !metrics) {
+    unregisterSharedCacheTtlClock(inst);
+    return;
+  }
+  const cacheTtl = metrics?.telemetry?.cacheTtl;
+  const anchorMs = Number(cacheTtl?.lastCompletedAtMs);
+  if (!cacheTtl || !Number.isFinite(anchorMs) || anchorMs <= 0) {
+    unregisterSharedCacheTtlClock(inst);
+    return;
+  }
+  const wallNowMs = Date.now();
+  const monoNowMs = monotonicNowMs();
+  const snap = computeHudCacheTtlSnapshot(cacheTtl, wallNowMs);
+  if (snap.phase === 'idle' || snap.phase === 'expired') {
+    unregisterSharedCacheTtlClock(inst);
+    return;
+  }
+  inst.cacheTtlAnchor = {
+    lastCompletedAtMs: anchorMs,
+    ttlSeconds: snap.ttlSeconds,
+    coolingRemainingSeconds: cacheTtl.coolingRemainingSeconds ?? 60,
+    expiringRemainingSeconds: cacheTtl.expiringRemainingSeconds ?? 15,
+    baseWallMs: wallNowMs,
+    baseMonoMs: monoNowMs,
+    lastRenderedSec: Math.ceil(snap.remainingSeconds),
+    lastPhase: snap.phase,
+  };
+  sharedCacheTtlInstances.add(inst);
+  ensureSharedCacheTtlClockRunning();
+}
+
+export function tickCacheTtlClockStep(inst) {
+  const anchor = inst?.cacheTtlAnchor;
+  if (
+    !anchor ||
+    !inst.shadow ||
+    !inst.host ||
+    (inst.hostMountedInDom && !inst.host.isConnected)
+  ) {
+    unregisterSharedCacheTtlClock(inst);
+    return;
+  }
+  if (
+    (typeof document !== 'undefined' &&
+      (document.hidden === true || document.visibilityState === 'hidden')) ||
+    inst.host.style?.display === 'none' ||
+    inst.host.hasAttribute?.('hidden')
+  ) {
+    return;
+  }
+  const elapsedMono = Math.max(0, monotonicNowMs() - anchor.baseMonoMs);
+  const effectiveNowMs = anchor.baseWallMs + elapsedMono;
+  const snap = computeHudCacheTtlSnapshot(anchor, effectiveNowMs);
+  const ceilSec = snap.phase === 'expired' ? 0 : Math.ceil(snap.remainingSeconds);
+  if (ceilSec === anchor.lastRenderedSec && snap.phase === anchor.lastPhase) {
+    if (snap.phase === 'expired' || snap.phase === 'idle') {
+      unregisterSharedCacheTtlClock(inst);
+    }
+    return;
+  }
+  anchor.lastRenderedSec = ceilSec;
+  anchor.lastPhase = snap.phase;
+
+  const badgeEl = inst.getShadowEl('#hud-cache-ttl-badge');
+  if (badgeEl) {
+    badgeEl.classList?.remove('is-ttl-hot', 'is-ttl-cooling', 'is-ttl-expiring', 'is-ttl-expired');
+    if (snap.phase === 'idle') {
+      badgeEl.textContent = '';
+      badgeEl.setAttribute('hidden', '');
+      badgeEl.removeAttribute('data-ttl-phase');
+    } else {
+      badgeEl.textContent = snap.phase === 'expired' ? inst.t('ttlExpiredText') : snap.formattedCompact;
+      badgeEl.classList?.add(`is-ttl-${snap.phase}`);
+      badgeEl.setAttribute('data-ttl-phase', snap.phase);
+      badgeEl.removeAttribute('hidden');
+      const ariaKey =
+        snap.phase === 'expired'
+          ? 'ttlExpiredAria'
+          : snap.phase === 'expiring'
+          ? 'ttlExpiringAria'
+          : snap.phase === 'cooling'
+          ? 'ttlCoolingAria'
+          : 'ttlHotAria';
+      badgeEl.setAttribute('aria-label', inst.t(ariaKey, { time: snap.formattedCompact }));
+    }
+  }
+  const valEl = inst.getShadowEl('#val-cache-ttl');
+  if (valEl) {
+    valEl.classList?.remove('is-ttl-hot', 'is-ttl-cooling', 'is-ttl-expiring', 'is-ttl-expired');
+    if (snap.phase === 'expired') {
+      valEl.textContent = inst.t('ttlExpiredText');
+      valEl.classList?.add('is-ttl-expired');
+    } else if (snap.phase !== 'idle') {
+      const stateKey =
+        snap.phase === 'expiring'
+          ? 'ttlExpiringLabel'
+          : snap.phase === 'cooling'
+          ? 'ttlCoolingLabel'
+          : 'ttlHotLabel';
+      valEl.textContent = `${snap.formattedCompact} · ${inst.t(stateKey)}`;
+      valEl.classList?.add(`is-ttl-${snap.phase}`);
+    }
+  }
+  if (snap.phase === 'expired' || snap.phase === 'idle') {
+    unregisterSharedCacheTtlClock(inst);
+  }
+}
 
 function ensureSharedClockRunning() {
   if (sharedClockTimer || sharedClockInstances.size === 0) return;
@@ -38,6 +184,9 @@ export function unregisterSharedTurnClock(inst) {
       } catch {}
     }
     inst.turnClockTimer = null;
+  }
+  if (!inst.shadow || !inst.host || (inst.hostMountedInDom && !inst.host.isConnected)) {
+    unregisterSharedCacheTtlClock(inst);
   }
   if (sharedClockInstances.size === 0 && sharedClockTimer) {
     clearInterval(sharedClockTimer);
@@ -549,6 +698,31 @@ export function tickTurnClockStep(inst) {
     inst.turnHighWaterMark.seconds = Math.max(inst.turnHighWaterMark.seconds, elapsedSec);
   }
   const roundedSec = Math.max(0, Math.round(elapsedSec));
+  if (inst.ttftWaitAnchor && inst.ttftWaitAnchor.active) {
+    const waitSec = Math.max(
+      0,
+      inst.ttftWaitAnchor.baseSeconds + Math.max(0, (nowMs - inst.ttftWaitAnchor.anchorMs) / 1000)
+    );
+    const slowSec = inst.ttftWaitAnchor.slowSeconds || 5;
+    const stalledSec = inst.ttftWaitAnchor.stalledSeconds || 15;
+    const nextGrade = waitSec >= stalledSec ? 'stalled' : waitSec >= slowSec ? 'slow' : 'normal';
+    const ttftBadge = inst.getShadowEl('#hud-ttft-badge');
+    if (ttftBadge && (nextGrade === 'slow' || nextGrade === 'stalled')) {
+      const rateStr = compactRate(waitSec);
+      ttftBadge.textContent = inst.t(
+        nextGrade === 'stalled' ? 'ttftStalledBadge' : 'ttftSlowBadge',
+        { sec: rateStr }
+      );
+      ttftBadge.classList?.toggle('is-ttft-slow', nextGrade === 'slow');
+      ttftBadge.classList?.toggle('is-ttft-stalled', nextGrade === 'stalled');
+      ttftBadge.setAttribute('data-ttft-grade', nextGrade);
+      ttftBadge.setAttribute(
+        'aria-label',
+        inst.t(nextGrade === 'stalled' ? 'ttftStalledAria' : 'ttftSlowAria', { sec: rateStr })
+      );
+      ttftBadge.removeAttribute('hidden');
+    }
+  }
   if (roundedSec <= inst.turnClockAnchor.lastRenderedSec) return;
   inst.turnClockAnchor.lastRenderedSec = roundedSec;
   const compactTickDur = inst.formatCompactTurnDuration(elapsedSec, inst.locale);

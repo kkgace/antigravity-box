@@ -70,17 +70,35 @@ export function resolveVisibleHorizontalBounds(anchorEl, winOverride = null) {
   const overviewPanelHostSel = layoutSel?.overviewPanelHost || '[data-testid="overview-panel-host"]';
   const splitRootSel = layoutSel?.splitRoot || '[data-split-root="true"]';
 
-  const convView = lightAnchor.closest(popoverPaneBoundary);
+  const convView = (() => {
+    try {
+      return lightAnchor.closest(popoverPaneBoundary);
+    } catch {
+      return null;
+    }
+  })();
   if (convView) {
     clampWithPane(convView, false);
   }
-  const overviewHost = lightAnchor.closest(overviewPanelHostSel);
+  const overviewHost = (() => {
+    try {
+      return lightAnchor.closest(overviewPanelHostSel);
+    } catch {
+      return null;
+    }
+  })();
   if (overviewHost) {
     clampWithPane(overviewHost, true);
   }
 
   // 遍历外层分栏容器 ([data-split-root="true"])：夹紧到所属分栏槽位，并以右侧分栏/分隔条左边缘为硬上界
-  let splitCursor = lightAnchor.closest(splitRootSel);
+  let splitCursor = (() => {
+    try {
+      return lightAnchor.closest(splitRootSel);
+    } catch {
+      return null;
+    }
+  })();
   let guard = 0;
   while (splitCursor && guard++ < 6) {
     const children = splitCursor.children ? [...splitCursor.children] : [];
@@ -333,9 +351,21 @@ export function applyPopoverGeometry(popoverEl, arrowEl, pos, options = {}) {
   }
 }
 
+/**
+ * 将 7 天匀速基准刻度百分比安全夹紧至 [0, 100]，供弹出面板配额条刻度线定位使用。
+ * @param {number} expectedPct
+ * @returns {number}
+ */
+export function computeQuotaPaceTickPercent(expectedPct) {
+  const n = Number(expectedPct);
+  if (!Number.isFinite(n)) return 0;
+  return Math.round(Math.max(0, Math.min(100, n)) * 10) / 10;
+}
+
 globalThis.__GRAVITYBOX_HUD_POPOVER__ = {
   resolveVisibleHorizontalBounds,
   computeUpwardPopoverPosition,
   applyPopoverGeometry,
   resetPopoverGeometryCache,
+  computeQuotaPaceTickPercent,
 };

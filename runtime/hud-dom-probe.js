@@ -20,34 +20,305 @@ export {
 /**
  * Antigravity DOM 探测适配器：
  * 基于 runtime/hud-dom-selectors.js 的官方选择器契约，完成分栏发现、Composer 定位、
- * 会话 UUID 解析、模型与上下文容量识别；子智能体状态与前台活动阶段探测位于
- * runtime/hud-dom-activity-probe.js 并由本模块重导出。
+ * 会话 UUID 解析、模型与上下文容量识别，以及 DOM 选择器自检与静默降级诊断；
+ * 子智能体状态与前台活动阶段探测位于 runtime/hud-dom-activity-probe.js 并由本模块重导出。
  */
+
+export const HUD_DOM_PROBE_SCHEMA_VERSION = 1;
+
+/** 供自检探针与 core/doctor.ts 诊断消费的关键选择器清单（主选择器 + 静默降级回退链）。 */
+export const HUD_CRITICAL_SELECTOR_SPECS = [
+  {
+    id: 'pane.mainConversationView',
+    group: 'pane',
+    required: true,
+    selector: ANTIGRAVITY_DOM_SELECTORS.pane.mainConversationView,
+    fallbacks: [ANTIGRAVITY_DOM_SELECTORS.composer.inputBox],
+  },
+  {
+    id: 'composer.surface',
+    group: 'composer',
+    required: true,
+    selector: ANTIGRAVITY_DOM_SELECTORS.composer.directSurfaceComposer,
+    fallbacks: [
+      ANTIGRAVITY_DOM_SELECTORS.composer.nestedSurfaceComposer,
+      ANTIGRAVITY_DOM_SELECTORS.composer.surfaceComposer,
+      ANTIGRAVITY_DOM_SELECTORS.composer.inputBox,
+    ],
+  },
+  {
+    id: 'composer.editable',
+    group: 'composer',
+    required: false,
+    selector: ANTIGRAVITY_DOM_SELECTORS.composer.editableControl,
+    fallbacks: [ANTIGRAVITY_DOM_SELECTORS.composer.inputBox],
+  },
+  {
+    id: 'model.trigger',
+    group: 'model',
+    required: false,
+    selector: ANTIGRAVITY_DOM_SELECTORS.model.triggerTestId,
+    fallbacks: [
+      ANTIGRAVITY_DOM_SELECTORS.model.triggerClass,
+      ANTIGRAVITY_DOM_SELECTORS.model.triggerFallbackButton,
+    ],
+  },
+  {
+    id: 'activity.foregroundSignals',
+    group: 'activity',
+    required: false,
+    selector: ANTIGRAVITY_DOM_SELECTORS.activity.foregroundTurnSignals,
+    fallbacks: [],
+  },
+  {
+    id: 'layout.paneBoundary',
+    group: 'layout',
+    required: false,
+    selector: ANTIGRAVITY_DOM_SELECTORS.layout.popoverPaneBoundary,
+    fallbacks: [ANTIGRAVITY_DOM_SELECTORS.layout.splitRoot],
+  },
+  {
+    id: 'pane.subpaneConversations',
+    group: 'pane',
+    required: false,
+    selector: ANTIGRAVITY_DOM_SELECTORS.pane.subpaneConversations,
+    fallbacks: [],
+  },
+];
+
+let lastDomSelectorHealthReport = null;
+
+function safeQueryAllCount(root, selector) {
+  if (!root || !selector) return { ok: true, count: 0, errorCode: null };
+  try {
+    if (typeof root.querySelectorAll === 'function') {
+      const list = root.querySelectorAll(selector);
+      if (!list) return { ok: true, count: 0, errorCode: null };
+      const len = typeof list.length === 'number' ? list.length : [...list].length;
+      return { ok: true, count: Math.max(0, Math.floor(len)), errorCode: null };
+    }
+    if (typeof root.querySelector === 'function') {
+      const one = root.querySelector(selector);
+      return { ok: true, count: one ? 1 : 0, errorCode: null };
+    }
+    return { ok: false, count: 0, errorCode: 'query_method_missing' };
+  } catch (err) {
+    const rawName = err && typeof err.name === 'string' && err.name.trim() ? err.name.trim() : 'QueryError';
+    // 严格仅返回错误类型代码，绝不透传宿主 DOM 节点内容或敏感文本
+    return { ok: false, count: 0, errorCode: rawName.slice(0, 48) };
+  }
+}
+
+function safeQueryAllNodes(root, selector) {
+  if (!root || !selector) return [];
+  try {
+    if (typeof root.querySelectorAll === 'function') {
+      const list = root.querySelectorAll(selector);
+      if (!list) return [];
+      return typeof list[Symbol.iterator] === 'function' ? [...list] : Array.from(list);
+    }
+    if (typeof root.querySelector === 'function') {
+      const one = root.querySelector(selector);
+      return one ? [one] : [];
+    }
+  } catch {}
+  return [];
+}
+
+/**
+ * DOM 选择器自检与静默降级探针：
+ * 逐条检测关键选择器与回退链命中情况，绝不向宿主页面抛出未捕获异常；
+ * 产出结构化健康报告（schema=1），供收口集成直接接入 core/doctor.ts 与设置页诊断。
+ */
+export function runDomSelectorSelfCheck(rootDoc = null, options = {}) {
+  const checkedAt =
+    typeof options?.nowMs === 'number' && Number.isFinite(options.nowMs)
+      ? Math.round(options.nowMs)
+      : Date.now();
+  const targetDoc =
+    rootDoc !== null && rootDoc !== undefined
+      ? rootDoc
+      : typeof document !== 'undefined'
+      ? document
+      : null;
+  const specs = Array.isArray(options?.specs) && options.specs.length > 0
+    ? options.specs
+    : HUD_CRITICAL_SELECTOR_SPECS;
+
+  if (
+    !targetDoc ||
+    (typeof targetDoc.querySelectorAll !== 'function' &&
+      typeof targetDoc.querySelector !== 'function')
+  ) {
+    const brokenReport = {
+      schema: HUD_DOM_PROBE_SCHEMA_VERSION,
+      checkedAt,
+      status: 'broken',
+      degraded: true,
+      degradedReasons: ['document_unavailable'],
+      totalChecks: specs.length,
+      matchedCount: 0,
+      requiredTotal: specs.filter((s) => Boolean(s?.required)).length,
+      requiredMatched: 0,
+      hitRate: 0,
+      requiredHitRate: 0,
+      checks: specs.map((spec) => ({
+        id: String(spec.id),
+        group: String(spec.group || 'unknown'),
+        required: Boolean(spec.required),
+        selector: String(spec.selector || ''),
+        matched: false,
+        matchCount: 0,
+        matchedVia: 'none',
+        fallbackSelector: null,
+        errorCode: 'document_unavailable',
+      })),
+    };
+    lastDomSelectorHealthReport = brokenReport;
+    return brokenReport;
+  }
+
+  const checks = [];
+  const degradedReasons = [];
+  let matchedCount = 0;
+  let requiredTotal = 0;
+  let requiredMatched = 0;
+  let requiredMissing = false;
+  let requiredUsedFallback = false;
+  let hadQueryError = false;
+
+  for (const spec of specs) {
+    const isRequired = Boolean(spec?.required);
+    if (isRequired) requiredTotal++;
+
+    const primaryRes = safeQueryAllCount(targetDoc, spec.selector);
+    let matched = false;
+    let matchCount = 0;
+    let matchedVia = 'none';
+    let fallbackSelector = null;
+    let errorCode = primaryRes.errorCode;
+
+    if (primaryRes.ok && primaryRes.count > 0) {
+      matched = true;
+      matchCount = primaryRes.count;
+      matchedVia = 'primary';
+    } else {
+      if (!primaryRes.ok) {
+        hadQueryError = true;
+        matchedVia = 'error';
+        degradedReasons.push(`query_error:${spec.id}`);
+      }
+      const fallbacks = Array.isArray(spec.fallbacks) ? spec.fallbacks : [];
+      for (const fb of fallbacks) {
+        const fbRes = safeQueryAllCount(targetDoc, fb);
+        if (!fbRes.ok) {
+          hadQueryError = true;
+          if (!errorCode) errorCode = fbRes.errorCode;
+          continue;
+        }
+        if (fbRes.count > 0) {
+          matched = true;
+          matchCount = fbRes.count;
+          matchedVia = 'fallback';
+          fallbackSelector = String(fb);
+          if (isRequired) {
+            requiredUsedFallback = true;
+            degradedReasons.push(`fallback_used:${spec.id}`);
+          }
+          break;
+        }
+      }
+    }
+
+    if (matched) {
+      matchedCount++;
+      if (isRequired) requiredMatched++;
+    } else if (isRequired) {
+      requiredMissing = true;
+      degradedReasons.push(`missing_required_selector:${spec.id}`);
+    }
+
+    checks.push({
+      id: String(spec.id),
+      group: String(spec.group || 'unknown'),
+      required: isRequired,
+      selector: String(spec.selector || ''),
+      matched,
+      matchCount,
+      matchedVia,
+      fallbackSelector,
+      errorCode,
+    });
+  }
+
+  const totalChecks = checks.length;
+  const hitRate = totalChecks > 0 ? Math.round((matchedCount / totalChecks) * 10000) / 10000 : 1;
+  const requiredHitRate =
+    requiredTotal > 0 ? Math.round((requiredMatched / requiredTotal) * 10000) / 10000 : 1;
+
+  let status = 'ok';
+  if (requiredMissing) {
+    status = 'broken';
+  } else if (requiredUsedFallback || hadQueryError || (totalChecks > 0 && hitRate < 0.5)) {
+    status = 'degraded';
+    if (!requiredUsedFallback && !hadQueryError && hitRate < 0.5) {
+      degradedReasons.push('low_selector_hit_rate');
+    }
+  }
+
+  const report = {
+    schema: HUD_DOM_PROBE_SCHEMA_VERSION,
+    checkedAt,
+    status,
+    degraded: status !== 'ok',
+    degradedReasons: [...new Set(degradedReasons)],
+    totalChecks,
+    matchedCount,
+    requiredTotal,
+    requiredMatched,
+    hitRate,
+    requiredHitRate,
+    checks,
+  };
+  lastDomSelectorHealthReport = report;
+  return report;
+}
+
+export function getLastDomSelectorHealthReport() {
+  return lastDomSelectorHealthReport;
+}
 
 export function discoverPaneViewsInDocument() {
   if (typeof document === 'undefined') return null;
-  const found = [...document.querySelectorAll(ANTIGRAVITY_DOM_SELECTORS.pane.mainConversationView)];
-  const subConvs = [
-    ...document.querySelectorAll(ANTIGRAVITY_DOM_SELECTORS.pane.subpaneConversations),
-  ];
-  for (const subConv of subConvs) {
-    const subpane =
-      subConv.closest?.(ANTIGRAVITY_DOM_SELECTORS.pane.subpaneDropScope) || subConv.parentElement;
-    if (!subpane || found.includes(subpane)) continue;
-    if (isSubpaneVisibleInDom(subpane)) {
-      found.push(subpane);
+  try {
+    const found = safeQueryAllNodes(document, ANTIGRAVITY_DOM_SELECTORS.pane.mainConversationView);
+    const subConvs = safeQueryAllNodes(document, ANTIGRAVITY_DOM_SELECTORS.pane.subpaneConversations);
+    for (const subConv of subConvs) {
+      const subpane =
+        subConv.closest?.(ANTIGRAVITY_DOM_SELECTORS.pane.subpaneDropScope) || subConv.parentElement;
+      if (!subpane || found.includes(subpane)) continue;
+      if (isSubpaneVisibleInDom(subpane)) {
+        found.push(subpane);
+      }
     }
+    if (found.length > 0) {
+      return found;
+    }
+    const standaloneBoxes = safeQueryAllNodes(document, ANTIGRAVITY_DOM_SELECTORS.composer.inputBox).filter(
+      (box) => !isInsideFloatingComposerInDom(box)
+    );
+    if (standaloneBoxes.length > 0) {
+      return standaloneBoxes.map((box) => box.parentElement || box);
+    }
+    // 关键分栏主选择器全部失配时触发静默自检并缓存诊断报告，不抛出异常
+    runDomSelectorSelfCheck(document);
+    return null;
+  } catch {
+    try {
+      runDomSelectorSelfCheck(document);
+    } catch {}
+    return null;
   }
-  if (found.length > 0) {
-    return found;
-  }
-  const standaloneBoxes = [
-    ...document.querySelectorAll(ANTIGRAVITY_DOM_SELECTORS.composer.inputBox),
-  ].filter((box) => !isInsideFloatingComposerInDom(box));
-  if (standaloneBoxes.length > 0) {
-    return standaloneBoxes.map((box) => box.parentElement || box);
-  }
-  return null;
 }
 
 export function inferPaneContextFromDom(view, options = {}) {
@@ -153,34 +424,42 @@ function isUsableComposerNode(el, view) {
 
 export function pickComposerCandidateFromDom(view, selector) {
   if (!view || typeof view.querySelector !== 'function') return null;
-  const isMainConv = view.getAttribute?.('data-testid') === 'conversation-view';
-  if (typeof view.querySelectorAll !== 'function') {
-    const el = view.querySelector(selector);
-    if (!isUsableComposerNode(el, view)) return null;
-    if (isMainConv && isInsideNestedSubpaneInDom(view, el)) return null;
-    return el;
+  try {
+    const isMainConv = view.getAttribute?.('data-testid') === 'conversation-view';
+    if (typeof view.querySelectorAll !== 'function') {
+      const el = view.querySelector(selector);
+      if (!isUsableComposerNode(el, view)) return null;
+      if (isMainConv && isInsideNestedSubpaneInDom(view, el)) return null;
+      return el;
+    }
+    const matches = view.querySelectorAll(selector);
+    if (!matches) return null;
+    const list = typeof matches[Symbol.iterator] === 'function' ? [...matches] : Array.from(matches);
+    for (const el of list) {
+      if (!isUsableComposerNode(el, view)) continue;
+      if (isMainConv && isInsideNestedSubpaneInDom(view, el)) continue;
+      return el;
+    }
+    return null;
+  } catch {
+    return null;
   }
-  const matches = view.querySelectorAll(selector);
-  if (!matches) return null;
-  const list = typeof matches[Symbol.iterator] === 'function' ? [...matches] : Array.from(matches);
-  for (const el of list) {
-    if (!isUsableComposerNode(el, view)) continue;
-    if (isMainConv && isInsideNestedSubpaneInDom(view, el)) continue;
-    return el;
-  }
-  return null;
 }
 
 export function resolveComposerElementFromDom(view) {
   if (!view || typeof view.querySelector !== 'function') return null;
-  const cs = ANTIGRAVITY_DOM_SELECTORS.composer;
-  return (
-    pickComposerCandidateFromDom(view, cs.directSurfaceComposer) ||
-    pickComposerCandidateFromDom(view, cs.nestedSurfaceComposer) ||
-    pickComposerCandidateFromDom(view, cs.surfaceComposer) ||
-    pickComposerCandidateFromDom(view, cs.inputBox) ||
-    (isUsableComposerNode(view, null) && view.matches?.(cs.inputBox) ? view : null)
-  );
+  try {
+    const cs = ANTIGRAVITY_DOM_SELECTORS.composer;
+    return (
+      pickComposerCandidateFromDom(view, cs.directSurfaceComposer) ||
+      pickComposerCandidateFromDom(view, cs.nestedSurfaceComposer) ||
+      pickComposerCandidateFromDom(view, cs.surfaceComposer) ||
+      pickComposerCandidateFromDom(view, cs.inputBox) ||
+      (isUsableComposerNode(view, null) && view.matches?.(cs.inputBox) ? view : null)
+    );
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -326,55 +605,59 @@ export function findModelSelectorTriggerFromDom(view, totalViews = 1) {
 }
 
 export function resolveActiveModelCapacityFromDom(view, totalViews = 1) {
-  const trigger = findModelSelectorTriggerFromDom(view, totalViews);
-  if (!trigger || typeof trigger.getAttribute !== 'function') return undefined;
-  const raw = trigger.getAttribute('data-context-window');
-  return parseContextWindowTokensValue(raw);
+  try {
+    const trigger = findModelSelectorTriggerFromDom(view, totalViews);
+    if (!trigger || typeof trigger.getAttribute !== 'function') return undefined;
+    const raw = trigger.getAttribute('data-context-window');
+    return parseContextWindowTokensValue(raw);
+  } catch {
+    return undefined;
+  }
 }
 
 export function resolveActiveModelFromDom(view, totalViews = 1) {
   if (!view || typeof view.querySelector !== 'function') return '';
-  const isMainConv = view.getAttribute?.('data-testid') === 'conversation-view';
-  const ms = ANTIGRAVITY_DOM_SELECTORS.model;
-  const localTrigger =
-    pickNonNestedInDom(view, ms.triggerTestId) ||
-    pickNonNestedInDom(view, ms.triggerClass) ||
-    pickNonNestedInDom(view, ms.triggerFallbackButton);
+  try {
+    const isMainConv = view.getAttribute?.('data-testid') === 'conversation-view';
+    const ms = ANTIGRAVITY_DOM_SELECTORS.model;
+    const localTrigger =
+      pickNonNestedInDom(view, ms.triggerTestId) ||
+      pickNonNestedInDom(view, ms.triggerClass) ||
+      pickNonNestedInDom(view, ms.triggerFallbackButton);
 
-  const extractFromTrigger = (trigger) => {
-    if (!trigger) return null;
-    const dataModel =
-      trigger.getAttribute?.('data-model-id') || trigger.getAttribute?.('data-value');
-    if (dataModel && dataModel.trim()) return dataModel.trim();
+    const extractFromTrigger = (trigger) => {
+      if (!trigger) return null;
+      const dataModel =
+        trigger.getAttribute?.('data-model-id') || trigger.getAttribute?.('data-value');
+      if (dataModel && dataModel.trim()) return dataModel.trim();
 
-    const aria = trigger.getAttribute?.('aria-label') || trigger.getAttribute?.('title') || '';
-    const ariaMatch = aria.match(/(?:current:|当前[：:])\s*(.+)$/i);
-    if (ariaMatch && ariaMatch[1]) return ariaMatch[1].trim();
+      const aria = trigger.getAttribute?.('aria-label') || trigger.getAttribute?.('title') || '';
+      const ariaMatch = aria.match(/(?:current:|当前[：:])\s*(.+)$/i);
+      if (ariaMatch && ariaMatch[1]) return ariaMatch[1].trim();
 
-    const text = (trigger.textContent || '').replace(/\s+/g, ' ').trim();
-    if (text && !/^(Model|模型|Select model|选择模型)$/i.test(text)) {
-      return text;
-    }
-    return null;
-  };
+      const text = (trigger.textContent || '').replace(/\s+/g, ' ').trim();
+      if (text && !/^(Model|模型|Select model|选择模型)$/i.test(text)) {
+        return text;
+      }
+      return null;
+    };
 
-  const localModel = extractFromTrigger(localTrigger);
-  if (localModel) return localModel;
+    const localModel = extractFromTrigger(localTrigger);
+    if (localModel) return localModel;
 
-  // 优先扫描当前分栏内部的工具栏模型按钮，避免双分栏/子分栏被全局 document 覆盖
-  if (typeof view.querySelectorAll === 'function') {
-    const buttons = view.querySelectorAll(ANTIGRAVITY_DOM_SELECTORS.composer.toolbarButtons);
-    if (buttons && typeof buttons.forEach === 'function') {
+    // 优先扫描当前分栏内部的工具栏模型按钮，避免双分栏/子分栏被全局 document 覆盖
+    if (typeof view.querySelectorAll === 'function') {
+      const buttons = safeQueryAllNodes(view, ANTIGRAVITY_DOM_SELECTORS.composer.toolbarButtons);
       let matchedModel = null;
-      buttons.forEach((btn) => {
-        if (matchedModel) return;
-        if (isMainConv && isInsideNestedSubpaneInDom(view, btn)) return;
-        if (isInsideFloatingComposerInDom(btn)) return;
+      for (const btn of buttons) {
+        if (matchedModel) break;
+        if (isMainConv && isInsideNestedSubpaneInDom(view, btn)) continue;
+        if (isInsideFloatingComposerInDom(btn)) continue;
         if (
           typeof btn?.closest === 'function' &&
           btn.closest(ANTIGRAVITY_DOM_SELECTORS.composer.attachmentChipBoundary)
         ) {
-          return;
+          continue;
         }
         const attrCandidate = extractFromTrigger(
           btn.hasAttribute?.('data-model-id') ||
@@ -385,22 +668,31 @@ export function resolveActiveModelFromDom(view, totalViews = 1) {
         );
         if (attrCandidate) {
           matchedModel = attrCandidate;
-          return;
+          break;
         }
         const t = (btn.textContent || '').replace(/\s+/g, ' ').trim();
         if (/\b(?:Orchestrator|Gemini|Claude|GPT|o1|o3|o4)\b/i.test(t)) {
           matchedModel = t;
         }
-      });
+      }
       if (matchedModel) return matchedModel;
     }
-  }
 
-  if (totalViews === 1 && typeof document !== 'undefined') {
-    const globalTrigger = findGlobalNonSubpaneModelTriggerInDom();
-    const globalModel = extractFromTrigger(globalTrigger);
-    if (globalModel) return globalModel;
-  }
+    if (totalViews === 1 && typeof document !== 'undefined') {
+      const globalTrigger = findGlobalNonSubpaneModelTriggerInDom();
+      const globalModel = extractFromTrigger(globalTrigger);
+      if (globalModel) return globalModel;
+    }
 
-  return '';
+    return '';
+  } catch {
+    return '';
+  }
 }
+
+globalThis.__GRAVITYBOX_HUD_DOM_PROBE__ = {
+  schemaVersion: HUD_DOM_PROBE_SCHEMA_VERSION,
+  specs: HUD_CRITICAL_SELECTOR_SPECS,
+  runDomSelectorSelfCheck,
+  getLastDomSelectorHealthReport,
+};

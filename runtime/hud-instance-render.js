@@ -1,4 +1,4 @@
-import { compactBarNumber, compactUsd, durationText } from './hud-metric-format.js';
+import { compactBarNumber, compactRate, compactUsd, durationText } from './hud-metric-format.js';
 import { normalizeHudLocale } from './hud-i18n.js';
 import { computeContextProgressColor } from './hud-color-theme.js';
 import {
@@ -15,14 +15,495 @@ import {
   formatConciseStageModelName,
   formatPercent,
   formatDuration,
+  computeHudCacheTtlSnapshot,
+  formatHudLocalResetTime,
+  computeHudWeeklyPace,
 } from './hud-format.js';
-import { resolveLiveClockMetrics } from './hud-clock.js';
+import {
+  resolveLiveClockMetrics,
+  syncCacheTtlClockState,
+  unregisterSharedCacheTtlClock,
+} from './hud-clock.js';
+import { computeQuotaPaceTickPercent } from './hud-popover.js';
 import { renderUnavailableOrRemoteFallback } from './hud-templates.js';
 
 /**
  * HudInstance DOM 指标渲染模块：将真实底层指标同步至三段胶囊与三张向上展开卡片。
  * 统一使用 hudInstance* 前缀，在经典 IIFE 中位于 hud-instance.js 之前加载。
  */
+
+function resolveShadowOwnerDocument(inst) {
+  const shadow = inst?.shadow;
+  if (shadow?.ownerDocument && typeof shadow.ownerDocument.createElement === 'function') {
+    return shadow.ownerDocument;
+  }
+  if (inst?.host?.ownerDocument && typeof inst.host.ownerDocument.createElement === 'function') {
+    return inst.host.ownerDocument;
+  }
+  if (typeof document !== 'undefined' && typeof document.createElement === 'function') {
+    return document;
+  }
+  return null;
+}
+
+function ensureV040TelemetryDomNodes(inst) {
+  if (!inst?.shadow) return;
+  const doc = resolveShadowOwnerDocument(inst);
+  if (!doc) return;
+  const q = (sel) => inst.getShadowEl(sel);
+
+  // 1. 会话胶囊：TTFT 慢等待徽标 & 失败分类徽标
+  const sessionCapsule = q('.capsule-session');
+  if (sessionCapsule && typeof sessionCapsule.appendChild === 'function') {
+    if (!q('#hud-ttft-badge')) {
+      const badge = doc.createElement('span');
+      badge.className = 'hud-ttft-badge';
+      badge.id = 'hud-ttft-badge';
+      badge.setAttribute('hidden', '');
+      sessionCapsule.appendChild(badge);
+    }
+    if (!q('#hud-failure-badge')) {
+      const badge = doc.createElement('span');
+      badge.className = 'hud-failure-badge';
+      badge.id = 'hud-failure-badge';
+      badge.setAttribute('hidden', '');
+      sessionCapsule.appendChild(badge);
+    }
+  }
+
+  // 2. Token 胶囊：KV-Cache 5 分钟 TTL 倒计时徽标
+  const tokensCapsule = q('.capsule-tokens');
+  if (tokensCapsule && typeof tokensCapsule.appendChild === 'function' && !q('#hud-cache-ttl-badge')) {
+    const ttlBadge = doc.createElement('span');
+    ttlBadge.className = 'hud-cache-ttl-badge';
+    ttlBadge.id = 'hud-cache-ttl-badge';
+    ttlBadge.setAttribute('hidden', '');
+    const bustBadge = q('#hud-cache-bust-badge');
+    if (bustBadge && typeof tokensCapsule.insertBefore === 'function') {
+      tokensCapsule.insertBefore(ttlBadge, bustBadge);
+    } else {
+      tokensCapsule.appendChild(ttlBadge);
+    }
+  }
+
+  // 3. Session Popover：最近请求失败分类行
+  const sessionGrid = q('#hud-popover-session .hud-popover-grid');
+  if (sessionGrid && typeof sessionGrid.appendChild === 'function' && !q('#row-failure-status')) {
+    const row = doc.createElement('div');
+    row.className = 'hud-popover-row';
+    row.id = 'row-failure-status';
+    row.setAttribute('hidden', '');
+    const lbl = doc.createElement('span');
+    lbl.className = 'hud-popover-label';
+    lbl.id = 'lbl-failure-status';
+    const val = doc.createElement('span');
+    val.className = 'hud-popover-val hud-failure-val';
+    val.id = 'val-failure-status';
+    row.appendChild(lbl);
+    row.appendChild(val);
+    sessionGrid.appendChild(row);
+  }
+
+  // 4. Tokens Popover：KV-Cache TTL 行 + 精确本地重置时刻与 7 天匀速配额条
+  const tokensGrid = q('#hud-popover-tokens .hud-popover-grid');
+  if (tokensGrid && typeof tokensGrid.appendChild === 'function' && !q('#row-cache-ttl')) {
+    const row = doc.createElement('div');
+    row.className = 'hud-popover-row';
+    row.id = 'row-cache-ttl';
+    row.setAttribute('hidden', '');
+    const lbl = doc.createElement('span');
+    lbl.className = 'hud-popover-label';
+    lbl.id = 'lbl-cache-ttl';
+    const val = doc.createElement('span');
+    val.className = 'hud-popover-val hud-ttl-val';
+    val.id = 'val-cache-ttl';
+    row.appendChild(lbl);
+    row.appendChild(val);
+    tokensGrid.appendChild(row);
+  }
+
+  const tokensInner = q('#hud-popover-tokens .hud-popover-inner');
+  if (tokensInner && typeof tokensInner.appendChild === 'function' && !q('#hud-quota-section')) {
+    const sec = doc.createElement('div');
+    sec.className = 'hud-quota-section';
+    sec.id = 'hud-quota-section';
+    sec.setAttribute('hidden', '');
+
+    const div = doc.createElement('div');
+    div.className = 'hud-popover-divider-dashed';
+    sec.appendChild(div);
+
+    const grid = doc.createElement('div');
+    grid.className = 'hud-popover-grid';
+
+    const row5h = doc.createElement('div');
+    row5h.className = 'hud-popover-row';
+    row5h.id = 'row-quota-5h';
+    row5h.setAttribute('hidden', '');
+    const lbl5h = doc.createElement('span');
+    lbl5h.className = 'hud-popover-label';
+    lbl5h.id = 'lbl-quota-5h';
+    const val5h = doc.createElement('span');
+    val5h.className = 'hud-popover-val';
+    val5h.id = 'val-quota-5h';
+    row5h.appendChild(lbl5h);
+    row5h.appendChild(val5h);
+    grid.appendChild(row5h);
+
+    const row7d = doc.createElement('div');
+    row7d.className = 'hud-popover-row';
+    row7d.id = 'row-quota-7d';
+    row7d.setAttribute('hidden', '');
+    const lbl7d = doc.createElement('span');
+    lbl7d.className = 'hud-popover-label';
+    lbl7d.id = 'lbl-quota-7d';
+    const val7d = doc.createElement('span');
+    val7d.className = 'hud-popover-val';
+    val7d.id = 'val-quota-7d';
+    row7d.appendChild(lbl7d);
+    row7d.appendChild(val7d);
+    grid.appendChild(row7d);
+
+    sec.appendChild(grid);
+
+    const paceWrap = doc.createElement('div');
+    paceWrap.className = 'hud-weekly-pace-wrap';
+    paceWrap.id = 'hud-weekly-pace-wrap';
+    paceWrap.setAttribute('hidden', '');
+
+    const track = doc.createElement('div');
+    track.className = 'hud-quota-bar-track';
+    track.id = 'hud-weekly-bar-track';
+    track.setAttribute('role', 'progressbar');
+    track.setAttribute('aria-valuemin', '0');
+    track.setAttribute('aria-valuemax', '100');
+
+    const fill = doc.createElement('div');
+    fill.className = 'hud-quota-bar-fill';
+    fill.id = 'hud-weekly-bar-fill';
+    track.appendChild(fill);
+
+    const tick = doc.createElement('div');
+    tick.className = 'hud-quota-pace-tick';
+    tick.id = 'hud-weekly-pace-tick';
+    track.appendChild(tick);
+
+    paceWrap.appendChild(track);
+
+    const meta = doc.createElement('div');
+    meta.className = 'hud-weekly-pace-meta';
+    const expSpan = doc.createElement('span');
+    expSpan.className = 'hud-weekly-pace-expected';
+    expSpan.id = 'hud-weekly-pace-expected';
+    const statusSpan = doc.createElement('span');
+    statusSpan.className = 'hud-pace-badge';
+    statusSpan.id = 'hud-weekly-pace-status';
+    meta.appendChild(expSpan);
+    meta.appendChild(statusSpan);
+    paceWrap.appendChild(meta);
+
+    sec.appendChild(paceWrap);
+
+    const adviceEl = q('#hud-tokens-advice-note');
+    if (adviceEl && typeof tokensInner.insertBefore === 'function') {
+      tokensInner.insertBefore(sec, adviceEl);
+    } else {
+      tokensInner.appendChild(sec);
+    }
+  }
+}
+
+function resolveFailureBadgeKey(category) {
+  switch (category) {
+    case 'rate_limit_429':
+      return 'failureRateLimitBadge';
+    case 'quota_exhausted':
+      return 'failureQuotaBadge';
+    case 'timeout':
+      return 'failureTimeoutBadge';
+    case 'network_disconnect':
+      return 'failureNetworkBadge';
+    case 'auth_verify':
+      return 'failureAuthBadge';
+    case 'server_error':
+      return 'failureServerBadge';
+    default:
+      return 'failureUnknownBadge';
+  }
+}
+
+function renderV040RealtimeTelemetry(inst, metrics, { locale, isZh, hasTelemetry, q, setTxt }) {
+  const telemetry = hasTelemetry ? metrics?.telemetry : null;
+  const sessionCapsule = q('.capsule-session');
+  const tokensCapsule = q('.capsule-tokens');
+
+  // A. KV-Cache 5 分钟 TTL 倒计时胶囊 + Popover 行
+  const ttlBadge = q('#hud-cache-ttl-badge');
+  const ttlRow = q('#row-cache-ttl');
+  const ttlVal = q('#val-cache-ttl');
+  setTxt('#lbl-cache-ttl', inst.t('lblCacheTtl'));
+  const rawCacheTtl = telemetry?.cacheTtl;
+  const ttlSnap = rawCacheTtl
+    ? computeHudCacheTtlSnapshot(rawCacheTtl, Date.now())
+    : { phase: 'idle', remainingSeconds: 0, remainingPct: 0, formattedCompact: '—', ttlSeconds: 300 };
+
+  if (ttlBadge) {
+    ttlBadge.classList?.remove('is-ttl-hot', 'is-ttl-cooling', 'is-ttl-expiring', 'is-ttl-expired');
+    if (!hasTelemetry || ttlSnap.phase === 'idle') {
+      ttlBadge.textContent = '';
+      ttlBadge.setAttribute('hidden', '');
+      ttlBadge.removeAttribute('data-ttl-phase');
+      ttlBadge.removeAttribute('aria-label');
+      tokensCapsule?.classList?.remove('has-cache-ttl');
+    } else {
+      ttlBadge.textContent =
+        ttlSnap.phase === 'expired' ? inst.t('ttlExpiredText') : ttlSnap.formattedCompact;
+      ttlBadge.classList?.add(`is-ttl-${ttlSnap.phase}`);
+      ttlBadge.setAttribute('data-ttl-phase', ttlSnap.phase);
+      const ariaKey =
+        ttlSnap.phase === 'expired'
+          ? 'ttlExpiredAria'
+          : ttlSnap.phase === 'expiring'
+          ? 'ttlExpiringAria'
+          : ttlSnap.phase === 'cooling'
+          ? 'ttlCoolingAria'
+          : 'ttlHotAria';
+      ttlBadge.setAttribute('aria-label', inst.t(ariaKey, { time: ttlSnap.formattedCompact }));
+      ttlBadge.removeAttribute('hidden');
+      tokensCapsule?.classList?.add('has-cache-ttl');
+    }
+  }
+  if (ttlRow && ttlVal) {
+    ttlVal.classList?.remove('is-ttl-hot', 'is-ttl-cooling', 'is-ttl-expiring', 'is-ttl-expired');
+    if (!hasTelemetry || ttlSnap.phase === 'idle') {
+      ttlRow.setAttribute('hidden', '');
+      ttlVal.textContent = '—';
+    } else {
+      ttlRow.removeAttribute('hidden');
+      if (ttlSnap.phase === 'expired') {
+        ttlVal.textContent = inst.t('ttlExpiredText');
+      } else {
+        const stateKey =
+          ttlSnap.phase === 'expiring'
+            ? 'ttlExpiringLabel'
+            : ttlSnap.phase === 'cooling'
+            ? 'ttlCoolingLabel'
+            : 'ttlHotLabel';
+        ttlVal.textContent = `${ttlSnap.formattedCompact} · ${inst.t(stateKey)}`;
+      }
+      ttlVal.classList?.add(`is-ttl-${ttlSnap.phase}`);
+    }
+  }
+  if (hasTelemetry && rawCacheTtl && ttlSnap.phase !== 'idle' && ttlSnap.phase !== 'expired') {
+    syncCacheTtlClockState(inst, metrics);
+  } else {
+    unregisterSharedCacheTtlClock(inst);
+  }
+
+  // B. TTFT 慢等待分级徽标
+  const ttftBadge = q('#hud-ttft-badge');
+  const ttft = telemetry?.ttft;
+  if (hasTelemetry && ttft?.isWaitingFirstToken && isRawNumber(ttft.seconds)) {
+    inst.ttftWaitAnchor = {
+      active: true,
+      baseSeconds: ttft.seconds,
+      anchorMs: monotonicNowMs(),
+      slowSeconds: ttft.slowThresholdSeconds || 5,
+      stalledSeconds: ttft.stalledThresholdSeconds || 15,
+    };
+  } else {
+    inst.ttftWaitAnchor = null;
+  }
+  if (ttftBadge) {
+    ttftBadge.classList?.remove('is-ttft-slow', 'is-ttft-stalled');
+    if (
+      hasTelemetry &&
+      ttft &&
+      (ttft.grade === 'slow' || ttft.grade === 'stalled') &&
+      isRawNumber(ttft.seconds)
+    ) {
+      const rateStr = compactRate(ttft.seconds);
+      const badgeText =
+        (isZh ? ttft.badgeZh : ttft.badgeEn) ||
+        inst.t(ttft.grade === 'stalled' ? 'ttftStalledBadge' : 'ttftSlowBadge', { sec: rateStr });
+      ttftBadge.textContent = badgeText;
+      ttftBadge.classList?.add(ttft.grade === 'stalled' ? 'is-ttft-stalled' : 'is-ttft-slow');
+      ttftBadge.setAttribute('data-ttft-grade', ttft.grade);
+      ttftBadge.setAttribute(
+        'aria-label',
+        inst.t(ttft.grade === 'stalled' ? 'ttftStalledAria' : 'ttftSlowAria', { sec: rateStr })
+      );
+      ttftBadge.removeAttribute('hidden');
+      sessionCapsule?.classList?.add('has-ttft-alert');
+    } else {
+      ttftBadge.textContent = '';
+      ttftBadge.setAttribute('hidden', '');
+      ttftBadge.removeAttribute('data-ttft-grade');
+      ttftBadge.removeAttribute('aria-label');
+      sessionCapsule?.classList?.remove('has-ttft-alert');
+    }
+  }
+
+  // C. 最近请求失败分类胶囊 + Session Popover 明细行（严格零敏感载荷）
+  const failureBadge = q('#hud-failure-badge');
+  const failureRow = q('#row-failure-status');
+  const failureVal = q('#val-failure-status');
+  setTxt('#lbl-failure-status', inst.t('lblFailureStatus'));
+  const failure = telemetry?.failure;
+  const hasFailure = Boolean(hasTelemetry && failure && failure.hasFailure && failure.category !== 'none');
+  if (failureBadge) {
+    failureBadge.classList?.remove('is-failure-warn', 'is-failure-error');
+    if (hasFailure) {
+      const badgeText =
+        (isZh ? failure.badgeZh : failure.badgeEn) ||
+        inst.t(resolveFailureBadgeKey(failure.category));
+      const hintText = (isZh ? failure.hintZh : failure.hintEn) || '';
+      const labelText = (isZh ? failure.labelZh : failure.labelEn) || badgeText;
+      failureBadge.textContent = badgeText;
+      failureBadge.classList?.add(failure.severity === 'warn' ? 'is-failure-warn' : 'is-failure-error');
+      failureBadge.setAttribute('data-failure-category', String(failure.category));
+      failureBadge.setAttribute('aria-label', hintText ? `${labelText}: ${hintText}` : labelText);
+      failureBadge.setAttribute('title', hintText || labelText);
+      failureBadge.removeAttribute('hidden');
+      sessionCapsule?.classList?.add('has-failure-alert');
+    } else {
+      failureBadge.textContent = '';
+      failureBadge.setAttribute('hidden', '');
+      failureBadge.removeAttribute('data-failure-category');
+      failureBadge.removeAttribute('aria-label');
+      failureBadge.removeAttribute('title');
+      sessionCapsule?.classList?.remove('has-failure-alert');
+    }
+  }
+  if (failureRow && failureVal) {
+    failureVal.classList?.remove('is-failure-warn', 'is-failure-error');
+    if (hasFailure) {
+      const labelText = (isZh ? failure.labelZh : failure.labelEn) || inst.t(resolveFailureBadgeKey(failure.category));
+      const hintText = (isZh ? failure.hintZh : failure.hintEn) || '';
+      failureVal.textContent = labelText;
+      failureVal.classList?.add(failure.severity === 'warn' ? 'is-failure-warn' : 'is-failure-error');
+      if (hintText) failureVal.setAttribute('title', hintText);
+      else failureVal.removeAttribute('title');
+      failureRow.removeAttribute('hidden');
+    } else {
+      failureRow.setAttribute('hidden', '');
+      failureVal.textContent = '—';
+      failureVal.removeAttribute('title');
+    }
+  }
+
+  // D. 精确本地重置时刻 + 7 天匀速配额基准刻度线（Tokens Popover）
+  const quotaSec = q('#hud-quota-section');
+  const row5h = q('#row-quota-5h');
+  const val5h = q('#val-quota-5h');
+  const row7d = q('#row-quota-7d');
+  const val7d = q('#val-quota-7d');
+  const paceWrap = q('#hud-weekly-pace-wrap');
+  const barTrack = q('#hud-weekly-bar-track');
+  const barFill = q('#hud-weekly-bar-fill');
+  const paceTick = q('#hud-weekly-pace-tick');
+  const paceExpectedEl = q('#hud-weekly-pace-expected');
+  const paceStatusEl = q('#hud-weekly-pace-status');
+
+  setTxt('#lbl-quota-5h', inst.t('lblQuotaFiveHour'));
+  setTxt('#lbl-quota-7d', inst.t('lblQuotaWeekly'));
+
+  const quota = telemetry?.quota;
+  const q5 = quota?.fiveHour;
+  const q7 = quota?.weekly;
+
+  const formatResetText = (resetObj) => {
+    if (!resetObj) return '';
+    if (typeof resetObj === 'object' && (resetObj.formattedZh || resetObj.formattedEn)) {
+      return isZh ? (resetObj.formattedZh || '') : (resetObj.formattedEn || '');
+    }
+    const parsed = formatHudLocalResetTime(resetObj?.resetAtIso ?? resetObj?.resetAtMs ?? resetObj, Date.now(), locale);
+    return parsed ? parsed.formatted : '';
+  };
+
+  let hasAnyQuota = false;
+  if (row5h && val5h) {
+    const r5 = formatResetText(q5?.reset);
+    const pct5 = isRawNumber(q5?.usedPct) ? `${Math.round(q5.usedPct)}%` : '';
+    if (hasTelemetry && (r5 || pct5)) {
+      hasAnyQuota = true;
+      val5h.textContent = pct5 && r5 ? `${pct5} · ${r5}` : (r5 || pct5);
+      row5h.removeAttribute('hidden');
+    } else {
+      row5h.setAttribute('hidden', '');
+      val5h.textContent = '—';
+    }
+  }
+
+  if (row7d && val7d) {
+    const r7 = formatResetText(q7?.reset);
+    const pct7 = isRawNumber(q7?.usedPct) ? `${Math.round(q7.usedPct)}%` : '';
+    if (hasTelemetry && (r7 || pct7)) {
+      hasAnyQuota = true;
+      val7d.textContent = pct7 && r7 ? `${pct7} · ${r7}` : (r7 || pct7);
+      row7d.removeAttribute('hidden');
+    } else {
+      row7d.setAttribute('hidden', '');
+      val7d.textContent = '—';
+    }
+  }
+
+  const pace =
+    q7?.pace ||
+    (q7 && q7.reset?.resetAtMs
+      ? computeHudWeeklyPace({ usedPct: q7.usedPct, remainingPct: q7.remainingPct, resetAt: q7.reset.resetAtMs }, Date.now())
+      : null);
+
+  if (paceWrap) {
+    if (hasTelemetry && pace && isRawNumber(pace.expectedPct) && isRawNumber(pace.actualPct)) {
+      hasAnyQuota = true;
+      const fillPct = computeQuotaPaceTickPercent(pace.actualPct);
+      const tickPct = computeQuotaPaceTickPercent(pace.tickPositionPct ?? pace.expectedPct);
+      if (barTrack) {
+        barTrack.setAttribute('aria-valuenow', String(Math.round(fillPct)));
+        barTrack.setAttribute('data-pace-status', String(pace.paceStatus || 'on_pace'));
+      }
+      if (barFill) {
+        barFill.style.width = `${fillPct}%`;
+        barFill.classList?.remove('is-pace-ahead', 'is-pace-behind', 'is-pace-on_pace');
+        barFill.classList?.add(`is-pace-${pace.paceStatus || 'on_pace'}`);
+      }
+      if (paceTick) {
+        paceTick.style.left = `${tickPct}%`;
+        paceTick.setAttribute('data-expected-pct', String(tickPct));
+      }
+      if (paceExpectedEl) {
+        paceExpectedEl.textContent = inst.t('paceExpectedLabel', {
+          expected: Math.round(pace.expectedPct),
+          actual: Math.round(pace.actualPct),
+        });
+      }
+      if (paceStatusEl) {
+        const statusText =
+          (isZh ? pace.labelZh : pace.labelEn) ||
+          (pace.paceStatus === 'ahead'
+            ? inst.t('paceAhead', { delta: pace.formattedDelta })
+            : pace.paceStatus === 'behind'
+            ? inst.t('paceBehind', { delta: pace.formattedDelta })
+            : inst.t('paceOnPace'));
+        paceStatusEl.textContent = statusText;
+        paceStatusEl.classList?.remove('is-pace-ahead', 'is-pace-behind', 'is-pace-on_pace');
+        paceStatusEl.classList?.add(`is-pace-${pace.paceStatus || 'on_pace'}`);
+      }
+      paceWrap.removeAttribute('hidden');
+    } else {
+      paceWrap.setAttribute('hidden', '');
+    }
+  }
+
+  if (quotaSec) {
+    if (hasTelemetry && hasAnyQuota) {
+      quotaSec.removeAttribute('hidden');
+    } else {
+      quotaSec.setAttribute('hidden', '');
+    }
+  }
+}
 
 export function hudInstanceApplyMetricsToDom(inst, metrics) {
   if (!inst.shadow || !metrics) return;
@@ -35,6 +516,8 @@ export function hudInstanceApplyMetricsToDom(inst, metrics) {
   const setTxt = (sel, val) => {
     setElText(q(sel), val);
   };
+
+  ensureV040TelemetryDomNodes(inst);
 
   const capsules = inst.getShadowCapsules();
   for (const c of capsules) {
@@ -813,6 +1296,14 @@ export function hudInstanceApplyMetricsToDom(inst, metrics) {
       `used=${finiteInt(c.usedTokens)}; capacity=${finiteInt(c.capacityTokens)}; peak=${finiteInt(c.peakContextTokens ?? c.usedTokens)}; compactions=${finiteInt(sessionCompCount)}; modelCompactions=${finiteInt(effectivePeakCompCount)}; model=${c.modelDisplayName || c.modelId || ''}`
     );
   }
+
+  renderV040RealtimeTelemetry(inst, metrics, {
+    locale,
+    isZh,
+    hasTelemetry,
+    q,
+    setTxt,
+  });
 
   if (unavailable || isRemoteUnbridged) {
     renderUnavailableOrRemoteFallback({

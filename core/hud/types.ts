@@ -1,4 +1,31 @@
 import type { ApiPricingEntry } from '../pricing.js';
+import type {
+  CacheTtlOptions,
+  HudCacheTtlPhase,
+  HudCacheTtlState,
+} from './cache-ttl-tracker.js';
+import type {
+  FailureClassifierInput,
+  HudFailureCategory,
+  HudFailureClassification,
+  HudFailureSeverity,
+  HudTtftGrade,
+  HudTtftState,
+  TtftThresholds,
+} from './failure-classifier.js';
+
+export type {
+  CacheTtlOptions,
+  HudCacheTtlPhase,
+  HudCacheTtlState,
+  FailureClassifierInput,
+  HudFailureCategory,
+  HudFailureClassification,
+  HudFailureSeverity,
+  HudTtftGrade,
+  HudTtftState,
+  TtftThresholds,
+};
 
 /**
  * 会话状态 HUD 与向上展开详情卡片 (Popover Panels) 核心类型与接口契约
@@ -68,6 +95,127 @@ export interface HudSessionDiagnostics {
   adviceZh?: string;
   /** 英文精简建议文案 */
   adviceEn?: string;
+}
+
+/** 精确本地重置时刻结构化描述（严格遵循本机时区，区分当日/明日/跨多日） */
+export interface HudQuotaResetDisplay {
+  resetAtIso: string;
+  resetAtMs: number;
+  remainingSeconds: number;
+  isOverdue: boolean;
+  /** 本地自然日偏移：0=今日，1=明日，>=2=多日后 */
+  dayOffset: number;
+  isCrossDay: boolean;
+  /** 本机 24 小时制时刻（HH:mm） */
+  localClock: string;
+  /** 本地日期时间中文短标（如 "今日 14:40"、"明日 09:15"、"12/31 14:00"） */
+  localLabelZh: string;
+  /** 本地日期时间英文短标（如 "Today 14:40"、"Tmrw 09:15"、"12/31 14:00"） */
+  localLabelEn: string;
+  /** 紧凑剩余时长（如 "3h 42m"、"4d 6h"、"<1m"、"0m"） */
+  countdownCompact: string;
+  /** 组合中文展示（如 "3h 42m (14:40)"、"10h 15m (明日 09:15)"、"已重置"） */
+  formattedZh: string;
+  /** 组合英文展示（如 "3h 42m (14:40)"、"10h 15m (Tmrw 09:15)"、"Reset"） */
+  formattedEn: string;
+}
+
+export type HudWeeklyPaceStatus = 'ahead' | 'on_pace' | 'behind';
+
+/** 7 天匀速配额基准刻度（expectedPct vs actualPct 均为已消耗百分比 0~100，同步附带剩余视角百分比） */
+export interface HudWeeklyPaceBenchmark {
+  /** 当前 7 天周期按匀速应消耗百分比（0~100） */
+  expectedPct: number;
+  /** 当前实际已消耗百分比（0~100） */
+  actualPct: number;
+  /** 消耗偏差（actualPct - expectedPct，正值=超前消耗，负值=配额充裕） */
+  deltaPct: number;
+  /** 剩余视角下匀速预期剩余百分比（100 - expectedPct） */
+  expectedRemainingPct: number;
+  /** 剩余视角下实际剩余百分比（100 - actualPct） */
+  actualRemainingPct: number;
+  /** 已消耗进度条上的匀速参考刻度位置（0~100%） */
+  tickPositionPct: number;
+  /** 剩余进度条上的匀速参考刻度位置（0~100%） */
+  remainingTickPositionPct: number;
+  paceStatus: HudWeeklyPaceStatus;
+  elapsedDays: number;
+  totalDays: number;
+  formattedDelta: string;
+  labelZh: string;
+  labelEn: string;
+}
+
+export interface HudQuotaWindowInput {
+  /** 剩余配额百分比（0~100） */
+  remainingPct?: number | null;
+  /** 已消耗配额百分比（0~100，若同时传入优先取 usedPct） */
+  usedPct?: number | null;
+  /** 下次重置时间戳（ISO 字符串 / Unix 毫秒 / Unix 秒） */
+  resetAt?: string | number | Date | null;
+  /** 可选周期起始时间戳（用于显式锚定周期，缺省由 resetAt - windowSeconds 反推） */
+  windowStartAt?: string | number | Date | null;
+  /** 窗口总时长（秒），周配额默认 7*86400 */
+  windowSeconds?: number;
+  /** 匀速容差百分比，默认 ±5% */
+  tolerancePct?: number;
+}
+
+export interface HudQuotaTelemetryInput {
+  fiveHour?: HudQuotaWindowInput | null;
+  weekly?: HudQuotaWindowInput | null;
+}
+
+export interface HudRealtimeTelemetry {
+  /** KV-Cache 5 分钟 TTL 活跃倒计时状态 */
+  cacheTtl: HudCacheTtlState;
+  /** TTFT 首字延迟与慢等待分级状态 */
+  ttft: HudTtftState;
+  /** 最近请求失败分类（严格不透传任何敏感载荷） */
+  failure: HudFailureClassification;
+  /** 可选配额窗口的精确本地重置时刻与 7 天匀速基准刻度 */
+  quota?: {
+    fiveHour?: {
+      usedPct: number | null;
+      remainingPct: number | null;
+      reset: HudQuotaResetDisplay | null;
+    };
+    weekly?: {
+      usedPct: number | null;
+      remainingPct: number | null;
+      reset: HudQuotaResetDisplay | null;
+      pace: HudWeeklyPaceBenchmark | null;
+    };
+  };
+}
+
+/** DOM 探针单条选择器自检项（供 core/doctor.ts 与设置页诊断集成） */
+export interface HudDomSelectorCheckItem {
+  id: string;
+  group: string;
+  required: boolean;
+  selector: string;
+  matched: boolean;
+  matchCount: number;
+  matchedVia: 'primary' | 'fallback' | 'none' | 'error';
+  fallbackSelector: string | null;
+  errorCode: string | null;
+}
+
+/** DOM 探针选择器自检结构化状态报告（静默降级、零敏感文本） */
+export interface HudDomProbeHealthReport {
+  schema: 1;
+  checkedAt: number;
+  status: 'ok' | 'degraded' | 'broken';
+  degraded: boolean;
+  degradedReasons: string[];
+  totalChecks: number;
+  matchedCount: number;
+  requiredTotal: number;
+  requiredMatched: number;
+  hitRate: number;
+  requiredHitRate: number;
+  checks: HudDomSelectorCheckItem[];
 }
 
 export interface ConversationHudMetrics {
@@ -342,6 +490,9 @@ export interface ConversationHudMetrics {
 
   /** 模块 4 (P0-3): 实时缓存击穿预警、压缩追踪与精简建议（纯只读观测） */
   diagnostics?: HudSessionDiagnostics;
+
+  /** 模块 5 (v0.4.0 P0-2): KV-Cache 5 分钟 TTL 倒计时、TTFT 慢等待、失败分类与配额本地重置/7 天匀速刻度 */
+  telemetry?: HudRealtimeTelemetry;
 }
 
 /** 单步解析后的数据结构 */
@@ -622,6 +773,16 @@ export interface ComputeHudMetricsInput {
     timestampSeconds?: number | null;
   }>;
   contextSteps?: ComputeHudMetricsInput['steps'];
+  /** 可选参考当前时间戳（毫秒，主要用于单测确定性校验与回放） */
+  nowMs?: number;
+  /** 可选 KV-Cache TTL 状态机配置 */
+  cacheTtlOptions?: CacheTtlOptions;
+  /** 可选 TTFT 慢等待分级阈值 */
+  ttftThresholds?: TtftThresholds;
+  /** 可选最近请求错误上下文（经分类器脱敏后仅输出结构化类别，不泄露敏感载荷） */
+  latestError?: FailureClassifierInput | null;
+  /** 可选配额窗口输入（用于生成精确本地重置时刻与 7 天匀速基准刻度） */
+  quota?: HudQuotaTelemetryInput | null;
   steps: Array<{
     idx?: number;
     step_type?: number;

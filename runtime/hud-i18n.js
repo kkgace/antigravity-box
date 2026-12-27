@@ -213,6 +213,76 @@ export const HUD_I18N = {
   },
 };
 
+/**
+ * v0.4.0 P0-2 HUD 内置遥测双语字典（与全局 assets/i18n 解耦，待收口集成按需合入主词典；中英文键严格 1:1 一致）。
+ */
+export const HUD_TELEMETRY_I18N = {
+  'zh-Hans': {
+    lblCacheTtl: 'KV-Cache 有效期',
+    ttlExpiredText: '已过期',
+    ttlHotLabel: '活跃',
+    ttlCoolingLabel: '将过期',
+    ttlExpiringLabel: '危急',
+    ttlHotAria: 'KV-Cache 活跃，剩余 {time}',
+    ttlCoolingAria: 'KV-Cache 即将冷却，剩余 {time}',
+    ttlExpiringAria: 'KV-Cache 即将过期，剩余 {time}',
+    ttlExpiredAria: 'KV-Cache 5 分钟 TTL 已过期',
+    ttftSlowBadge: '首字慢 {sec}s',
+    ttftStalledBadge: '首字卡顿 {sec}s',
+    ttftSlowAria: '首字响应较慢（{sec} 秒）',
+    ttftStalledAria: '首字响应卡顿（{sec} 秒）',
+    lblFailureStatus: '最近请求异常',
+    failureRateLimitBadge: '限流 429',
+    failureQuotaBadge: '额度耗尽',
+    failureTimeoutBadge: '请求超时',
+    failureNetworkBadge: '连接中断',
+    failureAuthBadge: '验证异常',
+    failureServerBadge: '服务异常',
+    failureUnknownBadge: '请求异常',
+    lblQuotaFiveHour: '5h 配额重置',
+    lblQuotaWeekly: '7d 配额重置',
+    lblWeeklyPace: '7 天匀速基准',
+    paceExpectedLabel: '匀速基准 {expected}% · 实际 {actual}%',
+    paceAhead: '超前 {delta}',
+    paceBehind: '充裕 {delta}',
+    paceOnPace: '匀速',
+    resetOverdue: '已重置',
+    resetTomorrowPrefix: '明日 ',
+  },
+  en: {
+    lblCacheTtl: 'KV-Cache TTL',
+    ttlExpiredText: 'Expired',
+    ttlHotLabel: 'Hot',
+    ttlCoolingLabel: 'Cooling',
+    ttlExpiringLabel: 'Expiring',
+    ttlHotAria: 'KV-Cache warm, {time} remaining',
+    ttlCoolingAria: 'KV-Cache cooling down, {time} remaining',
+    ttlExpiringAria: 'KV-Cache expiring soon, {time} remaining',
+    ttlExpiredAria: 'KV-Cache 5-minute TTL expired',
+    ttftSlowBadge: 'Slow {sec}s',
+    ttftStalledBadge: 'Stall {sec}s',
+    ttftSlowAria: 'Slow first token ({sec}s)',
+    ttftStalledAria: 'Stalled waiting for first token ({sec}s)',
+    lblFailureStatus: 'Last Request Error',
+    failureRateLimitBadge: '429 Limit',
+    failureQuotaBadge: 'Quota Out',
+    failureTimeoutBadge: 'Timeout',
+    failureNetworkBadge: 'Disconnected',
+    failureAuthBadge: 'Auth Check',
+    failureServerBadge: 'Server 5xx',
+    failureUnknownBadge: 'Error',
+    lblQuotaFiveHour: '5h Quota Reset',
+    lblQuotaWeekly: '7d Quota Reset',
+    lblWeeklyPace: '7d Steady Pace',
+    paceExpectedLabel: 'Expected {expected}% · Actual {actual}%',
+    paceAhead: 'Ahead {delta}',
+    paceBehind: 'Under {delta}',
+    paceOnPace: 'On pace',
+    resetOverdue: 'Reset',
+    resetTomorrowPrefix: 'Tmrw ',
+  },
+};
+
 export function normalizeHudLocale(input) {
   if (typeof input !== 'string') return HUD_FALLBACK_LOCALE;
   const cleaned = input.trim().replace(/_/g, '-');
@@ -232,9 +302,17 @@ export function hudText(locale, key, params) {
   const resolved = normalizeHudLocale(locale);
   const pack = HUD_I18N[resolved] || HUD_I18N.en || HUD_I18N[HUD_FALLBACK_LOCALE];
   const fallbackPack = HUD_I18N.en || HUD_I18N[HUD_FALLBACK_LOCALE];
+  const telPack =
+    HUD_TELEMETRY_I18N[resolved] ||
+    HUD_TELEMETRY_I18N.en ||
+    HUD_TELEMETRY_I18N[HUD_FALLBACK_LOCALE];
+  const telFallback = HUD_TELEMETRY_I18N.en || HUD_TELEMETRY_I18N[HUD_FALLBACK_LOCALE];
   let template = pack[key];
   if (typeof template !== 'string') template = fallbackPack[key];
-  if (typeof template !== 'string') template = HUD_I18N[HUD_FALLBACK_LOCALE][key] || key;
+  if (typeof template !== 'string') template = HUD_I18N[HUD_FALLBACK_LOCALE][key];
+  if (typeof template !== 'string') template = telPack[key];
+  if (typeof template !== 'string') template = telFallback[key];
+  if (typeof template !== 'string') template = HUD_TELEMETRY_I18N[HUD_FALLBACK_LOCALE][key] || key;
   if (!params) return template;
   return template.replace(/\{([a-zA-Z0-9_]+)\}/g, (_match, name) =>
     params[name] !== undefined && params[name] !== null ? String(params[name]) : `{${name}}`
