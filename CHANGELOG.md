@@ -2,6 +2,17 @@
 
 All notable changes to **AntigravityBox** are documented in this file.
 
+## [0.4.1] - 2026-12-28
+
+### 修复与兼容性增强
+- **Windows 8.3 短路径规范化修复与回归测试**：在 `windows/paths.ts` 新增 `resolveCanonicalPath`（含缺失叶节点祖先回退）与 `pathsEqualCanonical`，修复当 `%TEMP%` / 用户目录含 Windows 8.3 短文件名（如 `C:\Users\RUNNER~1\...`）时与 `fs.realpath` 长路径混用导致的会话重解析点校验误报越界（`ipc-handoff-guards`、`ipc-work-summary-domain`、`session-rescue`）及 5 处配置/安装器回滚拒绝（`agy-statusline-installer`、`customizations`、`scene-presets`、`hooks-installer`、`rules-cross-sync`）；补充 8.3 短路径回归测试，并加固 `test/p2-1-doctor-ps-worker.test.mjs`（`realpathSync.native`）与 `test/hud-takeover.test.mjs`（Windows 临时目录清理重试）。
+
+### CI / 发布流水线升级
+- **GitHub Actions 升级至原生 Node 24 主版本**：将 `.github/workflows/ci.yml` 与 `.github/workflows/release.yml` 全面升级至 `actions/checkout@v7`、`actions/setup-node@v7`、`actions/upload-artifact@v7` 与 `softprops/action-gh-release@v3`，彻底消除 Node 20 运行时弃用告警。
+
+### 文档更新
+- **新版 `README.md` 全景指南与 Zero-PII 截图**：重写面向 v0.4.x 的完整功能矩阵与配置说明，并更新 7 张基于真实渲染界面与匿名演示数据的 Zero-PII 截图。
+
 ## [0.4.0] - 2026-12-27
 
 ### 架构底座（Wave 0）
