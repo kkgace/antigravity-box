@@ -2,6 +2,12 @@
 
 All notable changes to **AntigravityBox** are documented in this file.
 
+## [0.4.2] - 2026-12-28
+
+### 发布流水线修复
+- **修复 CI 环境下 `electron-builder` 隐式发布报错**：在 `tools/package-win.mjs` 中新增 `buildElectronBuilderArgs()` 并显式传递 `--publish never`，避免在 GitHub Actions（`CI=true`）下因检测到 `package.json` 的 `repository` 字段而触发隐式发布并在缺少 `GH_TOKEN` 时中止打包（由 `release.yml` 的 `softprops/action-gh-release@v3` 统一负责发布）。
+- **回归测试加固**：在 `test/windows-maintenance-tooling.test.mjs` 补充单测校验 `buildElectronBuilderArgs()` 明确传递 `--publish never` 与本地 `electronDist` 复用参数。
+
 ## [0.4.1] - 2026-12-28
 
 ### 修复与兼容性增强

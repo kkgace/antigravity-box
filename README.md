@@ -5,12 +5,12 @@
 </p>
 
 <p align="center">
-  <strong>Google Antigravity 的 Windows 本地伴侣工作台（v0.4.1）</strong><br />
+  <strong>Google Antigravity 的 Windows 本地伴侣工作台（v0.4.2）</strong><br />
   配额与跑道监控 · 对话 HUD 与 <code>agy</code> CLI 状态栏 · 多账号平滑切换 · 10 维上下文透视与 0-LLM 智能交接 · 插件治理与安全护栏 · 本地只读 MCP 生态
 </p>
 
 <p align="center">
-  <a href="https://github.com/kkgace/antigravity-box/releases"><img alt="version" src="https://img.shields.io/badge/version-v0.4.1-1a73e8"></a>
+  <a href="https://github.com/kkgace/antigravity-box/releases"><img alt="version" src="https://img.shields.io/badge/version-v0.4.2-1a73e8"></a>
   <a href="#安装与首次启动"><img alt="platform" src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078d4"></a>
   <img alt="electron" src="https://img.shields.io/badge/Electron-37-47848F">
   <img alt="deps" src="https://img.shields.io/badge/runtime%20npm%20deps-0-188038">
@@ -129,12 +129,12 @@
 - **从源码构建**：需要 Node.js `>= 22.15.0`
 
 ### 方式一：下载安装包（推荐）
-1. 前往 [**Releases**](https://github.com/kkgace/antigravity-box/releases) 下载 `AntigravityBox-Setup-0.4.1-x64.exe` 及同名 `.sha256` 文件。
+1. 前往 [**Releases**](https://github.com/kkgace/antigravity-box/releases) 下载 `AntigravityBox-Setup-0.4.2-x64.exe` 及同名 `.sha256` 文件。
 2. （推荐）校验安装包完整性：
 
 ```powershell
-Get-FileHash .\AntigravityBox-Setup-0.4.1-x64.exe -Algorithm SHA256
-# 将输出哈希与 AntigravityBox-Setup-0.4.1-x64.exe.sha256 比对
+Get-FileHash .\AntigravityBox-Setup-0.4.2-x64.exe -Algorithm SHA256
+# 将输出哈希与 AntigravityBox-Setup-0.4.2-x64.exe.sha256 比对
 ```
 
 3. 运行安装程序（安装至当前用户目录，支持自定义安装路径，无需管理员权限）。
