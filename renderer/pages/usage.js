@@ -13,7 +13,7 @@ import {
 import { t } from '../i18n.js';
 
 const diagView = {
-  mode: 'sessions',       // 'sessions' | 'requests'
+  mode: 'sessions',       // 'sessions' | 'requests' | 'projects'
   tagFilter: 'all',       // 'all' | 'any_culprit' | 'cache_bust' | 'high_watermark' | 'extra_high_effort'
   sortBy: 'cost',         // 'cost' | 'uncached_input' | 'share' | 'cache_bust' | 'peak_context' | 'recent'
   query: '',
@@ -27,7 +27,22 @@ const diagView = {
   reqLoading: false,
   reqError: '',
   cacheKey: '',
+  projPeriod: 'week',     // 'week' | 'month' | 'all'
+  projMergeWorktrees: true,
+  projSortBy: 'cost',     // 'cost' | 'share' | 'cache_hit_rate' | 'turns' | 'tokens' | 'recent'
+  projLoading: false,
+  projError: '',
+  projReport: null,
+  projCacheKey: '',
+  projNotice: '',
 };
+
+export function setUsageDiagMode(mode) {
+  if (mode === 'sessions' || mode === 'requests' || mode === 'projects') {
+    diagView.mode = mode;
+    diagView.projCacheKey = '';
+  }
+}
 
 function fmtDateIso(d) {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
@@ -230,13 +245,14 @@ export async function renderUsagePage({
         <div class="seg-toggle">
           <button data-diag-mode="sessions" class="${diagView.mode === 'sessions' ? 'active' : ''}">${t('按会话')}</button>
           <button data-diag-mode="requests" class="${diagView.mode === 'requests' ? 'active' : ''}">${t('按请求')}</button>
+          <button data-diag-mode="projects" class="${diagView.mode === 'projects' ? 'active' : ''}">${t('按项目 / 环境')}</button>
         </div>
       </div>
       <div id="usage-diag-overview"></div>
       <div class="diag-toolbar">
         <div class="diag-filter-chips" id="usage-diag-tags"></div>
         <div class="diag-controls">
-          <input type="text" id="usage-diag-query" placeholder="${escapeHtml(diagView.mode === 'sessions' ? t('按会话 ID / 模型搜索…') : t('按模型名搜索…'))}" value="${escapeHtml(diagView.query)}" style="width:210px" />
+          <input type="text" id="usage-diag-query" placeholder="${escapeHtml(diagView.mode === 'sessions' ? t('按会话 ID / 模型搜索…') : t('按模型名搜索…'))}" value="${escapeHtml(diagView.query)}" style="width:210px;${diagView.mode === 'projects' ? 'display:none;' : ''}" />
           ${diagView.mode === 'sessions' ? `
           <select id="usage-diag-sort" aria-label="${t('排序方式')}">
             <option value="cost" ${diagView.sortBy === 'cost' ? 'selected' : ''}>${t('按成本排序')}</option>
@@ -246,7 +262,21 @@ export async function renderUsagePage({
             <option value="peak_context" ${diagView.sortBy === 'peak_context' ? 'selected' : ''}>${t('按峰值上下文排序')}</option>
             <option value="recent" ${diagView.sortBy === 'recent' ? 'selected' : ''}>${t('按最近活动')}</option>
           </select>` : ''}
-          <button class="btn small" id="usage-diag-search">${t('搜索')}</button>
+          ${diagView.mode === 'projects' ? `
+          <label class="proj-toggle-label" title="${escapeHtml(t('自动将同一 Git 主仓库下的多个 worktree 合并归类为同一项目'))}">
+            <input type="checkbox" id="usage-proj-merge-wt" ${diagView.projMergeWorktrees ? 'checked' : ''} />
+            <span>${t('合并 Git Worktree')}</span>
+          </label>
+          <select id="usage-proj-sort" aria-label="${t('排序方式')}">
+            <option value="cost" ${diagView.projSortBy === 'cost' ? 'selected' : ''}>${t('按成本排序')}</option>
+            <option value="share" ${diagView.projSortBy === 'share' ? 'selected' : ''}>${t('按周期占比排序')}</option>
+            <option value="cache_hit_rate" ${diagView.projSortBy === 'cache_hit_rate' ? 'selected' : ''}>${t('按缓存命中率排序')}</option>
+            <option value="turns" ${diagView.projSortBy === 'turns' ? 'selected' : ''}>${t('按轮次排序')}</option>
+            <option value="recent" ${diagView.projSortBy === 'recent' ? 'selected' : ''}>${t('按最近活动')}</option>
+          </select>
+          <button class="btn small" id="usage-proj-export-csv">${t('导出 CSV')}</button>
+          <button class="btn small" id="usage-proj-export-md">${t('导出 Markdown')}</button>` : ''}
+          <button class="btn small" id="usage-diag-search" style="${diagView.mode === 'projects' ? 'display:none;' : ''}">${t('搜索')}</button>
           <button class="btn small" id="usage-diag-reload">${t('重新加载')}</button>
         </div>
       </div>
@@ -338,6 +368,75 @@ export async function renderUsagePage({
     el('diag-drill-close').onclick = () => closeDrillModal();
   }
 
+  function runwayStatusLabel(status) {
+    if (status === 'safe') return t('续航安全');
+    if (status === 'tight') return t('续航偏紧');
+    if (status === 'critical') return t('触顶高危');
+    return t('数据不足');
+  }
+
+  function renderRunwayCardHtml(runway, thresholds) {
+    if (!runway) return '';
+    const status = runway.status || 'insufficient_data';
+    const remText = runway.currentWeeklyRemainingPct !== null && runway.currentWeeklyRemainingPct !== undefined
+      ? `${escapeHtml(String(runway.currentWeeklyRemainingPct))}%`
+      : '—';
+    const burnParts = [];
+    if (runway.dailyBurnPct !== null && runway.dailyBurnPct !== undefined) {
+      burnParts.push(`${escapeHtml(String(runway.dailyBurnPct))}%/${t('天')}`);
+    }
+    if (runway.dailyBurnUsd !== null && runway.dailyBurnUsd !== undefined) {
+      burnParts.push(`${fmtUsd(runway.dailyBurnUsd)}/${t('天')}`);
+    }
+    const burnText = burnParts.length ? burnParts.join(' · ') : '—';
+    let etaLabel = t('距重置余量');
+    let etaValue = '—';
+    if (runway.hoursBeforeReset !== null && runway.hoursBeforeReset !== undefined && runway.hoursBeforeReset > 0) {
+      etaLabel = t('预计提前触顶');
+      const exhaustAt = runway.projectedExhaustAt ? fmtTime(runway.projectedExhaustAt) : '';
+      etaValue = `${t('早于重置')} ${escapeHtml(String(runway.hoursBeforeReset))}h${exhaustAt ? ` (${escapeHtml(exhaustAt)})` : ''}`;
+    } else if (runway.projectedRemainingAtResetPct !== null && runway.projectedRemainingAtResetPct !== undefined) {
+      etaLabel = t('预计重置前余量');
+      etaValue = `${escapeHtml(String(runway.projectedRemainingAtResetPct))}%`;
+    }
+    const resetText = runway.weeklyResetTime ? escapeHtml(fmtTime(Math.floor(Date.parse(runway.weeklyResetTime) / 1000))) : '—';
+    const recText = langIsEn() ? (runway.recommendationTextEn || '') : (runway.recommendationText || '');
+    const shareVal = Number(thresholds?.projectWeeklyShareAlertPct ?? state.config?.projectWeeklyShareAlertPct ?? 0) || 0;
+    const usdVal = Number(thresholds?.projectWeeklyUsdAlert ?? state.config?.projectWeeklyUsdAlert ?? 0) || 0;
+
+    return `
+      <div class="runway-card status-${escapeHtml(status)}">
+        <div class="runway-head">
+          <div class="runway-title-wrap">
+            <strong>${t('周配额续航规划器')}</strong>
+            <span class="runway-badge ${escapeHtml(status)}">${escapeHtml(runwayStatusLabel(status))}</span>
+            ${isPrivacyMasked() ? `<span class="badge">${t('隐私脱敏已生效')}</span>` : ''}
+          </div>
+          <div class="runway-reset">${t('下次周重置')}：${resetText}</div>
+        </div>
+        <div class="runway-metrics">
+          <div class="runway-metric"><span class="label">${t('当前周配额余量')}</span><span class="val">${remText}</span></div>
+          <div class="runway-metric"><span class="label">${t('平滑日均速率')}</span><span class="val">${burnText}</span></div>
+          <div class="runway-metric"><span class="label">${escapeHtml(etaLabel)}</span><span class="val">${etaValue}</span></div>
+        </div>
+        ${recText ? `<div class="runway-rec">${escapeHtml(recText)}</div>` : ''}
+      </div>
+      <div class="proj-alert-bar">
+        <span class="proj-alert-title">${t('单项目周预警阈值')}</span>
+        <label class="proj-alert-field">
+          <span>${t('占比 ≥ (%)')}</span>
+          <input type="number" id="usage-proj-share-alert" min="0" max="100" step="5" value="${escapeHtml(String(shareVal))}" placeholder="0" />
+        </label>
+        <label class="proj-alert-field">
+          <span>${t('费用 ≥ ($)')}</span>
+          <input type="number" id="usage-proj-usd-alert" min="0" max="100000" step="1" value="${escapeHtml(String(usdVal))}" placeholder="0" />
+        </label>
+        <button class="btn small" id="usage-proj-save-alerts">${t('保存预警')}</button>
+        <span class="sub-hint">${t('设为 0 表示关闭；触发后每周同项目仅提醒一次')}</span>
+        ${diagView.projNotice ? `<span class="proj-notice">${escapeHtml(diagView.projNotice)}</span>` : ''}
+      </div>`;
+  }
+
   function renderDiagnosticsOverviewAndTags() {
     const ovBox = el('usage-diag-overview');
     const tagsBox = el('usage-diag-tags');
@@ -352,11 +451,58 @@ export async function renderUsagePage({
             <div class="diag-kpi"><span class="label">${t('累计压缩次数')}</span><span class="val">${escapeHtml(String(ov.total_compactions))}</span></div>
             <div class="diag-kpi"><span class="label">${t('正常过期(已排除)')}</span><span class="val">${escapeHtml(String(ov.total_normal_expiries))}</span></div>
           </div>`;
+      } else if (diagView.mode === 'projects' && diagView.projReport) {
+        ovBox.innerHTML = renderRunwayCardHtml(diagView.projReport.runway, diagView.projReport.thresholds);
+        const saveBtn = el('usage-proj-save-alerts');
+        if (saveBtn) {
+          saveBtn.onclick = async () => {
+            const shareInput = el('usage-proj-share-alert');
+            const usdInput = el('usage-proj-usd-alert');
+            const sharePct = Math.max(0, Math.min(100, Math.round(Number(shareInput?.value ?? 0) || 0)));
+            const usdAlert = Math.max(0, Math.round((Number(usdInput?.value ?? 0) || 0) * 100) / 100);
+            try {
+              await invoke('config_set', {
+                patch: {
+                  projectWeeklyShareAlertPct: sharePct,
+                  projectWeeklyUsdAlert: usdAlert,
+                },
+              });
+              if (state.config) {
+                state.config.projectWeeklyShareAlertPct = sharePct;
+                state.config.projectWeeklyUsdAlert = usdAlert;
+              }
+              diagView.projNotice = t('单项目周预警阈值已保存');
+              diagView.projCacheKey = '';
+              await loadProjectAttribution(true);
+            } catch (error) {
+              diagView.projNotice = error.message;
+              renderDiagnosticsBody();
+            }
+          };
+        }
       } else {
         ovBox.innerHTML = '';
       }
     }
     if (tagsBox) {
+      if (diagView.mode === 'projects') {
+        const periods = [
+          ['week', t('近 7 天')],
+          ['month', t('近 30 天')],
+          ['all', t('全部')],
+        ];
+        tagsBox.innerHTML = periods.map(([key, label]) =>
+          `<button type="button" class="diag-chip ${diagView.projPeriod === key ? 'active' : ''}" data-proj-period="${key}">${escapeHtml(label)}</button>`
+        ).join('');
+        for (const btn of tagsBox.querySelectorAll('[data-proj-period]')) {
+          btn.onclick = async () => {
+            diagView.projPeriod = btn.dataset.projPeriod;
+            diagView.projNotice = '';
+            await loadProjectAttribution(true);
+          };
+        }
+        return;
+      }
       if (diagView.mode !== 'sessions') {
         tagsBox.innerHTML = '';
         return;
@@ -391,6 +537,99 @@ export async function renderUsagePage({
     renderDiagnosticsOverviewAndTags();
     const body = el('usage-diag-body');
     if (!body) return;
+
+    if (diagView.mode === 'projects') {
+      if (diagView.projError) {
+        body.innerHTML = `<div class="error-box">${escapeHtml(diagView.projError)}</div>`;
+        return;
+      }
+      if (diagView.projLoading) {
+        body.innerHTML = `<div class="loading">…</div>`;
+        return;
+      }
+      const rep = diagView.projReport;
+      const projects = rep?.projects ?? [];
+      const hosts = rep?.hosts ?? [];
+      if (!projects.length) {
+        body.innerHTML = `<div class="empty">${t('当前周期暂无项目或环境用量记录')}</div>`;
+        return;
+      }
+      body.innerHTML = `
+        <div class="proj-section-head">
+          <strong>${t('项目成本归因')}</strong>
+          <span class="sub-hint">${escapeHtml(String(rep.totals.project_count))} ${t('个项目')} · ${escapeHtml(String(rep.totals.turns))} ${t('轮')} · ${fmtUsd(rep.totals.estimated_usd)}</span>
+        </div>
+        <table><thead><tr>
+          <th>${t('项目 / 工作区')}</th>
+          <th>${t('宿主')}</th>
+          <th>${t('轮次')}</th>
+          <th>${t('输入 / 缓存读取 / 输出')}</th>
+          <th>${t('缓存命中率')}</th>
+          <th>${t('估算费用 / 占比')}</th>
+        </tr></thead><tbody>
+          ${projects.map((proj) => {
+            const nameText = proj.is_unassigned ? t('未归属 / CLI') : proj.project_name;
+            const hostText = proj.environment_kind === 'local' && proj.host_label === 'local' ? t('本机') : proj.host_label;
+            const sharePct = Math.max(0, Math.min(100, Number(proj.cost_share_pct ?? 0)));
+            const wtBadge = proj.worktree_count > 1
+              ? ` <span class="wt-pill" title="${escapeHtml(proj.worktrees.map(w => `${w.label} (${w.turns})`).join(', '))}">${escapeHtml(String(proj.worktree_count))} worktrees</span>`
+              : '';
+            const alertBadges = [
+              proj.exceeds_share_alert ? `<span class="badge free">${t('超占比阈值')}</span>` : '',
+              proj.exceeds_usd_alert ? `<span class="badge free">${t('超费用预算')}</span>` : '',
+            ].filter(Boolean).join(' ');
+            const subPath = !proj.is_unassigned && proj.project_path && proj.project_path !== nameText
+              ? `<div class="sub-hint mono">${escapeHtml(proj.project_path)}</div>`
+              : '';
+            return `<tr>
+              <td>
+                <div><strong>${escapeHtml(nameText)}</strong>${wtBadge} ${alertBadges}</div>
+                ${subPath}
+              </td>
+              <td><span class="badge ${proj.environment_kind === 'ssh' ? 'pro' : ''}">${escapeHtml(hostText)}</span></td>
+              <td>${escapeHtml(String(proj.turns))}</td>
+              <td class="mono">${fmtTokens(proj.input_tokens)} / ${fmtTokens(proj.cached_tokens)} / ${fmtTokens(proj.output_tokens)}</td>
+              <td>${escapeHtml(String(proj.cache_hit_rate_pct ?? 0))}%</td>
+              <td>
+                <div>${fmtUsd(proj.estimated_usd)}</div>
+                <div class="share-cell"><div class="bar tiny"><div style="width:${Math.max(2, Math.round(sharePct))}%"></div></div><span>${escapeHtml(String(proj.cost_share_pct ?? 0))}%</span></div>
+              </td>
+            </tr>`;
+          }).join('')}
+        </tbody></table>
+        ${hosts.length ? `
+        <div class="proj-section-head" style="margin-top:14px;">
+          <strong>${t('宿主 / 环境归因')}</strong>
+          <span class="sub-hint">${escapeHtml(String(hosts.length))} ${t('个宿主')}</span>
+        </div>
+        <table><thead><tr>
+          <th>${t('宿主')}</th>
+          <th>${t('环境类型')}</th>
+          <th>${t('项目数')}</th>
+          <th>${t('轮次')}</th>
+          <th>${t('总 Token')}</th>
+          <th>${t('缓存命中率')}</th>
+          <th>${t('估算费用 / 占比')}</th>
+        </tr></thead><tbody>
+          ${hosts.map((h) => {
+            const hostText = h.environment_kind === 'local' && h.host_label === 'local' ? t('本机') : h.host_label;
+            const sharePct = Math.max(0, Math.min(100, Number(h.cost_share_pct ?? 0)));
+            return `<tr>
+              <td><strong>${escapeHtml(hostText)}</strong></td>
+              <td><span class="badge ${h.environment_kind === 'ssh' ? 'pro' : ''}">${h.environment_kind === 'ssh' ? 'SSH' : t('本机')}</span></td>
+              <td>${escapeHtml(String(h.project_count))}</td>
+              <td>${escapeHtml(String(h.turns))}</td>
+              <td>${fmtTokens(h.total_tokens)}</td>
+              <td>${escapeHtml(String(h.cache_hit_rate_pct ?? 0))}%</td>
+              <td>
+                <div>${fmtUsd(h.estimated_usd)}</div>
+                <div class="share-cell"><div class="bar tiny"><div style="width:${Math.max(2, Math.round(sharePct))}%"></div></div><span>${escapeHtml(String(h.cost_share_pct ?? 0))}%</span></div>
+              </td>
+            </tr>`;
+          }).join('')}
+        </tbody></table>` : ''}`;
+      return;
+    }
 
     if (diagView.mode === 'requests') {
       if (diagView.reqError) {
@@ -588,9 +827,74 @@ export async function renderUsagePage({
     renderDiagnosticsBody();
   }
 
+  async function loadProjectAttribution(forceFetch = false) {
+    const reqParams = usageRequestParams();
+    const key = JSON.stringify({
+      period: diagView.projPeriod,
+      mergeWorktrees: diagView.projMergeWorktrees,
+      sortBy: diagView.projSortBy,
+      accountId: reqParams.accountId,
+      environmentId: reqParams.environmentId,
+      privacyMasked: isPrivacyMasked(),
+    });
+    if (!forceFetch && diagView.projReport && diagView.projCacheKey === key) {
+      renderDiagnosticsBody();
+      return;
+    }
+    diagView.projLoading = true;
+    diagView.projError = '';
+    renderDiagnosticsBody();
+    try {
+      const res = await invoke('usage_project_attribution', {
+        period: diagView.projPeriod,
+        mergeWorktrees: diagView.projMergeWorktrees,
+        sortBy: diagView.projSortBy,
+        accountId: reqParams.accountId,
+        environmentId: reqParams.environmentId,
+        force: forceFetch,
+        privacyMasked: isPrivacyMasked(),
+      });
+      diagView.projReport = res.report ?? res;
+      diagView.projCacheKey = key;
+    } catch (error) {
+      diagView.projError = error.message;
+      diagView.projReport = null;
+    }
+    diagView.projLoading = false;
+    renderDiagnosticsBody();
+  }
+
+  async function exportProjectReport(format) {
+    const reqParams = usageRequestParams();
+    try {
+      const res = await invoke('usage_export_project_report', {
+        format,
+        period: diagView.projPeriod,
+        mergeWorktrees: diagView.projMergeWorktrees,
+        sortBy: diagView.projSortBy,
+        accountId: reqParams.accountId,
+        environmentId: reqParams.environmentId,
+        locale: langIsEn() ? 'en' : 'zh-Hans',
+        privacyMasked: isPrivacyMasked(),
+        mode: 'save',
+      });
+      if (res?.saved) {
+        diagView.projNotice = format === 'markdown' ? t('已导出项目成本 Markdown 报表') : t('已导出项目成本 CSV 报表');
+      } else if (res?.canceled) {
+        diagView.projNotice = '';
+      }
+      renderDiagnosticsOverviewAndTags();
+    } catch (error) {
+      diagView.projNotice = error.message;
+      renderDiagnosticsOverviewAndTags();
+    }
+  }
+
   async function refreshCurrentDiagView(forceFetch = false) {
     if (diagView.mode === 'sessions') {
       await loadSessionsDiagnostics(forceFetch);
+    } else if (diagView.mode === 'projects') {
+      await loadProjectAttribution(forceFetch);
     } else {
       await loadInlineRequests();
     }
@@ -706,6 +1010,25 @@ export async function renderUsagePage({
       await loadSessionsDiagnostics(true);
     };
   }
+  const projMergeEl = el('usage-proj-merge-wt');
+  if (projMergeEl) {
+    projMergeEl.onchange = async () => {
+      diagView.projMergeWorktrees = projMergeEl.checked;
+      diagView.projNotice = '';
+      await loadProjectAttribution(true);
+    };
+  }
+  const projSortEl = el('usage-proj-sort');
+  if (projSortEl) {
+    projSortEl.onchange = async () => {
+      diagView.projSortBy = projSortEl.value;
+      await loadProjectAttribution(true);
+    };
+  }
+  const projExportCsvBtn = el('usage-proj-export-csv');
+  if (projExportCsvBtn) projExportCsvBtn.onclick = () => exportProjectReport('csv');
+  const projExportMdBtn = el('usage-proj-export-md');
+  if (projExportMdBtn) projExportMdBtn.onclick = () => exportProjectReport('markdown');
   el('usage-diag-search').onclick = async () => {
     diagView.query = el('usage-diag-query').value.trim();
     diagView.reqOffset = 0;
@@ -716,6 +1039,7 @@ export async function renderUsagePage({
   });
   el('usage-diag-reload').onclick = async () => {
     diagView.cacheKey = '';
+    diagView.projCacheKey = '';
     await refreshCurrentDiagView(true);
   };
   el('usage-detail').onclick = () => openDetailModal();

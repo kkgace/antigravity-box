@@ -39,10 +39,17 @@ import {
   normalizeSubscriptionTier,
   projectAccountForIpcNormalized,
   projectInsightsReport,
+  projectProjectAttributionReport,
   projectQuotaContract,
   projectUsagePeriodSummary,
   projectUsageSessionDiagnostics,
 } from '../core/ipc-projections.js';
+import {
+  buildProjectAttributionReport,
+  formatProjectAttributionCsv,
+  formatProjectAttributionMarkdown,
+  type ProjectAttributionReport,
+} from '../core/project-attribution.js';
 import {
   DEFAULT_SUBSCRIPTION_MONTHLY_USD,
   InsightsReportCache,
@@ -771,6 +778,186 @@ export class Backend {
     return projectUsageSessionDiagnostics(report);
   }
 
+  /** P2-3: 按项目 / 工作区 / SSH 宿主的成本归因与周配额续航规划器（严格联动隐私脱敏模式）。 */
+  async usageProjectAttribution(options: {
+    period?: unknown;
+    mergeWorktrees?: boolean;
+    sortBy?: unknown;
+    accountId?: string;
+    environmentId?: string;
+    force?: boolean;
+    privacyMasked?: boolean;
+    projectWeeklyShareAlertPct?: number;
+    projectWeeklyUsdAlert?: number;
+    nowSec?: number;
+  } = {}): Promise<{ report: ProjectAttributionReport }> {
+    await this.ensurePreferencesReady();
+    const configured = await this.configStore.readRuntimePreferences().catch(() => ({} as {
+      privacyMaskEnabled?: boolean;
+      projectWeeklyShareAlertPct?: number;
+      projectWeeklyUsdAlert?: number;
+    }));
+    const effectivePrivacyMasked = configured.privacyMaskEnabled === true || options.privacyMasked === true;
+    const shareAlertPct = typeof options.projectWeeklyShareAlertPct === 'number' && Number.isFinite(options.projectWeeklyShareAlertPct)
+      ? Math.max(0, Math.min(100, Math.round(options.projectWeeklyShareAlertPct)))
+      : (typeof configured.projectWeeklyShareAlertPct === 'number' && Number.isFinite(configured.projectWeeklyShareAlertPct)
+          ? Math.max(0, Math.min(100, Math.round(configured.projectWeeklyShareAlertPct)))
+          : 0);
+    const usdAlert = typeof options.projectWeeklyUsdAlert === 'number' && Number.isFinite(options.projectWeeklyUsdAlert)
+      ? Math.max(0, Math.round(options.projectWeeklyUsdAlert * 100) / 100)
+      : (typeof configured.projectWeeklyUsdAlert === 'number' && Number.isFinite(configured.projectWeeklyUsdAlert)
+          ? Math.max(0, Math.round(configured.projectWeeklyUsdAlert * 100) / 100)
+          : 0);
+
+    if (options.force === true) {
+      await this.syncAccountContextToUsage({ forceProbe: false }).catch(() => {});
+      await this.usageManager.getUsageSummary(true, options.accountId, options.environmentId).catch(() => null);
+    }
+
+    const nowMs = typeof options.nowSec === 'number' && Number.isFinite(options.nowSec) && options.nowSec > 0
+      ? Math.floor(options.nowSec) * 1000
+      : Date.now();
+    const nowSec = Math.floor(nowMs / 1000);
+
+    const [events, prices, listData, quotaHist] = await Promise.all([
+      this.usageManager.loadLedgerEvents(),
+      this.usageManager.getBillingPricingTable(),
+      this.accountList({ forceLive: false }).catch(() => ({ accounts: [] as Array<Record<string, unknown>>, activeId: null as string | null })),
+      readQuotaHistory(this.stateDir, 168).catch(() => ({ points: [], emails: [], burnRates: {} })),
+    ]);
+
+    const accounts = Array.isArray(listData?.accounts) ? (listData.accounts as Array<Record<string, unknown>>) : [];
+    const targetId = options.accountId && options.accountId !== 'all' && options.accountId !== 'unattributed'
+      ? options.accountId
+      : (listData?.activeId ?? (accounts[0]?.id as string | undefined) ?? null);
+    const targetAcc = accounts.find((a) => a.id === targetId) ?? null;
+    const activeAccountEmail = typeof targetAcc?.email === 'string' ? targetAcc.email : null;
+
+    let currentWeeklyRemainingPct: number | null = null;
+    let weeklyResetTime: string | null = null;
+    let impliedFullWeeklyUsd: number | null = null;
+
+    if (targetAcc) {
+      const contract = (targetAcc.quota_contract ?? targetAcc) as QuotaContractProjection | null;
+      const cycleOptions = buildQuotaCycleOptions(contract, targetId, 'zh-Hans', nowMs, { separateFamilies: false });
+      const weeklyCycles = cycleOptions.filter((c) => c.window === 'weekly' && c.remainingPct !== null);
+      // 优先选择最紧张（剩余百分比最低）的周配额桶作为续航规划基准
+      weeklyCycles.sort((a, b) => (a.remainingPct ?? 100) - (b.remainingPct ?? 100));
+      const primaryWeekly = weeklyCycles[0] ?? cycleOptions.find((c) => c.window === 'weekly') ?? null;
+      if (primaryWeekly) {
+        currentWeeklyRemainingPct = primaryWeekly.remainingPct;
+        weeklyResetTime = primaryWeekly.resetTimeIso;
+        if (primaryWeekly.isAvailable && primaryWeekly.startSec && primaryWeekly.endExclusiveSec && primaryWeekly.endExclusiveSec > primaryWeekly.startSec) {
+          try {
+            const customRange = parseCustomTimeRange({
+              startSec: primaryWeekly.startSec,
+              endExclusiveSec: primaryWeekly.endExclusiveSec,
+              cycleWindow: primaryWeekly.window,
+              cycleFamily: primaryWeekly.familyKey,
+              cycleResetTime: primaryWeekly.resetTimeIso ?? undefined,
+            });
+            const summary = await this.usageManager.getUsageSummary(
+              false,
+              targetId ?? undefined,
+              options.environmentId,
+              customRange,
+            );
+            const projected = projectUsagePeriodSummary(summary, 'custom') as {
+              models?: EquivalenceModelInput[];
+              by_model?: EquivalenceModelInput[];
+            };
+            const models = (projected.models ?? projected.by_model ?? []) as EquivalenceModelInput[];
+            const est = evaluateQuotaPoolEquivalence(primaryWeekly, models, Boolean(summary.has_error));
+            if (typeof est.impliedFullUsd === 'number' && Number.isFinite(est.impliedFullUsd) && est.impliedFullUsd > 0) {
+              impliedFullWeeklyUsd = est.impliedFullUsd;
+            }
+          } catch {
+            // 等效估算不可用时平滑退回 quota-history 或周期速率
+          }
+        }
+      }
+      // 兜底：从 quotaGroups 提取周窗口
+      if (currentWeeklyRemainingPct === null && Array.isArray(targetAcc.quotaGroups)) {
+        for (const g of targetAcc.quotaGroups as Array<{ windows?: Array<{ period?: string; remaining?: number; resetTime?: string | null }> }>) {
+          const w = g.windows?.find((win) => win.period === 'weekly' && typeof win.remaining === 'number' && Number.isFinite(win.remaining));
+          if (w && typeof w.remaining === 'number') {
+            const pct = Math.round(w.remaining * 1000) / 10;
+            if (currentWeeklyRemainingPct === null || pct < currentWeeklyRemainingPct) {
+              currentWeeklyRemainingPct = pct;
+              weeklyResetTime = typeof w.resetTime === 'string' && w.resetTime.trim() ? w.resetTime.trim() : weeklyResetTime;
+            }
+          }
+        }
+      }
+    }
+
+    const report = buildProjectAttributionReport(events, {
+      period: options.period,
+      mergeWorktrees: options.mergeWorktrees !== false,
+      sortBy: options.sortBy,
+      accountId: options.accountId,
+      environmentId: options.environmentId,
+      knownAccounts: accounts.map((a) => ({ id: String(a.id ?? ''), email: typeof a.email === 'string' ? a.email : null })),
+      prices,
+      quotaHistoryPoints: quotaHist.points,
+      activeAccountEmail,
+      currentWeeklyRemainingPct,
+      weeklyResetTime,
+      impliedFullWeeklyUsd,
+      projectWeeklyShareAlertPct: shareAlertPct,
+      projectWeeklyUsdAlert: usdAlert,
+      privacyMasked: effectivePrivacyMasked,
+      nowSec,
+    });
+    return {
+      report: projectProjectAttributionReport(report, { privacyMasked: effectivePrivacyMasked }),
+    };
+  }
+
+  /** P2-3: 生成项目 / 环境成本归因 CSV 或 Markdown 导出内容（严格遵循隐私脱敏开关）。 */
+  async exportProjectAttributionReport(options: {
+    format?: unknown;
+    period?: unknown;
+    mergeWorktrees?: boolean;
+    sortBy?: unknown;
+    accountId?: string;
+    environmentId?: string;
+    locale?: string;
+    privacyMasked?: boolean;
+  } = {}): Promise<{
+    format: 'csv' | 'markdown';
+    content: string;
+    suggestedFileName: string;
+    projectCount: number;
+    hostCount: number;
+    privacyMasked: boolean;
+  }> {
+    const format: 'csv' | 'markdown' = options.format === 'markdown' || options.format === 'md' ? 'markdown' : 'csv';
+    const { report } = await this.usageProjectAttribution({
+      period: options.period,
+      mergeWorktrees: options.mergeWorktrees !== false,
+      sortBy: options.sortBy,
+      accountId: options.accountId,
+      environmentId: options.environmentId,
+      privacyMasked: options.privacyMasked,
+    });
+    const locale = options.locale === 'en' ? 'en' : 'zh-Hans';
+    const content = format === 'markdown'
+      ? formatProjectAttributionMarkdown(report, { locale, privacyMasked: report.privacyMasked })
+      : formatProjectAttributionCsv(report, { locale, privacyMasked: report.privacyMasked });
+    const dateStamp = new Date().toISOString().slice(0, 10);
+    const ext = format === 'markdown' ? 'md' : 'csv';
+    const suggestedFileName = `antigravity-project-cost-${report.period}-${dateStamp}.${ext}`;
+    return {
+      format,
+      content,
+      suggestedFileName,
+      projectCount: report.projects.length,
+      hostCount: report.hosts.length,
+      privacyMasked: report.privacyMasked,
+    };
+  }
+
   /** P1-3: 个人使用洞察聚合（四大 Bento 维度 + Zero-PII 投影 + 账本指纹内存缓存）。 */
   async insightsReport(options: {
     period?: unknown;
@@ -1108,6 +1295,12 @@ export class Backend {
       dailyBudgetUsd: Number.isFinite(configured.dailyBudgetUsd) && Number(configured.dailyBudgetUsd) > 0
         ? Math.round(Number(configured.dailyBudgetUsd) * 100) / 100
         : 0,
+      projectWeeklyShareAlertPct: typeof configured.projectWeeklyShareAlertPct === 'number' && Number.isFinite(configured.projectWeeklyShareAlertPct) && configured.projectWeeklyShareAlertPct > 0
+        ? Math.max(1, Math.min(100, Math.round(configured.projectWeeklyShareAlertPct)))
+        : 0,
+      projectWeeklyUsdAlert: typeof configured.projectWeeklyUsdAlert === 'number' && Number.isFinite(configured.projectWeeklyUsdAlert) && configured.projectWeeklyUsdAlert > 0
+        ? Math.min(100_000, Math.round(configured.projectWeeklyUsdAlert * 100) / 100)
+        : 0,
       insightsSubscriptionMonthlyUsd: typeof configured.insightsSubscriptionMonthlyUsd === 'number' && Number.isFinite(configured.insightsSubscriptionMonthlyUsd)
         ? Math.max(0, Math.round(configured.insightsSubscriptionMonthlyUsd * 100) / 100)
         : DEFAULT_SUBSCRIPTION_MONTHLY_USD,
@@ -1157,6 +1350,8 @@ export class Backend {
     'notificationsEnabled',
     'quotaResetNotifyEnabled',
     'dailyBudgetUsd',
+    'projectWeeklyShareAlertPct',
+    'projectWeeklyUsdAlert',
     'hotkeyEnabled',
     'agentNotifyEnabled',
     'notifySilentWhenFocused',

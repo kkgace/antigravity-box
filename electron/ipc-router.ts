@@ -251,6 +251,79 @@ export function createRouter(backend: Backend, hud?: HudService, hooks: RouterHo
       });
       return { diagnostics };
     },
+    usage_project_attribution: async (p) => {
+      const { report } = await backend.usageProjectAttribution({
+        period: typeof p?.period === 'string' ? p.period : 'week',
+        mergeWorktrees: p?.mergeWorktrees !== false,
+        sortBy: typeof p?.sortBy === 'string' ? p.sortBy : 'cost',
+        accountId: typeof p?.accountId === 'string' && p.accountId ? p.accountId : undefined,
+        environmentId: typeof p?.environmentId === 'string' && p.environmentId ? p.environmentId : undefined,
+        force: p?.force === true,
+        privacyMasked: p?.privacyMasked === true,
+      });
+      return { report };
+    },
+    usage_export_project_report: async (p) => {
+      // 安全边界：严禁渲染层传任意文件路径，导出落盘严格走主进程原生 showSaveDialog。
+      if (
+        p &&
+        typeof p === 'object' &&
+        ('path' in p || 'filePath' in p || 'outputPath' in p || 'targetPath' in p || 'savePath' in p || 'dest' in p || 'destination' in p)
+      ) {
+        throw new Error('renderer cannot specify output path');
+      }
+      const result = await backend.exportProjectAttributionReport({
+        format: p?.format === 'markdown' || p?.format === 'md' ? 'markdown' : 'csv',
+        period: typeof p?.period === 'string' ? p.period : 'week',
+        mergeWorktrees: p?.mergeWorktrees !== false,
+        sortBy: typeof p?.sortBy === 'string' ? p.sortBy : 'cost',
+        accountId: typeof p?.accountId === 'string' && p.accountId ? p.accountId : undefined,
+        environmentId: typeof p?.environmentId === 'string' && p.environmentId ? p.environmentId : undefined,
+        locale: typeof p?.locale === 'string' ? p.locale : undefined,
+        privacyMasked: p?.privacyMasked === true,
+      });
+      const mode = p?.mode === 'clipboard' ? 'clipboard' : 'save';
+      if (mode === 'clipboard') {
+        clipboard.writeText(result.content);
+        return {
+          copied: true,
+          format: result.format,
+          suggestedFileName: result.suggestedFileName,
+          projectCount: result.projectCount,
+          hostCount: result.hostCount,
+          privacyMasked: result.privacyMasked,
+        };
+      }
+      const checked = sanitizeExportPayload(result.suggestedFileName, result.content);
+      if (!checked.ok) throw new Error(checked.error);
+      const target = hooks.getDialogTarget?.() ?? BrowserWindow.getFocusedWindow() ?? undefined;
+      const filters = result.format === 'markdown'
+        ? [{ name: 'Markdown', extensions: ['md'] }]
+        : [{ name: 'CSV', extensions: ['csv'] }];
+      const dlgOpts = { defaultPath: checked.fileName, filters };
+      const dlgRes = target ? await dialog.showSaveDialog(target, dlgOpts) : await dialog.showSaveDialog(dlgOpts);
+      if (dlgRes.canceled || !dlgRes.filePath) {
+        return {
+          saved: false,
+          canceled: true,
+          format: result.format,
+          suggestedFileName: checked.fileName,
+          projectCount: result.projectCount,
+          hostCount: result.hostCount,
+          privacyMasked: result.privacyMasked,
+        };
+      }
+      await writeFile(dlgRes.filePath, checked.content, 'utf8');
+      return {
+        saved: true,
+        canceled: false,
+        format: result.format,
+        suggestedFileName: checked.fileName,
+        projectCount: result.projectCount,
+        hostCount: result.hostCount,
+        privacyMasked: result.privacyMasked,
+      };
+    },
     insights_report: async (p) => {
       const report = await backend.insightsReport({
         period: typeof p?.period === 'string' ? p.period : 'month',

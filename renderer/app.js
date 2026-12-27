@@ -24,7 +24,7 @@ import { renderPromptsPage } from './pages/prompts.js';
 import { renderStoragePage } from './pages/storage.js';
 import { renderDoctorPage } from './pages/doctor.js';
 import { renderAboutPage } from './pages/about.js';
-import { renderUsagePage } from './pages/usage.js';
+import { renderUsagePage, setUsageDiagMode } from './pages/usage.js';
 import { renderInsightsPage } from './pages/insights.js';
 
 const state = {
@@ -299,7 +299,37 @@ async function renderOverview() {
   const tier = acct?.subscription_tier ?? state.status?.activeSubscriptionTier ?? '';
   const email = acct?.email ?? state.status?.activeAccountEmail ?? state.status?.liveAccountEmail;
   const hud = state.hudStatus ?? (await invoke('hud_status').catch(() => null));
-  const history = await invoke('quota_history', { hours: state.quotaHistoryRange }).catch(() => null);
+  const [history, projAttrRes] = await Promise.all([
+    invoke('quota_history', { hours: state.quotaHistoryRange }).catch(() => null),
+    invoke('usage_project_attribution', {
+      period: 'week',
+      mergeWorktrees: true,
+      privacyMasked: isPrivacyMasked(),
+    }).catch(() => null),
+  ]);
+  const runway = projAttrRes?.report?.runway ?? null;
+  const hasValidRunway = Boolean(runway && runway.status && runway.status !== 'insufficient_data');
+  const runwaySummaryHtml = (() => {
+    if (!hasValidRunway) return '';
+    const st = runway.status;
+    const stLabel = st === 'safe' ? t('续航安全') : st === 'tight' ? t('续航偏紧') : t('触顶高危');
+    const detail = runway.hoursBeforeReset !== null && runway.hoursBeforeReset > 0
+      ? `${t('预计早于重置')} ${escapeHtml(String(runway.hoursBeforeReset))}h ${t('触顶')}`
+      : (runway.projectedRemainingAtResetPct !== null && runway.projectedRemainingAtResetPct !== undefined
+          ? `${t('预计重置前余量')} ${escapeHtml(String(runway.projectedRemainingAtResetPct))}%`
+          : '');
+    const burnRate = runway.dailyBurnPct !== null && runway.dailyBurnPct !== undefined
+      ? `${t('日均')} ${escapeHtml(String(runway.dailyBurnPct))}%/${t('天')}${runway.dailyBurnUsd ? ` · ${fmtUsd(runway.dailyBurnUsd)}/${t('天')}` : ''}`
+      : '';
+    return `
+    <div class="ov-runway-strip status-${escapeHtml(st)}">
+      <div class="ov-runway-left">
+        <span class="runway-badge ${escapeHtml(st)}">${escapeHtml(stLabel)}</span>
+        <span>${t('周配额续航')}：${[detail, burnRate].filter(Boolean).join(' · ')}</span>
+      </div>
+      <button class="btn small" id="ov-open-project-runway">${t('查看项目归因')}</button>
+    </div>`;
+  })();
   const remoteSessions = state.hudStatus?.remoteSessions ?? state.status?.remoteSessions ?? state.accounts?.remoteSessions ?? [];
 
   const needsRelaunch = hud?.connectionState === 'debug_port_missing' || hud?.mode === 'debug-port-missing';
@@ -343,6 +373,7 @@ async function renderOverview() {
         <div>${renderQuotaRows(normalizeQuotaGroups(acct))}</div>
       </div>
     </div>
+    ${runwaySummaryHtml}
     <div class="grid cols-4">
       <div class="card metric"><div class="label">${t('今日 Token')}</div><div class="value">${fmtTokens(today?.totalTokens)}</div><div class="hint">${t('历史累计')} ${fmtTokens(all?.totalTokens)} · ${fmtTps(today?.avgOutputTps)}</div></div>
       <div class="card metric"><div class="label">${t('今日费用估算')}${partialPricing ? ` <span class="badge free">${t('部分计价')}</span>` : ''}</div><div class="value">${fmtUsd(today?.estimatedUsd)}</div><div class="hint">${t('历史累计')} ${fmtUsd(all?.estimatedUsd)}</div></div>
@@ -407,6 +438,14 @@ async function renderOverview() {
     await renderOverview();
   });
   el('ov-open-accounts').onclick = () => showPage('accounts');
+  const openRunwayBtn = el('ov-open-project-runway');
+  if (openRunwayBtn) {
+    openRunwayBtn.onclick = async () => {
+      setUsageDiagMode('projects');
+      showPage('usage');
+      await renderActive();
+    };
+  }
   for (const btn of root.querySelectorAll('[data-qh]')) {
     btn.onclick = async () => {
       state.quotaHistoryRange = Number(btn.dataset.qh);
@@ -2074,14 +2113,16 @@ async function boot() {
   el('privacy-toggle').onclick = async () => {
     const next = !isPrivacyMasked();
     setPrivacyMasked(next);
+    if (state.config) state.config.privacyMaskEnabled = next;
     renderPrivacyButton();
     renderConnBadge(state.hudStatus, state.accounts);
-    await renderActive();
     await invoke('privacy_mask_set', { enabled: next }).catch(() => {});
+    await renderActive();
   };
 
   window.agbox.onPrivacyMask?.(enabled => {
     setPrivacyMasked(enabled);
+    if (state.config) state.config.privacyMaskEnabled = enabled;
     renderPrivacyButton();
     renderConnBadge(state.hudStatus, state.accounts);
     void renderActive();

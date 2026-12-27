@@ -16,6 +16,7 @@ import {
   checkQuotaThresholdNotification,
   checkQuotaResetNotification,
   checkDailyBudgetNotification,
+  checkProjectWeeklyAlertNotification,
   dispatchAgentNotification,
   notifyUpdateAvailable,
   playGentleChimeWindows,
@@ -108,6 +109,8 @@ if (!gotLock) {
   let notifySilentWhenFocused = true;
   let quotaResetNotifyEnabled = true;
   let dailyBudgetUsd = 0;
+  let projectWeeklyShareAlertPct = 0;
+  let projectWeeklyUsdAlert = 0;
   let privacyMaskEnabled = false;
 
   const notifyDeps: NotifyDeps = {
@@ -505,6 +508,8 @@ if (!gotLock) {
     notifySilentWhenFocused = cfg.notifySilentWhenFocused !== false;
     quotaResetNotifyEnabled = cfg.quotaResetNotifyEnabled !== false;
     dailyBudgetUsd = Number(cfg.dailyBudgetUsd ?? 0) || 0;
+    projectWeeklyShareAlertPct = Number(cfg.projectWeeklyShareAlertPct ?? 0) || 0;
+    projectWeeklyUsdAlert = Number(cfg.projectWeeklyUsdAlert ?? 0) || 0;
     if (agentNotifier && backend) {
       void backend.getWebhookPlainUrl().then((plainWebhookUrl) => {
         agentNotifier?.updateConfig({
@@ -537,6 +542,13 @@ if (!gotLock) {
           }
           if (dailyBudgetUsd > 0) {
             void checkDailyBudgetNotification(backend!, notifyDeps, dailyBudgetUsd).catch(() => {});
+          }
+          if (projectWeeklyShareAlertPct > 0 || projectWeeklyUsdAlert > 0) {
+            void checkProjectWeeklyAlertNotification(backend!, notifyDeps, {
+              projectWeeklyShareAlertPct,
+              projectWeeklyUsdAlert,
+              privacyMasked: privacyMaskEnabled,
+            }).catch(() => {});
           }
         }
         void refreshTrayTooltip();

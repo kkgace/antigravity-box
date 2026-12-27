@@ -14,6 +14,7 @@ import type {
 } from './upstream/ls-protocol.js';
 import { extractThinkingEffort, type ThinkingEffortLevel } from './model-identity.js';
 import { resolveDatabaseModelFullName } from './usage-types.js';
+import { UNASSIGNED_WORKSPACE_KEY, normalizeWorkspaceKey } from './project-attribution.js';
 import {
   RemoteAccountObservationStore,
   buildRemoteEnvironmentId,
@@ -78,6 +79,8 @@ export interface RemoteGenerationEvent {
   environment_kind: 'ssh';
   environment_id: string;
   environment_label: string;
+  workspace_key?: string;
+  host_label?: string;
   trajectory_id: string;
   execution?: string;
 }
@@ -999,6 +1002,8 @@ export async function syncRemoteSessionUsage(
         environment_kind: 'ssh',
         environment_id: environmentId,
         environment_label: hostLabel,
+        workspace_key: normalizeWorkspaceKey(summary.workspacePath ?? summary.workspaceUri) ?? UNASSIGNED_WORKSPACE_KEY,
+        host_label: hostLabel,
         trajectory_id: trajectoryId || summary.cascadeId,
         ...(executionId ? { execution: executionId } : {}),
       });

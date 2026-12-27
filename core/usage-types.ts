@@ -262,6 +262,8 @@ export interface GenerationEvent {
   environment_kind?: 'local' | 'ssh';
   environment_id?: string;
   environment_label?: string;
+  workspace_key?: string;
+  host_label?: string;
   trajectory_id?: string;
   execution?: string;
   model: string;

@@ -16,6 +16,19 @@ export function toCsv(headers: string[], rows: Array<Array<unknown>>): string {
   return lines.join('\r\n') + '\r\n';
 }
 
+/**
+ * 强防护 Excel / Sheets CSV 公式注入：对以 `=`, `+`, `-`, `@`（或前导空白/制表符接公式字符）开头的文本单元格前置单引号 `'`,
+ * 避免即使用双引号包裹仍被电子表格软件当作公式执行；数值型字段原样保留。
+ */
+export function escapeCsvFormulaCell(value: unknown): string | number {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  const s = value === null || value === undefined ? '' : String(value);
+  if (/^[\t\r\n ]*[=+\-@]/.test(s)) {
+    return `'${s}`;
+  }
+  return s;
+}
+
 export interface UsageEventRow {
   timestamp_seconds?: number;
   model?: string;

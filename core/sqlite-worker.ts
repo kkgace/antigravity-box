@@ -1044,6 +1044,7 @@ export interface UsageWorkerScanResult {
   trajectoryType?: number;
   forkStepIndex?: number;
   forkParentCascadeId?: string;
+  workspacePath?: string;
   genRows: UsageWorkerScanRow[];
   stepSchemaOk: boolean;
   stepError?: string;
@@ -1284,6 +1285,82 @@ export function hasInlineGenerationTimestamp(buf: Uint8Array, maxValidSec = Math
   return false;
 }
 
+function readTrajectoryWorkspacePath(db: DatabaseSync): string | undefined {
+  const cleanCandidate = (raw: unknown): string | undefined => {
+    if (typeof raw !== 'string') return undefined;
+    const s = raw.trim();
+    if (!s || s.length > 1024 || /[\x00-\x1f\x7f]/.test(s)) return undefined;
+    if (/^file:\/\//i.test(s) || /^[A-Za-z]:[\\/]/.test(s) || s.startsWith('/')) {
+      return s;
+    }
+    return undefined;
+  };
+  try {
+    const tables = new Set(
+      (db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as Array<{ name?: unknown }>)
+        .map(r => String(r.name ?? '')),
+    );
+    const candidateTables = ['workspaces', 'trajectory_meta', 'conversation_meta', 'trajectory_metadata'];
+    const colPriority = [
+      'workspace_path',
+      'workspace_uri',
+      'workspace_root',
+      'git_root_uri',
+      'git_root_path',
+      'project_root',
+      'repo_root',
+      'root_uri',
+      'folder_uri',
+      'cwd',
+      'path',
+      'uri',
+    ];
+    for (const tbl of candidateTables) {
+      if (!tables.has(tbl)) continue;
+      try {
+        const cols = (db.prepare(`PRAGMA table_info(${tbl})`).all() as Array<{ name?: unknown }>)
+          .map(c => String(c.name ?? ''));
+        const lowerToReal = new Map(cols.map(c => [c.toLowerCase(), c]));
+        for (const key of colPriority) {
+          const realCol = lowerToReal.get(key);
+          if (!realCol || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(realCol)) continue;
+          const row = db.prepare(
+            `SELECT ${realCol} AS val FROM ${tbl} WHERE ${realCol} IS NOT NULL AND length(trim(CAST(${realCol} AS TEXT))) > 0 LIMIT 1`,
+          ).get() as { val?: unknown } | undefined;
+          const found = cleanCandidate(row?.val);
+          if (found) return found;
+        }
+      } catch {
+        // ignore single-table schema mismatches
+      }
+    }
+    if (tables.has('trajectory_metadata_blob')) {
+      try {
+        const cols = (db.prepare('PRAGMA table_info(trajectory_metadata_blob)').all() as Array<{ name?: unknown }>)
+          .map(c => String(c.name ?? '').toLowerCase());
+        const blobCol = cols.includes('data') ? 'data' : (cols.includes('blob') ? 'blob' : null);
+        if (blobCol) {
+          const row = db.prepare(`SELECT substr(${blobCol}, 1, 32768) AS chunk FROM trajectory_metadata_blob WHERE ${blobCol} IS NOT NULL LIMIT 1`).get() as { chunk?: unknown } | undefined;
+          if (row?.chunk instanceof Uint8Array && row.chunk.byteLength > 0) {
+            const text = Buffer.from(row.chunk.buffer, row.chunk.byteOffset, row.chunk.byteLength).toString('utf8');
+            const fileUri = text.match(/file:\/\/\/[^\x00-\x1f"'<>\r\n\s]{2,512}/i);
+            if (fileUri?.[0]) return fileUri[0];
+            const winPath = text.match(/[A-Za-z]:[\\/][^\x00-\x1f"'<>|*?\r\n]{2,260}/);
+            if (winPath?.[0]) return winPath[0];
+            const posixPathMatch = text.match(/\/(?:Users|home|workspace|workspaces|work|projects|repos|src|srv|opt|var|mnt|data)\/[^\x00-\x1f"'<>\r\n\s]{1,260}/);
+            if (posixPathMatch?.[0]) return posixPathMatch[0];
+          }
+        }
+      } catch {
+        // ignore malformed blob table
+      }
+    }
+  } catch {
+    // ignore metadata extraction errors; caller falls back to __unassigned__
+  }
+  return undefined;
+}
+
 function executeUsageScan(req: UsageWorkerScanRequest): { result: UsageWorkerScanResult; transfers: ArrayBuffer[] } {
   const inlineLimit = req.inlineBlobLimitBytes ?? 262_144;
   const maxDirectBlob = 16_777_216;
@@ -1329,10 +1406,12 @@ function executeUsageScan(req: UsageWorkerScanRequest): { result: UsageWorkerSca
       db,
       EXACT_UUID_RE.test(baseNameHint) ? baseNameHint : undefined
     );
+    const workspacePath = readTrajectoryWorkspacePath(db);
     const forkMetaFields = {
       ...(forkMeta.trajectoryType !== undefined ? { trajectoryType: forkMeta.trajectoryType } : {}),
       ...(forkMeta.forkStepIndex !== undefined ? { forkStepIndex: forkMeta.forkStepIndex } : {}),
       ...(forkMeta.forkParentCascadeId !== undefined ? { forkParentCascadeId: forkMeta.forkParentCascadeId } : {}),
+      ...(workspacePath ? { workspacePath } : {}),
     };
 
     const rowCount = Number(

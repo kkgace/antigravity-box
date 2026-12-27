@@ -142,6 +142,7 @@ export function dispatchAgentNotification(
 const quotaGate = new NotificationGate(MAX_GATE_ENTRIES);
 const resetGate = new NotificationGate(MAX_GATE_ENTRIES);
 const budgetGate = new NotificationGate(32);
+const projectAlertGate = new NotificationGate(128);
 const updateGate = new NotificationGate(64);
 
 const quotaResetTracker = new Map<string, { remaining: number; resetTime: string | null; updatedAt: number }>();
@@ -164,6 +165,7 @@ export function resetQuotaResetTrackerForTests(): void {
   quotaResetTracker.clear();
   resetGate.clearAll();
   budgetGate.clearAll();
+  projectAlertGate.clearAll();
   quotaGate.clearAll();
   updateGate.clearAll();
 }
@@ -173,6 +175,7 @@ export function getNotificationTrackerSizesForTests(): {
   quotaResetTracker: number;
   resetGate: number;
   budgetGate: number;
+  projectAlertGate: number;
   quotaGate: number;
   updateGate: number;
 } {
@@ -180,6 +183,7 @@ export function getNotificationTrackerSizesForTests(): {
     quotaResetTracker: quotaResetTracker.size,
     resetGate: resetGate.size,
     budgetGate: budgetGate.size,
+    projectAlertGate: projectAlertGate.size,
     quotaGate: quotaGate.size,
     updateGate: updateGate.size,
   };
@@ -324,6 +328,77 @@ export async function checkDailyBudgetNotification(
     }, now.getTime());
   } catch { /* 用量扫描暂不可用时静默，保持原门控不清除 */ }
   return false;
+}
+
+/** 计算 ISO 周键（YYYY-Www），用于单项目周预算/占比提醒按周去重。 */
+function isoWeekKey(now: Date): string {
+  const d = new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()));
+  const dayNum = d.getUTCDay() || 7;
+  d.setUTCDate(d.getUTCDate() + 4 - dayNum);
+  const yearStart = new Date(Date.UTC(d.getUTCFullYear(), 0, 1));
+  const weekNo = Math.ceil((((d.getTime() - yearStart.getTime()) / 86_400_000) + 1) / 7);
+  return `${d.getUTCFullYear()}-W${String(weekNo).padStart(2, '0')}`;
+}
+
+export interface ProjectWeeklyAlertOptions {
+  projectWeeklyShareAlertPct?: number;
+  projectWeeklyUsdAlert?: number;
+  privacyMasked?: boolean;
+}
+
+/**
+ * 单项目周占比 / 周费用预算预警：
+ * 按 ISO 周 + 项目 ID + 阈值类型冷却去重，每个自然周内同项目同维度最多提醒一次；
+ * 开启隐私脱敏模式时自动展示 Project #N / Remote #N，不泄露真实目录名或主机名。
+ */
+export async function checkProjectWeeklyAlertNotification(
+  backend: Pick<Backend, 'usageProjectAttribution'>,
+  deps: NotifyDeps,
+  options: ProjectWeeklyAlertOptions,
+  now = new Date(),
+): Promise<boolean> {
+  if (!deps.enabled()) return false;
+  const sharePct = typeof options.projectWeeklyShareAlertPct === 'number' && Number.isFinite(options.projectWeeklyShareAlertPct)
+    ? Math.max(0, Math.min(100, Math.round(options.projectWeeklyShareAlertPct)))
+    : 0;
+  const usdAlert = typeof options.projectWeeklyUsdAlert === 'number' && Number.isFinite(options.projectWeeklyUsdAlert)
+    ? Math.max(0, Math.round(options.projectWeeklyUsdAlert * 100) / 100)
+    : 0;
+  if (sharePct <= 0 && usdAlert <= 0) return false;
+
+  const weekKey = isoWeekKey(now);
+  const weekPrefix = `proj:${weekKey}:`;
+  projectAlertGate.prune((key) => !key.startsWith(weekPrefix));
+
+  let fired = false;
+  try {
+    const res = await backend.usageProjectAttribution({
+      period: 'week',
+      mergeWorktrees: true,
+      privacyMasked: options.privacyMasked === true,
+      projectWeeklyShareAlertPct: sharePct,
+      projectWeeklyUsdAlert: usdAlert,
+    }) as { report?: { alerts?: Array<{ project_id: string; project_name: string; host_label: string; kind: 'share' | 'usd'; actualValue: number; thresholdValue: number; cost_share_pct: number; estimated_usd: number }> } } | null;
+    const alerts = Array.isArray(res?.report?.alerts) ? res.report.alerts : [];
+    for (const alert of alerts) {
+      if (!alert || !alert.project_id) continue;
+      const gateKey = `${weekPrefix}${alert.project_id}:${alert.kind}`;
+      const hostSuffix = alert.host_label && alert.host_label !== 'local' ? ` (${alert.host_label})` : '';
+      const title = alert.kind === 'share' ? '单项目周占比已达预警线' : '单项目周费用已达预算上限';
+      const body = alert.kind === 'share'
+        ? `项目「${alert.project_name}」${hostSuffix}本周消耗占比达 ${alert.cost_share_pct.toFixed(1)}%（阈值 ${alert.thresholdValue}%），估算费用 $${alert.estimated_usd.toFixed(2)}。`
+        : `项目「${alert.project_name}」${hostSuffix}本周估算费用达 $${alert.estimated_usd.toFixed(2)}（阈值 $${alert.thresholdValue.toFixed(2)}，占比 ${alert.cost_share_pct.toFixed(1)}%）。`;
+      if (await isSilencedByFocus(deps)) {
+        deps.onFocusSilenced?.(title, body);
+        continue;
+      }
+      const didFire = projectAlertGate.fire(gateKey, 7 * 24 * 3600_000, () => {
+        showNotification(deps, title, body);
+      }, now.getTime());
+      if (didFire) fired = true;
+    }
+  } catch { /* 项目归因暂不可用时静默，保持原门控不清除 */ }
+  return fired;
 }
 
 /** 更新提醒:每个版本号只提醒一次。 */

@@ -394,6 +394,32 @@ export class SshRemoteRpcClient implements RemoteRpcClientLike {
             bestForkParentCascadeId = directParentId;
           }
         }
+        const wsArr = Array.isArray(s.workspaces) ? s.workspaces : (Array.isArray(tm.workspaces) ? tm.workspaces : []);
+        const firstWs = wsArr.length > 0 && wsArr[0] && typeof wsArr[0] === 'object' ? wsArr[0] : null;
+        const workspaceUri = pickId(
+          s.workspaceUri,
+          s.workspace_uri,
+          tm.workspaceUri,
+          tm.workspace_uri,
+          firstWs && firstWs.workspaceFolderAbsoluteUri,
+          firstWs && firstWs.workspace_folder_absolute_uri,
+          firstWs && firstWs.gitRootAbsoluteUri,
+          firstWs && firstWs.git_root_absolute_uri,
+          firstWs && firstWs.uri
+        );
+        const workspacePath = pickId(
+          s.workspacePath,
+          s.workspace_path,
+          s.workspaceRoot,
+          s.workspace_root,
+          tm.workspacePath,
+          tm.workspace_path,
+          tm.workspaceRoot,
+          tm.workspace_root,
+          firstWs && firstWs.path,
+          firstWs && firstWs.gitRootPath,
+          firstWs && firstWs.git_root_path
+        );
         out.push({
           cascadeId: String(cid),
           ...(trajectoryId ? { trajectoryId } : {}),
@@ -407,6 +433,8 @@ export class SshRemoteRpcClient implements RemoteRpcClientLike {
           ...(bestForkParentCascadeId ? { forkParentCascadeId: bestForkParentCascadeId } : {}),
           ...(s.lastModifiedTime !== undefined ? { lastModifiedTime: s.lastModifiedTime } : {}),
           ...(typeof (s.requestedModel || tm.model) === 'string' ? { requestedModel: s.requestedModel || tm.model } : {}),
+          ...(workspacePath ? { workspacePath } : {}),
+          ...(workspaceUri ? { workspaceUri } : {}),
         });
       };
       if (Array.isArray(raw)) {

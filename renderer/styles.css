@@ -1394,3 +1394,162 @@ body.tray-body { background: var(--bg); padding: 14px; overflow-y: auto; display
   gap: 8px 12px;
   font-size: 12.5px;
 }
+
+/* P2-3: Project Attribution & Weekly Quota Runway Planner */
+.runway-card {
+  margin-top: 10px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-subtle, rgba(128, 128, 128, 0.05));
+}
+.runway-card.status-critical {
+  border-color: rgba(239, 68, 68, 0.45);
+}
+.runway-card.status-tight {
+  border-color: rgba(245, 158, 11, 0.45);
+}
+.runway-card.status-safe {
+  border-color: rgba(34, 197, 94, 0.35);
+}
+.runway-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.runway-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.runway-reset {
+  font-size: 12px;
+  color: var(--fg-muted);
+}
+.runway-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+}
+.runway-badge.safe {
+  background: rgba(34, 197, 94, 0.16);
+  color: #16a34a;
+}
+.runway-badge.tight {
+  background: rgba(245, 158, 11, 0.18);
+  color: #d97706;
+}
+.runway-badge.critical {
+  background: rgba(239, 68, 68, 0.18);
+  color: #dc2626;
+}
+.runway-badge.insufficient_data {
+  background: rgba(148, 163, 184, 0.18);
+  color: var(--fg-muted);
+}
+.runway-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 10px;
+}
+.runway-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.runway-metric .label {
+  font-size: 11px;
+  color: var(--fg-muted);
+}
+.runway-metric .val {
+  font-size: 14px;
+  font-weight: 600;
+}
+.runway-rec {
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--fg-muted);
+  line-height: 1.45;
+}
+.proj-alert-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px dashed var(--border);
+  font-size: 12px;
+}
+.proj-alert-title {
+  font-weight: 600;
+}
+.proj-alert-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.proj-alert-field input {
+  width: 72px;
+  padding: 3px 6px;
+}
+.proj-notice {
+  color: var(--ok, #16a34a);
+  font-weight: 500;
+}
+.proj-toggle-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  cursor: pointer;
+  user-select: none;
+}
+.proj-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+}
+.wt-pill {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  background: rgba(59, 130, 246, 0.14);
+  color: var(--accent, #2563eb);
+  margin-left: 4px;
+}
+.ov-runway-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  margin-bottom: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  font-size: 12.5px;
+}
+.ov-runway-strip.status-critical {
+  border-color: rgba(239, 68, 68, 0.45);
+}
+.ov-runway-strip.status-tight {
+  border-color: rgba(245, 158, 11, 0.45);
+}
+.ov-runway-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}

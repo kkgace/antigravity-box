@@ -492,12 +492,24 @@ function mergeLegacyMetadataIntoEvent(
         if (!target.environment_kind && old.environment_kind) target.environment_kind = old.environment_kind;
         if (!target.environment_id && old.environment_id) target.environment_id = old.environment_id;
         if (!target.environment_label && old.environment_label) target.environment_label = old.environment_label;
+        if ((!target.workspace_key || target.workspace_key === '__unassigned__') && old.workspace_key && old.workspace_key !== '__unassigned__') {
+            target.workspace_key = old.workspace_key;
+        } else if (!target.workspace_key && old.workspace_key) {
+            target.workspace_key = old.workspace_key;
+        }
+        if (!target.host_label && old.host_label) target.host_label = old.host_label;
         if (!target.trajectory_id && old.trajectory_id) target.trajectory_id = old.trajectory_id;
         if (!target.execution && old.execution) target.execution = old.execution;
     } else {
         if (old.environment_kind) target.environment_kind = old.environment_kind;
         if (old.environment_id) target.environment_id = old.environment_id;
         if (old.environment_label) target.environment_label = old.environment_label;
+        if ((!target.workspace_key || target.workspace_key === '__unassigned__') && old.workspace_key && old.workspace_key !== '__unassigned__') {
+            target.workspace_key = old.workspace_key;
+        } else if (!target.workspace_key && old.workspace_key) {
+            target.workspace_key = old.workspace_key;
+        }
+        if (!target.host_label && old.host_label) target.host_label = old.host_label;
         if (old.trajectory_id) target.trajectory_id = old.trajectory_id;
         if (old.execution && !target.execution) target.execution = old.execution;
     }
@@ -632,7 +644,7 @@ function reconcileDuplicateLegacyAliases(db: DatabaseSync): void {
     const redirectAlias = db.prepare('UPDATE event_aliases SET event_key=? WHERE event_key=?');
     const deleteSelfAlias = db.prepare('DELETE FROM event_aliases WHERE legacy_key=?');
     const copyLock = db.prepare('INSERT OR IGNORE INTO rate_locks(event_key,unit_price,usd) SELECT ?,unit_price,usd FROM rate_locks WHERE event_key=?');
-    const updateWinner = db.prepare('UPDATE events SET timestamp=?,account_id=?,payload=?,observed_at=? WHERE event_key=?');
+    const updateWinner = db.prepare('UPDATE events SET timestamp=?,account_id=?,payload=?,observed_at=?,workspace_key=?,host_label=? WHERE event_key=?');
     const insertRevision = db.prepare('INSERT INTO event_revisions(event_key,timestamp,payload) VALUES(?,?,?)');
 
     const scoreCandidate = (item: { event_key: string; timestamp: number; observed_at: number; parsed: LedgerEvent }): [number, number, number, number] => [
@@ -694,7 +706,7 @@ function reconcileDuplicateLegacyAliases(db: DatabaseSync): void {
                 const nextPayload = JSON.stringify(merged);
                 const nextTs = merged.timestamp_seconds || winner.timestamp;
                 if (nextPayload !== winner.payload || nextTs !== winner.timestamp || maxObserved !== winner.observed_at) {
-                    updateWinner.run(nextTs, merged.account_id ?? null, nextPayload, maxObserved, winner.event_key);
+                    updateWinner.run(nextTs, merged.account_id ?? null, nextPayload, maxObserved, merged.workspace_key ?? null, merged.host_label ?? null, winner.event_key);
                 }
                 const revInfo = insertRevision.run(winner.event_key, nextTs, nextPayload);
                 const aliasSeq = Number(revInfo.lastInsertRowid ?? 0);
@@ -809,14 +821,27 @@ function runRequest(payload: {
             if (uv !== 2)
                 throw Error(bt('ledger.err.unsupported_version'));
             const hasAliases = Boolean(db.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name='event_aliases'").get()?.ok);
+            const eventCols = new Set((db.prepare('PRAGMA table_info(events)').all() as Array<{ name: string }>).map(c => c.name));
+            const obsCol = eventCols.has('observed_at') ? 'e.observed_at' : '0 AS observed_at';
+            const wsCol = eventCols.has('workspace_key') ? 'e.workspace_key' : 'NULL AS workspace_key';
+            const hostCol = eventCols.has('host_label') ? 'e.host_label' : 'NULL AS host_label';
+            const obsColPlain = eventCols.has('observed_at') ? 'observed_at' : '0 AS observed_at';
+            const wsColPlain = eventCols.has('workspace_key') ? 'workspace_key' : 'NULL AS workspace_key';
+            const hostColPlain = eventCols.has('host_label') ? 'host_label' : 'NULL AS host_label';
             const loadSql = hasAliases
-                ? 'SELECT e.payload,e.observed_at FROM events e LEFT JOIN event_aliases a ON a.legacy_key=e.event_key WHERE a.legacy_key IS NULL ORDER BY e.timestamp, e.event_key'
-                : 'SELECT payload,observed_at FROM events ORDER BY timestamp, event_key';
+                ? `SELECT e.payload,${obsCol},${wsCol},${hostCol} FROM events e LEFT JOIN event_aliases a ON a.legacy_key=e.event_key WHERE a.legacy_key IS NULL ORDER BY e.timestamp, e.event_key`
+                : `SELECT payload,${obsColPlain},${wsColPlain},${hostColPlain} FROM events ORDER BY timestamp, event_key`;
             for (const row of db.prepare(loadSql).iterate()) {
                 const event = JSON.parse(String(row.payload));
                 if (!validLedgerEvent(event))
                     throw Error(bt('ledger.err.corrupt_event_stop'));
                 if (Number(row.observed_at) > 0) event.source_observed_at = Number(row.observed_at);
+                if (!event.workspace_key && typeof row.workspace_key === 'string' && row.workspace_key.trim()) {
+                    event.workspace_key = row.workspace_key.trim();
+                }
+                if (!event.host_label && typeof row.host_label === 'string' && row.host_label.trim()) {
+                    event.host_label = row.host_label.trim();
+                }
                 result.set(event.event_key!, event);
             }
             return [...result.values()];
@@ -1055,7 +1080,14 @@ function runRequest(payload: {
             const syncReceiptCols = new Set((db.prepare('PRAGMA table_info(sync_receipts)').all() as Array<{ name: string }>).map(column => column.name));
             if (!syncReceiptCols.has('incomplete')) db.exec('ALTER TABLE sync_receipts ADD COLUMN incomplete INTEGER NOT NULL DEFAULT 0');
             if (!syncReceiptCols.has('unresolved_ts_offset')) db.exec('ALTER TABLE sync_receipts ADD COLUMN unresolved_ts_offset INTEGER NOT NULL DEFAULT -1');
-            if (!(db.prepare('PRAGMA table_info(events)').all() as Array<{ name: string }>).some(column => column.name === 'observed_at')) db.exec('ALTER TABLE events ADD COLUMN observed_at REAL NOT NULL DEFAULT 0');
+            const eventCols = new Set((db.prepare('PRAGMA table_info(events)').all() as Array<{ name: string }>).map(column => column.name));
+            if (!eventCols.has('observed_at')) db.exec('ALTER TABLE events ADD COLUMN observed_at REAL NOT NULL DEFAULT 0');
+            if (!eventCols.has('workspace_key')) db.exec('ALTER TABLE events ADD COLUMN workspace_key TEXT');
+            if (!eventCols.has('host_label')) db.exec('ALTER TABLE events ADD COLUMN host_label TEXT');
+            db.exec([
+                'CREATE INDEX IF NOT EXISTS events_workspace_time ON events(workspace_key, timestamp);',
+                'CREATE INDEX IF NOT EXISTS events_host_time ON events(host_label, timestamp);',
+            ].join('\n'));
             db.exec('INSERT INTO event_revisions(event_key,timestamp,payload) SELECT event_key,timestamp,payload FROM events WHERE NOT EXISTS(SELECT 1 FROM event_revisions LIMIT 1);');
             ensureEventIndexSchema(db);
             db.prepare("INSERT OR IGNORE INTO ledger_meta(key,value) VALUES('ledger_instance_id', ?)").run(randomUUID());
@@ -1459,7 +1491,7 @@ function runRequest(payload: {
             try { ensureImportedLegacyRates(db, path); } catch {}
         }
 
-        const upsert = db.prepare('INSERT INTO events(event_key,timestamp,account_id,model,payload,observed_at) VALUES(?,?,?,?,?,?) ON CONFLICT(event_key) DO UPDATE SET timestamp=excluded.timestamp,account_id=excluded.account_id,model=excluded.model,payload=excluded.payload,observed_at=excluded.observed_at WHERE payload<>excluded.payload');
+        const upsert = db.prepare('INSERT INTO events(event_key,timestamp,account_id,model,payload,observed_at,workspace_key,host_label) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(event_key) DO UPDATE SET timestamp=excluded.timestamp,account_id=excluded.account_id,model=excluded.model,payload=excluded.payload,observed_at=excluded.observed_at,workspace_key=excluded.workspace_key,host_label=excluded.host_label WHERE payload<>excluded.payload OR COALESCE(workspace_key,\'\')<>COALESCE(excluded.workspace_key,\'\') OR COALESCE(host_label,\'\')<>COALESCE(excluded.host_label,\'\')');
         const updateObserved = db.prepare('UPDATE events SET observed_at=MAX(observed_at,?) WHERE event_key=?');
         const revision = db.prepare('INSERT INTO event_revisions(event_key,timestamp,payload) VALUES(?,?,?)');
         const previous = db.prepare('SELECT payload,observed_at FROM events WHERE event_key=?');
@@ -1680,7 +1712,7 @@ function runRequest(payload: {
                             const nextCanonicalPayload = JSON.stringify(mergedCanonical);
                             let canonicalRevSeq: number | null = null;
                             if (nextCanonicalPayload !== String(existingCanonical.payload) || nextObserved > Number(existingCanonical.observed_at ?? 0)) {
-                                if (upsert.run(existingCanonical.event_key, nextTs, mergedCanonical.account_id ?? null, mergedCanonical.model, nextCanonicalPayload, nextObserved).changes) {
+                                if (upsert.run(existingCanonical.event_key, nextTs, mergedCanonical.account_id ?? null, mergedCanonical.model, nextCanonicalPayload, nextObserved, mergedCanonical.workspace_key ?? null, mergedCanonical.host_label ?? null).changes) {
                                     const revInfo = revision.run(existingCanonical.event_key, nextTs, nextCanonicalPayload);
                                     canonicalRevSeq = Number(revInfo.lastInsertRowid ?? 0);
                                     upsertEventIndexIfNeeded({ ...mergedCanonical, event_key: existingCanonical.event_key }, canonicalRevSeq);
@@ -1725,6 +1757,8 @@ function runRequest(payload: {
                         (old.ttft_seconds === undefined && event.ttft_seconds !== undefined) ||
                         (!old.thinking_effort && Boolean(event.thinking_effort)) ||
                         (old.thinking_effort === 'thinking' && Boolean(event.thinking_effort) && event.thinking_effort !== 'thinking') ||
+                        ((!old.workspace_key || old.workspace_key === '__unassigned__') && Boolean(event.workspace_key) && event.workspace_key !== '__unassigned__') ||
+                        (!old.host_label && Boolean(event.host_label)) ||
                         (old.timestamp_seconds <= 0 && event.timestamp_seconds > 0) ||
                         event.total_tokens > old.total_tokens;
                     if (isOlderObservation && legacyMatches.length === 0 && !enrichesOlderObservation) {
@@ -1786,7 +1820,7 @@ function runRequest(payload: {
                 }
                 const payload = JSON.stringify(event);
                 let insertedSeq: number | null = null;
-                if (upsert.run(event.event_key!, event.timestamp_seconds, event.account_id ?? null, event.model, payload, event.source_observed_at ?? 0).changes) {
+                if (upsert.run(event.event_key!, event.timestamp_seconds, event.account_id ?? null, event.model, payload, event.source_observed_at ?? 0, event.workspace_key ?? null, event.host_label ?? null).changes) {
                     const revInfo = revision.run(event.event_key!, event.timestamp_seconds, payload);
                     insertedSeq = Number(revInfo.lastInsertRowid ?? 0);
                     upsertEventIndexIfNeeded(event, insertedSeq);

@@ -33,6 +33,8 @@ export interface RuntimePreferencesData {
   notificationsEnabled?: boolean;
   quotaResetNotifyEnabled?: boolean;
   dailyBudgetUsd?: number;
+  projectWeeklyShareAlertPct?: number;
+  projectWeeklyUsdAlert?: number;
   insightsSubscriptionMonthlyUsd?: number;
   hotkeyEnabled?: boolean;
   syncAgyCliOnSwitch?: boolean;
@@ -80,6 +82,8 @@ export const ALLOWED_RUNTIME_PREFERENCE_KEYS: ReadonlySet<string> = new Set([
   'notificationsEnabled',
   'quotaResetNotifyEnabled',
   'dailyBudgetUsd',
+  'projectWeeklyShareAlertPct',
+  'projectWeeklyUsdAlert',
   'insightsSubscriptionMonthlyUsd',
   'hotkeyEnabled',
   'syncAgyCliOnSwitch',
@@ -203,6 +207,16 @@ export function sanitizeRuntimePreferencesPatch(
   if (typeof raw.insightsSubscriptionMonthlyUsd === 'number' && Number.isFinite(raw.insightsSubscriptionMonthlyUsd)) {
     out.insightsSubscriptionMonthlyUsd = raw.insightsSubscriptionMonthlyUsd > 0
       ? Math.min(100_000, Math.round(raw.insightsSubscriptionMonthlyUsd * 100) / 100)
+      : 0;
+  }
+  if (typeof raw.projectWeeklyShareAlertPct === 'number' && Number.isFinite(raw.projectWeeklyShareAlertPct)) {
+    out.projectWeeklyShareAlertPct = raw.projectWeeklyShareAlertPct > 0
+      ? Math.max(1, Math.min(100, Math.round(raw.projectWeeklyShareAlertPct)))
+      : 0;
+  }
+  if (typeof raw.projectWeeklyUsdAlert === 'number' && Number.isFinite(raw.projectWeeklyUsdAlert)) {
+    out.projectWeeklyUsdAlert = raw.projectWeeklyUsdAlert > 0
+      ? Math.min(100_000, Math.round(raw.projectWeeklyUsdAlert * 100) / 100)
       : 0;
   }
   if (Array.isArray(raw.customWorkspaces)) {

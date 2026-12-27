@@ -16,6 +16,11 @@ import {
   type TokenUsageSummary,
 } from './usage-types.js';
 import { bt } from './i18n.js';
+import {
+  LOCAL_HOST_LABEL,
+  UNASSIGNED_WORKSPACE_KEY,
+  normalizeWorkspaceKey,
+} from './project-attribution.js';
 
 const MAX_DURATION_SECONDS = 86400;
 
@@ -534,6 +539,7 @@ async function scanDatabaseEventsOnce(ctx: UsageScanContext, dbPath: string, byp
     if (mid && mid.trim()) siblingModelIds.add(mid.trim());
   }
   const pendingStepLinks: { event: GenerationEvent; indices: number[]; execution: Buffer | null; usage: Buffer }[] = [];
+  const scannedWorkspaceKey = normalizeWorkspaceKey(workerScan.workspacePath) ?? UNASSIGNED_WORKSPACE_KEY;
   for (const row of workerScan.genRows) {
     generationsScanned++;
     if (row.size > 16 * 1024 * 1024 && !row.projected) {
@@ -627,6 +633,8 @@ async function scanDatabaseEventsOnce(ctx: UsageScanContext, dbPath: string, byp
       ...(ttftSeconds !== undefined ? { ttft_seconds: ttftSeconds } : {}),
       ...(accountId ? { account_id: accountId, account_email: accountEmail } : (accountEmail ? { account_email: accountEmail } : {})),
       ...(accountType ? { account_type: accountType } : {}),
+      workspace_key: scannedWorkspaceKey,
+      host_label: LOCAL_HOST_LABEL,
     };
     if (timestamp === 0) {
       const indices = stepIndices !== undefined ? stepIndices : ProtobufReader.stepIndices(blob);

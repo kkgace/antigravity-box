@@ -81,6 +81,8 @@ export interface RemoteTrajectorySummary {
   forkParentCascadeId?: string;
   lastModifiedTime?: unknown;
   requestedModel?: string;
+  workspacePath?: string;
+  workspaceUri?: string;
 }
 
 export interface RemoteGenMetadataUsage {
