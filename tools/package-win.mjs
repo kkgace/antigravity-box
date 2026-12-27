@@ -23,6 +23,16 @@ export function resolveElectronDist(projectRoot = root) {
   return existsSync(exe) ? 'node_modules/electron/dist' : undefined;
 }
 
+/** 构造传给 electron-builder 的参数（显式禁用隐式发布，避免 CI=true 下因无 GH_TOKEN 失败）。 */
+export function buildElectronBuilderArgs(projectRoot = root) {
+  const args = ['--win', 'nsis', '--publish', 'never'];
+  const electronDist = resolveElectronDist(projectRoot);
+  if (electronDist) {
+    args.push(`--config.electronDist=${electronDist}`);
+  }
+  return args;
+}
+
 /** 计算文件 SHA-256 并写入 `<file>.sha256` 校验文件。 */
 export async function writeSha256Sidecar(filePath) {
   const content = await readFile(filePath);
@@ -60,10 +70,9 @@ async function main() {
     '.bin',
     process.platform === 'win32' ? 'electron-builder.cmd' : 'electron-builder',
   );
-  const builderArgs = ['--win', 'nsis'];
+  const builderArgs = buildElectronBuilderArgs(root);
   const electronDist = resolveElectronDist(root);
   if (electronDist) {
-    builderArgs.push(`--config.electronDist=${electronDist}`);
     console.log(`复用本地 Electron 分发目录：${electronDist}`);
   }
 

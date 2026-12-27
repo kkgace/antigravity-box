@@ -4,12 +4,18 @@ import { spawnSync } from 'node:child_process';
 import { mkdtemp, mkdir, writeFile, readFile, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { resolveElectronDist, writeSha256Sidecar } from '../tools/package-win.mjs';
+import { buildElectronBuilderArgs, resolveElectronDist, writeSha256Sidecar } from '../tools/package-win.mjs';
 import { pathsEqualCanonical, resolveCanonicalPath } from '../dist/windows/paths.js';
 
-test('package-win 能复用本地 electron/dist 并生成标准 SHA-256 校验文件', async () => {
+test('package-win 能复用本地 electron/dist、禁用隐式发布并生成标准 SHA-256 校验文件', async () => {
   const dist = resolveElectronDist();
   assert.equal(dist, 'node_modules/electron/dist');
+
+  const builderArgs = buildElectronBuilderArgs();
+  const publishIdx = builderArgs.indexOf('--publish');
+  assert.ok(publishIdx >= 0, 'electron-builder 参数必须显式包含 --publish');
+  assert.equal(builderArgs[publishIdx + 1], 'never');
+  assert.ok(builderArgs.includes('--config.electronDist=node_modules/electron/dist'));
 
   const dir = await mkdtemp(join(tmpdir(), 'gb-sha256-'));
   try {
