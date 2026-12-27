@@ -7,6 +7,23 @@ import { OWN_LATEST_RELEASE_API_URL, OWN_RELEASES_PAGE_URL } from './repo-config
 export const GITHUB_LATEST_RELEASE_URL = OWN_LATEST_RELEASE_API_URL;
 export const GITHUB_RELEASES_PAGE_URL = OWN_RELEASES_PAGE_URL;
 
+/** 统一的 Windows 安装包命名规范（与 package.json build.win.artifactName 及 electron/update-core.ts 对齐）。 */
+export const WINDOWS_INSTALLER_ASSET_RE = /^AntigravityBox-Setup-[0-9A-Za-z._-]+-x64\.exe$/i;
+
+export function expectedWindowsInstallerAssetName(version: string): string {
+  const clean = normalizeReleaseVersion(version) || String(version ?? '').trim().replace(/^v/i, '');
+  return `AntigravityBox-Setup-${clean}-x64.exe`;
+}
+
+export function isSafeWindowsInstallerAssetName(name: unknown): name is string {
+  if (typeof name !== 'string') return false;
+  if (!WINDOWS_INSTALLER_ASSET_RE.test(name)) return false;
+  if (name.includes('..') || name.includes('/') || name.includes('\\') || /[\x00-\x1f\x7f]/.test(name)) {
+    return false;
+  }
+  return true;
+}
+
 export interface ReleaseUpdateCheckResult {
   ok: boolean;
   currentVersion: string;
@@ -216,11 +233,12 @@ export async function checkLatestGitHubRelease(options?: {
           .map((item: unknown) => (item && typeof item === 'object' ? (item as { name?: unknown }).name : null))
           .filter((name): name is string => typeof name === 'string' && name.length > 0)
       );
-      const winZip = `GravityBox-${latestVersion}-win-x64.zip`;
-      const winSetup = `GravityBox-${latestVersion}-win-x64-setup.exe`;
-      windowsAssetAvailable =
-        (assetNames.has(winZip) && assetNames.has(`${winZip}.sha256`)) ||
-        (assetNames.has(winSetup) && assetNames.has(`${winSetup}.sha256`));
+      const expectedSetup = expectedWindowsInstallerAssetName(latestVersion);
+      const matchedInstaller =
+        (assetNames.has(expectedSetup) && isSafeWindowsInstallerAssetName(expectedSetup) ? expectedSetup : null)
+        ?? [...assetNames].find((name) => isSafeWindowsInstallerAssetName(name))
+        ?? null;
+      windowsAssetAvailable = Boolean(matchedInstaller && assetNames.has(`${matchedInstaller}.sha256`));
     }
     return {
       ok: true,

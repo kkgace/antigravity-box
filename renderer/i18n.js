@@ -393,6 +393,7 @@ const en = {
   '未开调试端口': 'Debug port off',
   'HUD 模式重启': 'Relaunch in HUD',
   '正在启动 Antigravity…': 'Launching Antigravity…',
+  '确认切换账号？请先退出 Antigravity 再继续。': 'Switch account? Please quit Antigravity first before continuing.',
 };
 
 export function t(key, vars) {

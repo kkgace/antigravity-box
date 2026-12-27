@@ -9,21 +9,34 @@ import {
   SplashLifecycleController,
   type SplashDisplayOptions,
 } from '../core/splash-controller.js';
+import { isTrustedRendererUrl } from './security.js';
 
 export type { SplashDisplayOptions, SplashLifecycleController };
 
 const FADE_OUT_CSS =
   '.stage { opacity: 0 !important; transform: translateY(-6px) scale(0.96) !important; }';
 
+/** 为每次开机动画展示生成递增 replay 查询参数，确保重复打开未销毁窗口时强制重载文档以重播入场 CSS 动画。 */
+export function buildSplashLoadOptions(
+  opts: SplashDisplayOptions,
+  seq: number,
+): { query: { replay: string }; hash: string } {
+  return {
+    query: { replay: String(seq) },
+    hash: `${opts.theme}-${opts.locale}`,
+  };
+}
+
 /** 创建绑定到 Electron BrowserWindow 的开机动画管理器。 */
 export function createElectronSplashManager(rendererRoot: string): SplashLifecycleController {
   let win: BrowserWindow | null = null;
   let readyShown = false;
+  let replaySeq = 0;
 
   const open = (opts: SplashDisplayOptions) => {
-    const hash = `${opts.theme}-${opts.locale}`;
+    const loadOpts = buildSplashLoadOptions(opts, ++replaySeq);
     if (win && !win.isDestroyed()) {
-      void win.loadFile(join(rendererRoot, 'splash.html'), { hash }).catch(() => {});
+      void win.loadFile(join(rendererRoot, 'splash.html'), loadOpts).catch(() => {});
       if (readyShown) {
         win.showInactive();
       }
@@ -58,6 +71,13 @@ export function createElectronSplashManager(rendererRoot: string): SplashLifecyc
     next.setIgnoreMouseEvents(true, { forward: true });
     next.setAlwaysOnTop(true, 'screen-saver');
     next.center();
+    next.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    next.webContents.on('will-navigate', (event, url) => {
+      if (!isTrustedRendererUrl(url, rendererRoot)) event.preventDefault();
+    });
+    next.webContents.on('will-redirect', (event, url) => {
+      if (!isTrustedRendererUrl(url, rendererRoot)) event.preventDefault();
+    });
     next.once('ready-to-show', () => {
       if (win === next && !next.isDestroyed()) {
         readyShown = true;
@@ -70,7 +90,7 @@ export function createElectronSplashManager(rendererRoot: string): SplashLifecyc
         readyShown = false;
       }
     });
-    void next.loadFile(join(rendererRoot, 'splash.html'), { hash }).catch(() => {});
+    void next.loadFile(join(rendererRoot, 'splash.html'), loadOpts).catch(() => {});
   };
 
   const beginFadeOut = () => {

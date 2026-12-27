@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import { readFileSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import * as http from 'node:http';
 import * as https from 'node:https';
 import * as net from 'node:net';
@@ -7,6 +8,12 @@ import { join, win32 as win32Path } from 'node:path';
 import * as tls from 'node:tls';
 import { promisify } from 'node:util';
 import { bt } from './i18n.js';
+import {
+  isDpapiEnvelope,
+  protectStringDpapi,
+  unprotectStringDpapi,
+  type CredentialProtector,
+} from '../windows/dpapi.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -893,9 +900,67 @@ export function setRuntimeProxyConfig(input: {
   return { ...runtimeProxyConfig };
 }
 
+function hasDpapiEnvelope(value: string): boolean {
+  return isDpapiEnvelope(value);
+}
+
+/** 判断代理 URL 是否包含用户名或口令。 */
+export function proxyUrlHasCredentials(raw: string): boolean {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed || hasDpapiEnvelope(trimmed)) return false;
+  try {
+    const candidate = trimmed.includes('://') ? trimmed : `http://${trimmed}`;
+    const parsed = new URL(candidate);
+    return Boolean(parsed.username || parsed.password);
+  } catch {
+    return trimmed.includes('@');
+  }
+}
+
+/**
+ * 落盘前保护手动代理 URL：当 URL 包含用户名/口令时，在 Windows（或注入加密器）下使用 DPAPI 信封加密存储，
+ * 避免代理凭据以明文落盘至 config.json。
+ */
+export async function protectProxyManualUrlForStorage(
+  manualUrl: string,
+  options?: {
+    protector?: Pick<CredentialProtector, 'protect'>;
+    platform?: NodeJS.Platform;
+  },
+): Promise<string> {
+  const trimmed = String(manualUrl ?? '').trim();
+  if (!trimmed) return '';
+  if (hasDpapiEnvelope(trimmed)) return trimmed;
+  if (!proxyUrlHasCredentials(trimmed)) return trimmed;
+  if (options?.protector) {
+    return await options.protector.protect(trimmed);
+  }
+  if ((options?.platform ?? process.platform) === 'win32') {
+    return await protectStringDpapi(trimmed);
+  }
+  return trimmed;
+}
+
+/** 读取 config.json 中的手动代理 URL：自动解密 DPAPI 信封，同时向后兼容历史明文配置。 */
+export async function unprotectProxyManualUrlFromStorage(
+  stored: string,
+  options?: {
+    protector?: Pick<CredentialProtector, 'unprotect'>;
+  },
+): Promise<string> {
+  const trimmed = String(stored ?? '').trim();
+  if (!trimmed) return '';
+  if (!hasDpapiEnvelope(trimmed)) return trimmed;
+  if (options?.protector) {
+    return (await options.protector.unprotect(trimmed)).trim();
+  }
+  return (await unprotectStringDpapi(trimmed)).trim();
+}
+
 /**
  * Load `antigravityProxyMode` and `antigravityProxyManualUrl` from `<stateDir>/config.json` on startup.
  * Fails safe to `'off'` if config is missing or unreadable; never crashes startup.
+ * 若配置为 DPAPI 加密信封，同步阶段不将密文当作 URL，交由 `loadProxyConfigFromStateDirAsync` 异步解密加载。
  */
 export function loadProxyConfigFromStateDir(stateDir: string): ProxyRuntimeConfig {
   const configPath = join(stateDir, 'config.json');
@@ -906,12 +971,49 @@ export function loadProxyConfigFromStateDir(stateDir: string): ProxyRuntimeConfi
       ? parsed.antigravityProxyManualUrl.trim()
       : '';
     const mode: ProxyMode = isProxyMode(rawMode) ? rawMode : 'off';
-    let manualUrl = rawManual;
-    if (rawManual) {
+    let manualUrl = '';
+    if (rawManual && !hasDpapiEnvelope(rawManual)) {
       try {
         manualUrl = normalizeManualProxyUrl(rawManual);
       } catch {
         manualUrl = rawManual;
+      }
+    }
+    runtimeProxyConfig = { mode, manualUrl };
+    clearSystemProxyCache();
+    return { ...runtimeProxyConfig };
+  } catch {
+    runtimeProxyConfig = { mode: 'off', manualUrl: '' };
+    clearSystemProxyCache();
+    return { ...runtimeProxyConfig };
+  }
+}
+
+/**
+ * 异步加载 `<stateDir>/config.json` 中的代理配置：支持解密 Windows DPAPI 保护的含凭据代理 URL，
+ * 并向后兼容读取历史明文配置（在下次保存时自动加密迁移）。
+ */
+export async function loadProxyConfigFromStateDirAsync(
+  stateDir: string,
+  options?: { protector?: Pick<CredentialProtector, 'unprotect'> },
+): Promise<ProxyRuntimeConfig> {
+  const configPath = join(stateDir, 'config.json');
+  try {
+    const parsed = JSON.parse(await readFile(configPath, 'utf8'));
+    const rawMode = parsed?.antigravityProxyMode;
+    const rawManual = typeof parsed?.antigravityProxyManualUrl === 'string'
+      ? parsed.antigravityProxyManualUrl.trim()
+      : '';
+    const mode: ProxyMode = isProxyMode(rawMode) ? rawMode : 'off';
+    let manualUrl = '';
+    if (rawManual) {
+      const plain = await unprotectProxyManualUrlFromStorage(rawManual, options);
+      if (plain) {
+        try {
+          manualUrl = normalizeManualProxyUrl(plain);
+        } catch {
+          manualUrl = plain;
+        }
       }
     }
     runtimeProxyConfig = { mode, manualUrl };

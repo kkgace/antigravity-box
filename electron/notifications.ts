@@ -15,21 +15,45 @@ export interface NotifyDeps {
   send?: (title: string, body: string) => void;
 }
 
-/** 单实例通知门面:同一事件在一次会话内不重复轰炸。 */
+const MAX_GATE_ENTRIES = 256;
+const MAX_QUOTA_RESET_TRACKER_ENTRIES = 512;
+const RESET_GATE_RETENTION_MS = 2 * 3600_000;
+
+/** 单实例通知门面:同一事件在一次会话内不重复轰炸，并具备容量上限与陈旧键清理。 */
 class NotificationGate {
   private lastFired = new Map<string, number>();
-  fire(key: string, cooldownMs: number, show: () => void): boolean {
-    const now = Date.now();
-    const last = this.lastFired.get(key) ?? 0;
-    if (now - last < cooldownMs) return false;
+
+  constructor(private readonly maxEntries = MAX_GATE_ENTRIES) {}
+
+  fire(key: string, cooldownMs: number, show: () => void, now = Date.now()): boolean {
+    const last = this.lastFired.get(key);
+    if (last !== undefined && now - last < cooldownMs) return false;
+    if (this.lastFired.has(key)) {
+      this.lastFired.delete(key);
+    } else if (this.lastFired.size >= this.maxEntries) {
+      const oldestKey = this.lastFired.keys().next().value;
+      if (oldestKey !== undefined) this.lastFired.delete(oldestKey);
+    }
     this.lastFired.set(key, now);
     show();
     return true;
   }
+
+  /** 按条件裁剪过期或历史日期的冷却记录。 */
+  prune(shouldRemove: (key: string, firedAt: number) => boolean): void {
+    for (const [key, firedAt] of this.lastFired) {
+      if (shouldRemove(key, firedAt)) {
+        this.lastFired.delete(key);
+      }
+    }
+  }
+
   /** 清除某键的冷却(配额恢复健康后重新布防)。 */
   clear(key: string): void { this.lastFired.delete(key); }
   /** 清空全部冷却记录（测试用）。 */
   clearAll(): void { this.lastFired.clear(); }
+  /** 当前保留条目数（测试用）。 */
+  get size(): number { return this.lastFired.size; }
 }
 
 function showNotification(deps: NotifyDeps, title: string, body: string): void {
@@ -50,17 +74,50 @@ function showNotification(deps: NotifyDeps, title: string, body: string): void {
   notification.show();
 }
 
-const quotaGate = new NotificationGate();
-const resetGate = new NotificationGate();
-const budgetGate = new NotificationGate();
-const updateGate = new NotificationGate();
+const quotaGate = new NotificationGate(MAX_GATE_ENTRIES);
+const resetGate = new NotificationGate(MAX_GATE_ENTRIES);
+const budgetGate = new NotificationGate(32);
+const updateGate = new NotificationGate(64);
 
-const quotaResetTracker = new Map<string, { remaining: number; resetTime: string | null }>();
+const quotaResetTracker = new Map<string, { remaining: number; resetTime: string | null; updatedAt: number }>();
+
+function setQuotaResetTrackerEntry(
+  key: string,
+  entry: { remaining: number; resetTime: string | null; updatedAt: number },
+): void {
+  if (quotaResetTracker.has(key)) {
+    quotaResetTracker.delete(key);
+  } else if (quotaResetTracker.size >= MAX_QUOTA_RESET_TRACKER_ENTRIES) {
+    const oldestKey = quotaResetTracker.keys().next().value;
+    if (oldestKey !== undefined) quotaResetTracker.delete(oldestKey);
+  }
+  quotaResetTracker.set(key, entry);
+}
 
 /** 清空配额重置跟踪基线与去重闸门（仅供单元测试重置状态）。 */
 export function resetQuotaResetTrackerForTests(): void {
   quotaResetTracker.clear();
-  resetGate.clearAll?.();
+  resetGate.clearAll();
+  budgetGate.clearAll();
+  quotaGate.clearAll();
+  updateGate.clearAll();
+}
+
+/** 读取各通知追踪器当前条目数（仅供单元测试验证容量上限与日期清理）。 */
+export function getNotificationTrackerSizesForTests(): {
+  quotaResetTracker: number;
+  resetGate: number;
+  budgetGate: number;
+  quotaGate: number;
+  updateGate: number;
+} {
+  return {
+    quotaResetTracker: quotaResetTracker.size,
+    resetGate: resetGate.size,
+    budgetGate: budgetGate.size,
+    quotaGate: quotaGate.size,
+    updateGate: updateGate.size,
+  };
 }
 
 /**
@@ -107,6 +164,7 @@ export async function checkQuotaResetNotification(
 ): Promise<boolean> {
   if (!deps.enabled() || !resetNotifyEnabled) return false;
   let fired = false;
+  resetGate.prune((_key, firedAt) => nowMs - firedAt > RESET_GATE_RETENTION_MS);
   try {
     const list = await backend.accountList({ forceLive: false }) as { accounts?: Array<Record<string, any>> };
     const accounts = Array.isArray(list?.accounts) ? list.accounts : [];
@@ -125,7 +183,7 @@ export async function checkQuotaResetNotification(
           const resetTime = typeof win.resetTime === 'string' && win.resetTime.trim() ? win.resetTime : null;
           const trackKey = `${email.toLowerCase()}|${groupKey}|${win.period}`;
           const prev = quotaResetTracker.get(trackKey);
-          quotaResetTracker.set(trackKey, { remaining: win.remaining, resetTime });
+          setQuotaResetTrackerEntry(trackKey, { remaining: win.remaining, resetTime, updatedAt: nowMs });
           if (!prev) continue;
           const crossedResetAt = Boolean(prev.resetTime && !Number.isNaN(Date.parse(prev.resetTime)) && Date.parse(prev.resetTime) <= nowMs);
           const resetTimeChanged = Boolean(prev.resetTime && resetTime && prev.resetTime !== resetTime);
@@ -139,7 +197,7 @@ export async function checkQuotaResetNotification(
                 '配额已重置恢复',
                 `${email} 的 ${groupLabel}（${periodLabel}）配额已恢复至 ${Math.round(win.remaining * 100)}%。`,
               );
-            });
+            }, nowMs);
             if (didFire) fired = true;
           }
         }
@@ -151,34 +209,49 @@ export async function checkQuotaResetNotification(
 
 /** 每日费用预算预警：当日估算 USD 达到设定上限时每个自然日最多提醒一次。 */
 export async function checkDailyBudgetNotification(
-  backend: Backend,
+  backend: Pick<Backend, 'usageSummary'>,
   deps: NotifyDeps,
   dailyBudgetUsd: number,
   now = new Date(),
 ): Promise<boolean> {
   if (!deps.enabled() || !Number.isFinite(dailyBudgetUsd) || dailyBudgetUsd <= 0) return false;
   const dayKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+  const gateKey = `budget:${dayKey}`;
+  // 自然日切换时自动清理历史日期的预算门控键，防止长期运行累积。
+  budgetGate.prune((key) => key !== gateKey);
   try {
-    const summary = await backend.usageSummary({ period: 'today' }) as Record<string, any>;
-    const todayUsd = Number(
-      summary?.periods?.today?.summary?.totals?.estimated_usd
-      ?? summary?.periods?.today?.totals?.estimated_usd
-      ?? summary?.selected?.summary?.totals?.estimated_usd
-      ?? summary?.totals?.estimated_usd
-      ?? 0,
+    const summary = await backend.usageSummary({ period: 'today' }) as Record<string, any> | null | undefined;
+    if (!summary || typeof summary !== 'object') return false;
+    const hasError = Boolean(
+      summary.hasError ||
+      summary.has_error ||
+      summary.periods?.today?.hasError ||
+      summary.periods?.today?.summary?.hasError ||
+      summary.selected?.hasError ||
+      summary.selected?.summary?.hasError,
     );
-    if (!Number.isFinite(todayUsd) || todayUsd < dailyBudgetUsd) {
-      budgetGate.clear(`budget:${dayKey}`);
+    const rawUsd =
+      summary.periods?.today?.summary?.totals?.estimated_usd
+      ?? summary.periods?.today?.totals?.estimated_usd
+      ?? summary.selected?.summary?.totals?.estimated_usd
+      ?? summary.totals?.estimated_usd;
+    if (hasError || rawUsd === undefined || rawUsd === null) {
+      // L-05: 瞬时查询失败或数据不完整时保持原冷却门控，不清除当日已触发记录。
       return false;
     }
-    return budgetGate.fire(`budget:${dayKey}`, 24 * 3600_000, () => {
+    const todayUsd = Number(rawUsd);
+    if (!Number.isFinite(todayUsd) || todayUsd <= 0 || todayUsd < dailyBudgetUsd) {
+      // 同日内消费仅单调递增，瞬时返回 0 或低于阈值时不清除当日门控，杜绝重复弹框。
+      return false;
+    }
+    return budgetGate.fire(gateKey, 24 * 3600_000, () => {
       showNotification(
         deps,
         '今日费用已达预算上限',
         `今日估算消费 $${todayUsd.toFixed(2)}，已达到设定阈值 $${dailyBudgetUsd.toFixed(2)}。`,
       );
-    });
-  } catch { /* 用量扫描暂不可用时静默 */ }
+    }, now.getTime());
+  } catch { /* 用量扫描暂不可用时静默，保持原门控不清除 */ }
   return false;
 }
 

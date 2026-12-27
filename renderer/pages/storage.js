@@ -43,9 +43,21 @@ export async function renderStoragePage({ el, langIsEn, runWithSpinner }) {
     setTimeout(() => box.remove(), 15000);
   }
 
+  function bindRestoreButtons(onAfterRestore) {
+    for (const btn of root.querySelectorAll('.st-restore')) {
+      btn.onclick = () => runWithSpinner(btn, async () => {
+        if (!window.confirm(t('将把该快照中的缓存原样放回 Antigravity 数据目录。\n请确认已退出 Antigravity。继续?'))) return;
+        const r = await invoke('maintenance_restore', { snapshotId: btn.dataset.id });
+        stFlash(r.message || `${langIsEn() ? 'Restored snapshot ' : '已恢复快照 '}${btn.dataset.id}`);
+        await onAfterRestore();
+      });
+    }
+  }
+
   async function renderStorageHistory() {
     const { history } = await invoke('maintenance_history');
     el('st-result').innerHTML = `<h2 style="margin-top:6px;">${t('清理快照')}</h2>${stSnapshotTable(Array.isArray(history) ? history : [])}`;
+    bindRestoreButtons(renderStorageHistory);
   }
 
   async function renderStorageScan() {
@@ -86,14 +98,7 @@ export async function renderStoragePage({ el, langIsEn, runWithSpinner }) {
       stFlash(`${langIsEn() ? 'Cleaned' : '已清理'} ${fmtBytes(result.clearedBytes)} · ${result.moved} ${langIsEn() ? 'item(s) · snapshot ' : '个项目 · 快照 '}${result.snapshotId || '—'}${langIsEn() ? ' (restorable below)' : '(可在下方恢复)'}`);
       await renderStorageScan();
     });
-    for (const btn of root.querySelectorAll('.st-restore')) {
-      btn.onclick = () => runWithSpinner(`st-restore-${btn.dataset.id}`, async () => {
-        if (!window.confirm(t('将把该快照中的缓存原样放回 Antigravity 数据目录。\n请确认已退出 Antigravity。继续?'))) return;
-        const r = await invoke('maintenance_restore', { snapshotId: btn.dataset.id });
-        stFlash(r.message || `${langIsEn() ? 'Restored snapshot ' : '已恢复快照 '}${btn.dataset.id}`);
-        await renderStorageScan();
-      });
-    }
+    bindRestoreButtons(renderStorageScan);
   }
 
   el('st-scan').onclick = () => runWithSpinner('st-scan', renderStorageScan);

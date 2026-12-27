@@ -5,9 +5,17 @@
  * 2. IPC 来源帧（senderFrame.url）必须位于本应用 renderer 目录的校验。
  */
 import { lstat, realpath } from 'node:fs/promises';
-import { dirname, extname, isAbsolute, parse, resolve } from 'node:path';
+import { basename, dirname, extname, isAbsolute, parse, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isPathUnder, pathsEqual } from '../core/platform/paths.js';
+
+export const WINDOWS_PATH_RE = /[A-Za-z]:\\(?:[^\\\s'"]+\\)*[^\\\s'"]+/g;
+export const MAX_EXPORT_CONTENT_BYTES = 20 * 1024 * 1024;
+
+/** 脱敏错误消息中的 Windows 绝对路径（正确排除反斜杠与空白字符，避免在 Users 中的字母 s 处截断）。 */
+export function redactWindowsPaths(message: string, replacement = '[路径]'): string {
+  return String(message ?? '').replace(WINDOWS_PATH_RE, replacement);
+}
 
 export const BLOCKED_REVEAL_EXTENSIONS = new Set([
   '.exe', '.bat', '.cmd', '.com', '.ps1', '.psm1', '.psd1',
@@ -144,10 +152,58 @@ export function isTrustedRendererUrl(frameUrl: string | undefined, rendererRoot:
   try {
     const parsed = new URL(frameUrl);
     if (parsed.protocol !== 'file:') return false;
+    // Strip query/hash before converting to local filesystem path (e.g. splash.html?replay=1#dark-zh).
+    parsed.search = '';
+    parsed.hash = '';
     const localPath = resolve(fileURLToPath(parsed));
     const rootResolved = resolve(rendererRoot);
     return isPathUnder(localPath, rootResolved);
   } catch {
     return false;
   }
+}
+
+/** 强制校验 Electron IPC 事件来源帧必须来自受信任的本地 renderer 目录，否则抛错拒绝。 */
+export function assertTrustedSender(
+  event: { senderFrame?: { url?: string } | null } | null | undefined,
+  rendererRoot: string,
+): void {
+  if (!isTrustedRendererUrl(event?.senderFrame?.url, rendererRoot)) {
+    throw new Error('未受信任的调用来源');
+  }
+}
+
+/** 严格校验外部链接：仅允许无用户名/密码且具合法主机的 https:// URL。 */
+export function validateExternalHttpsUrl(rawUrl: unknown): string | null {
+  if (typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > 2048 || /[\x00-\x1f\x7f]/.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:') return null;
+    if (parsed.username || parsed.password) return null;
+    if (!parsed.hostname) return null;
+    return parsed.href;
+  } catch {
+    return null;
+  }
+}
+
+/** 校验并清洗 `agbox:exportJson` 载荷：对默认文件名执行 basename() 防路径穿越，并限制内容体积上限。 */
+export function sanitizeExportPayload(
+  defaultName: unknown,
+  content: unknown,
+  maxBytes = MAX_EXPORT_CONTENT_BYTES,
+): { ok: true; fileName: string; content: string } | { ok: false; error: string } {
+  if (typeof defaultName !== 'string' || typeof content !== 'string') {
+    return { ok: false, error: 'invalid export payload' };
+  }
+  const byteLength = Buffer.byteLength(content, 'utf8');
+  if (byteLength > maxBytes) {
+    return { ok: false, error: `导出内容超过体积上限（最大 ${Math.round(maxBytes / (1024 * 1024))} MB）` };
+  }
+  const rawBase = basename(defaultName.replace(/\\/g, '/').trim());
+  const cleaned = rawBase.replace(/[\x00-\x1f\x7f<>:"/\\|?*]/g, '_').replace(/^\.+/, '');
+  const fileName = !cleaned || cleaned === '.' || cleaned === '..' ? 'export.json' : cleaned.slice(0, 180);
+  return { ok: true, fileName, content };
 }

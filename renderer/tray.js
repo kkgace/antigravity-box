@@ -234,7 +234,7 @@ function renderAccounts() {
     <div class="card" style="margin-bottom:8px;padding:10px 12px;${a.id === accounts.activeId ? 'border-color:var(--accent)' : ''}">
       <div style="display:flex;align-items:center;gap:8px;">
         <span style="font-size:12px;font-weight:600;flex:1;overflow:hidden;text-overflow:ellipsis">${escapeHtml(maskEmail(a.email))}</span>
-        ${a.id === accounts.activeId ? `<span class="badge">${t('当前')}</span>` : `<button class="btn small" data-switch="${escapeHtml(a.id)}">${t('切换')}</button>`}
+        ${a.id === accounts.activeId ? `<span class="badge">${t('当前')}</span>` : `<button class="btn small" data-switch="${escapeHtml(a.id)}" data-email="${escapeHtml(maskEmail(a.email))}">${t('切换')}</button>`}
       </div>
       <div class="bar" style="margin-top:6px"><div class="${barClass(a.fiveHourRemaining / 100)}" style="width:${pct ?? 0}%"></div></div>
       <div style="font-size:11px;color:var(--fg-faint);margin-top:3px">${t('5h 剩余')} ${pct === null ? '—' : pct + '%'}${weekly !== null ? ` · ${t('周剩余')} ${weekly}%` : ''}</div>
@@ -242,6 +242,8 @@ function renderAccounts() {
   }).join('');
   for (const btn of el('content').querySelectorAll('[data-switch]')) {
     btn.onclick = async () => {
+      const targetLabel = btn.dataset.email || btn.dataset.switch || '';
+      if (!window.confirm(`${t('确认切换账号？请先退出 Antigravity 再继续。')}${targetLabel ? `\n${targetLabel}` : ''}`)) return;
       btn.disabled = true;
       try { await invoke('account_switch', { id: btn.dataset.switch }); await refresh(); render(); }
       catch (e) { el('conn').textContent = e.message; }
@@ -327,10 +329,14 @@ el('open-main').onclick = async () => {
 };
 for (const btn of document.querySelectorAll('.menu-lang')) {
   btn.onclick = async () => {
-    await invoke('config_set', { patch: { language: btn.dataset.lang } });
-    config = await invoke('config_get');
-    applyLang();
-    render();
+    try {
+      await invoke('language_set', { language: btn.dataset.lang });
+      config = await invoke('config_get');
+      applyLang();
+      render();
+    } catch (e) {
+      el('conn').textContent = e.message;
+    }
   };
 }
 el('menu-hud').onchange = async () => {
@@ -345,7 +351,19 @@ el('tab-quota').onclick = () => setMode('quota');
 el('tab-usage').onclick = () => setMode('usage');
 el('tab-accounts').onclick = () => setMode('accounts');
 
+async function refreshIfVisible() {
+  if (document.hidden || document.visibilityState !== 'visible') return;
+  await refresh();
+  render();
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) {
+    void refreshIfVisible();
+  }
+});
+
 await refresh();
 applyLang();
 setMode('quota');
-setInterval(refresh, 60_000);
+setInterval(() => { void refreshIfVisible(); }, 60_000);

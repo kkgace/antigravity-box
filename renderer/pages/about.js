@@ -4,9 +4,13 @@ import { t } from '../i18n.js';
 
 const updateState = { lastCheck: null, downloaded: null };
 
-function describeUpdateStatus(up, langIsEn) {
-  if (up.status === 'available') return `${t('发现新版本')}: v${escapeHtml(up.latestVersion ?? '')}`;
-  if (up.status === 'up-to-date') return t('当前已是最新版本');
+export function describeUpdateStatus(up, langIsEn) {
+  if (!up || typeof up !== 'object') return '';
+  if (up.status === 'available') return `${escapeHtml(t('发现新版本'))}: v${escapeHtml(up.latestVersion ?? '')}`;
+  if (up.status === 'up-to-date') {
+    const cur = up.currentVersion ? ` (v${escapeHtml(up.currentVersion)})` : '';
+    return `${escapeHtml(t('当前已是最新版本'))}${cur}`;
+  }
   if (up.status === 'no-repo') return langIsEn() ? 'Update source not configured' : '未配置更新源';
   if (up.status === 'no-asset') return langIsEn() ? 'No Windows installer in latest release' : '最新 Release 无 Windows 安装包';
   return langIsEn() ? 'Update check failed' : '检查更新失败';
@@ -20,7 +24,7 @@ export async function renderAboutPage({ state, el, langIsEn, runWithSpinner }) {
   const up = updateState.lastCheck;
   root.innerHTML = `
     <h1>${t('关于')}</h1>
-    <p class="page-sub">AntigravityBox v${escapeHtml(boxVersion || '0.2.4')}</p>
+    <p class="page-sub">AntigravityBox v${escapeHtml(boxVersion || up?.currentVersion || '0.2.4')}</p>
     <div class="card">
       <table>
         <tr><td>${t('检测到的 Antigravity 版本')}</td><td>${escapeHtml(state.status?.appVersion ?? t('未知'))}</td></tr>
@@ -35,9 +39,10 @@ export async function renderAboutPage({ state, el, langIsEn, runWithSpinner }) {
       <h2>${t('检查更新')}</h2>
       <div class="setting-row" style="border-bottom:none;">
         <div class="info">
-          <div class="title" id="up-status">${up ? describeUpdateStatus(up, langIsEn) : (cfg.updateRepo ? t('尚未检查') : t('更新源(GitHub 仓库)') + ': —')}</div>
+          <div class="title" id="up-status">${up ? describeUpdateStatus(up, langIsEn) : (cfg.updateRepo ? escapeHtml(t('尚未检查')) : escapeHtml(t('更新源(GitHub 仓库)')) + ': —')}</div>
           <div class="desc" id="up-notes">${up?.notes ? escapeHtml(up.notes) : escapeHtml(t('自动检查更新') + ': ' + (cfg.updateAutoCheck ? (langIsEn() ? 'on' : '开') : (langIsEn() ? 'off' : '关')))}</div>
-          ${Array.isArray(up?.noteLines) && up.noteLines.length ? `<ul class="release-notes">${up.noteLines.map(l => `<li>${escapeHtml(l.text)}</li>`).join('')}</ul>` : ''}
+          ${up?.assetName ? `<div class="desc" id="up-asset">${escapeHtml(up.assetName)}</div>` : ''}
+          ${Array.isArray(up?.noteLines) && up.noteLines.length ? `<ul class="release-notes">${up.noteLines.map(l => `<li>${escapeHtml(l?.text ?? '')}</li>`).join('')}</ul>` : ''}
         </div>
         <div class="actions" style="display:flex;gap:8px;">
           ${updateState.downloaded?.ok ? `<button class="btn primary" id="up-install">${t('安装更新')}</button>` : ''}

@@ -14,7 +14,13 @@ import { HudService } from './hud.js';
 import { autoCheckIfDue } from './update.js';
 import { checkQuotaThresholdNotification, checkQuotaResetNotification, checkDailyBudgetNotification, notifyUpdateAvailable, type NotifyDeps } from './notifications.js';
 import { cacheDir, defaultGeminiDir, stateDir } from '../windows/paths.js';
-import { isTrustedRendererUrl, validateRevealPath } from './security.js';
+import {
+  assertTrustedSender,
+  isTrustedRendererUrl,
+  sanitizeExportPayload,
+  validateExternalHttpsUrl,
+  validateRevealPath,
+} from './security.js';
 import { isApplicationRunning } from '../core/discovery.js';
 import { launchWithDebugPort } from '../windows/lifecycle.js';
 import { createElectronSplashManager, type SplashLifecycleController } from './splash.js';
@@ -35,6 +41,28 @@ if (!gotLock) {
   let tray: Tray | null = null;
   let splash: SplashLifecycleController | null = null;
   let isQuitting = false;
+  let shutdownCompleted = false;
+  const QUIT_SHUTDOWN_TIMEOUT_MS = 3000;
+
+  function hardenWindowNavigation(win: BrowserWindow, allowExternalWindowOpen: boolean) {
+    win.webContents.setWindowOpenHandler(({ url }) => {
+      if (allowExternalWindowOpen) {
+        const safeUrl = validateExternalHttpsUrl(url);
+        if (safeUrl) void shell.openExternal(safeUrl);
+      }
+      return { action: 'deny' };
+    });
+    win.webContents.on('will-navigate', (event, url) => {
+      if (!isTrustedRendererUrl(url, rendererRoot)) {
+        event.preventDefault();
+      }
+    });
+    win.webContents.on('will-redirect', (event, url) => {
+      if (!isTrustedRendererUrl(url, rendererRoot)) {
+        event.preventDefault();
+      }
+    });
+  }
 
   function getAliveMainWindow(): BrowserWindow | null {
     return mainWindow && !mainWindow.isDestroyed() ? mainWindow : null;
@@ -148,10 +176,7 @@ if (!gotLock) {
     win.on('closed', () => {
       if (mainWindow === win) mainWindow = null;
     });
-    win.webContents.setWindowOpenHandler(({ url }) => {
-      if (url.startsWith('https://')) void shell.openExternal(url);
-      return { action: 'deny' };
-    });
+    hardenWindowNavigation(win, true);
     return win;
   }
 
@@ -175,6 +200,7 @@ if (!gotLock) {
       },
     });
     win.loadFile(join(rendererRoot, 'tray.html'));
+    hardenWindowNavigation(win, false);
     win.on('blur', () => {
       if (!win.isDestroyed() && win.isVisible()) win.hide();
     });
@@ -356,19 +382,21 @@ if (!gotLock) {
   app.whenReady().then(() => {
     backend = new Backend();
 
-    ipcMain.handle('agbox:invoke', async (_event, command: unknown, payload: unknown) => {
+    ipcMain.handle('agbox:invoke', async (event, command: unknown, payload: unknown) => {
+      assertTrustedSender(event, rendererRoot);
       if (typeof command !== 'string') return { ok: false, error: 'invalid command' };
       if (!route) return { ok: false, error: 'backend not ready' };
       return route(command, payload);
     });
-    ipcMain.handle('agbox:openExternal', async (_event, url: unknown) => {
-      if (typeof url === 'string' && /^https:\/\//.test(url)) await shell.openExternal(url);
+    ipcMain.handle('agbox:openExternal', async (event, url: unknown) => {
+      assertTrustedSender(event, rendererRoot);
+      const safeUrl = validateExternalHttpsUrl(url);
+      if (!safeUrl) return { ok: false, error: '仅允许打开合法的 HTTPS 外部链接' };
+      await shell.openExternal(safeUrl);
       return { ok: true };
     });
     ipcMain.handle('agbox:revealPath', async (event, targetPath: unknown) => {
-      if (!isTrustedRendererUrl(event.senderFrame?.url, rendererRoot)) {
-        return { ok: false, error: '未受信任的调用来源' };
-      }
+      assertTrustedSender(event, rendererRoot);
       const allowedRoots = [
         backend?.stateDir ?? stateDir(),
         cacheDir(),
@@ -383,16 +411,33 @@ if (!gotLock) {
       shell.showItemInFolder(checked.realPath);
       return { ok: true };
     });
-    ipcMain.handle('agbox:theme', () => nativeTheme.shouldUseDarkColors ? 'dark' : 'light');
-    ipcMain.handle('agbox:getAutostart', () => app.getLoginItemSettings().openAtLogin);
-    ipcMain.handle('agbox:setAutostart', (_e, enabled: unknown) => {
+    ipcMain.handle('agbox:theme', (event) => {
+      assertTrustedSender(event, rendererRoot);
+      return nativeTheme.shouldUseDarkColors ? 'dark' : 'light';
+    });
+    ipcMain.handle('agbox:getAutostart', (event) => {
+      assertTrustedSender(event, rendererRoot);
+      return app.getLoginItemSettings().openAtLogin;
+    });
+    ipcMain.handle('agbox:setAutostart', (event, enabled: unknown) => {
+      assertTrustedSender(event, rendererRoot);
       app.setLoginItemSettings({ openAtLogin: enabled === true });
       return { openAtLogin: enabled === true };
     });
-    ipcMain.handle('agbox:openMainWindow', () => { showMainWindow(); return { ok: true }; });
-    ipcMain.handle('agbox:quitApp', () => { app.quit(); return { ok: true }; });
-    ipcMain.handle('agbox:exportJson', async (_e, defaultName: unknown, content: unknown, filter: unknown) => {
-      if (typeof defaultName !== 'string' || typeof content !== 'string') return { ok: false, error: 'invalid export payload' };
+    ipcMain.handle('agbox:openMainWindow', (event) => {
+      assertTrustedSender(event, rendererRoot);
+      showMainWindow();
+      return { ok: true };
+    });
+    ipcMain.handle('agbox:quitApp', (event) => {
+      assertTrustedSender(event, rendererRoot);
+      app.quit();
+      return { ok: true };
+    });
+    ipcMain.handle('agbox:exportJson', async (event, defaultName: unknown, content: unknown, filter: unknown) => {
+      assertTrustedSender(event, rendererRoot);
+      const checked = sanitizeExportPayload(defaultName, content);
+      if (!checked.ok) return { ok: false, error: checked.error };
       const aliveMain = getAliveMainWindow();
       const aliveTray = getAliveTrayWindow();
       const target = aliveMain && aliveMain.isVisible() ? aliveMain : (aliveMain ?? aliveTray);
@@ -400,15 +445,20 @@ if (!gotLock) {
       const safeFilter = filter && typeof filter === 'object'
         ? (filter as { name?: unknown; extensions?: unknown[] })
         : null;
-      const filters = safeFilter && typeof safeFilter.name === 'string' && Array.isArray(safeFilter.extensions)
-        ? [{ name: safeFilter.name, extensions: safeFilter.extensions.filter(x => typeof x === 'string') as string[] }]
+      const validExts = safeFilter && Array.isArray(safeFilter.extensions)
+        ? safeFilter.extensions
+            .filter((x): x is string => typeof x === 'string' && /^[a-z0-9]{1,12}$/i.test(x.trim()))
+            .map(x => x.trim().toLowerCase())
+        : [];
+      const filters = safeFilter && typeof safeFilter.name === 'string' && validExts.length > 0
+        ? [{ name: safeFilter.name.slice(0, 64), extensions: validExts }]
         : [{ name: 'JSON', extensions: ['json'] }];
       const result = await dialog.showSaveDialog(target, {
-        defaultPath: defaultName,
+        defaultPath: checked.fileName,
         filters,
       });
       if (result.canceled || !result.filePath) return { ok: true, canceled: true };
-      await writeFile(result.filePath, content, 'utf8');
+      await writeFile(result.filePath, checked.content, 'utf8');
       return { ok: true, canceled: false };
     });
 
@@ -434,8 +484,9 @@ if (!gotLock) {
       backend.target.appPath,
       backend.target.profile,
       defaultGeminiDir(),
-      stateDir(),
+      backend.stateDir,
       broadcastHudStatus,
+      backend.configStore,
     );
     backend.remoteSessionsProvider = () => hud?.getRemoteSessionsSnapshot() ?? [];
 
@@ -473,7 +524,10 @@ if (!gotLock) {
     if (tray === null) app.quit();
   });
 
-  app.on('before-quit', () => {
+  app.on('before-quit', (event) => {
+    if (shutdownCompleted) return;
+    event.preventDefault();
+    if (isQuitting) return;
     isQuitting = true;
     if (quotaTimer) { clearInterval(quotaTimer); quotaTimer = null; }
     if (followTimer) { clearInterval(followTimer); followTimer = null; }
@@ -481,8 +535,22 @@ if (!gotLock) {
     if (notifyTimer) { clearInterval(notifyTimer); notifyTimer = null; }
     globalShortcut.unregisterAll();
     splash?.dispose();
-    void hud?.stop();
-    void backend?.shutdown();
+
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    void Promise.race([
+      Promise.allSettled([
+        hud ? hud.stop() : Promise.resolve(),
+        backend ? backend.shutdown() : Promise.resolve(),
+      ]),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, QUIT_SHUTDOWN_TIMEOUT_MS);
+      }),
+    ]).finally(() => {
+      if (timer) { clearTimeout(timer); timer = null; }
+      try { tray?.destroy(); } catch { /* 忽略托盘销毁异常 */ }
+      shutdownCompleted = true;
+      app.exit(0);
+    });
   });
 
   process.on('unhandledRejection', (reason) => {

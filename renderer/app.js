@@ -33,7 +33,7 @@ const state = {
   usagePeriodPopover: false,
   config: null,
   recommend: null,
-  quotaCollapsed: false,
+  quotaCollapsed: null,
   quotaHistoryRange: 24,
   convQuery: '',
   convSort: 'recent',
@@ -938,12 +938,14 @@ function renderConversations() {
 
 /* ---------------- Accounts & 统一账号管理弹窗 ---------------- */
 
-const MONITORED_OPTIONS = [
-  ['all', t('主力共享池(Gemini + Claude/GPT)')],
-  ['gemini_all', t('Gemini 全系(含独立高阶周配额)')],
-  ['gemini', t('仅基础 Gemini 池')],
-  ['claude', t('仅 Claude/GPT 池')],
-];
+function getMonitoredOptions() {
+  return [
+    ['all', t('主力共享池(Gemini + Claude/GPT)')],
+    ['gemini_all', t('Gemini 全系(含独立高阶周配额)')],
+    ['gemini', t('仅基础 Gemini 池')],
+    ['claude', t('仅 Claude/GPT 池')],
+  ];
+}
 
 function openManageAccountsModal() {
   el('ac-manage-mask')?.remove();
@@ -1043,7 +1045,7 @@ async function renderAccounts() {
   const root = el('page-accounts');
   const data = state.accounts;
   const recovery = data?.recovery;
-  if (!('quotaCollapsed' in state)) {
+  if (state.quotaCollapsed === null) {
     try { state.quotaCollapsed = localStorage.getItem('agbox.quotaCollapsed') === '1'; } catch { state.quotaCollapsed = false; }
   }
   root.innerHTML = `
@@ -1104,14 +1106,14 @@ async function renderAccounts() {
     await renderAccounts();
   });
   for (const btn of root.querySelectorAll('[data-switch]')) {
-    btn.onclick = () => runWithSpinner(null, async () => {
+    btn.onclick = () => runWithSpinner(btn, async () => {
       await invoke('account_switch', { id: btn.dataset.switch });
       await refreshAccounts();
       await renderAccounts();
     });
   }
   for (const btn of root.querySelectorAll('[data-qrefresh]')) {
-    btn.onclick = () => runWithSpinner(null, async () => {
+    btn.onclick = () => runWithSpinner(btn, async () => {
       await invoke('quota_refresh', { id: btn.dataset.qrefresh });
       await refreshAccounts();
       await renderAccounts();
@@ -1200,7 +1202,7 @@ function renderAutoSwitch(cfg, recommend) {
         </label>
         <label>${t('监测模型范围')}
           <select id="as-monitored">
-            ${MONITORED_OPTIONS.map(([v, label]) => `<option value="${v}" ${monitored === v ? 'selected' : ''}>${label}</option>`).join('')}
+            ${getMonitoredOptions().map(([v, label]) => `<option value="${v}" ${monitored === v ? 'selected' : ''}>${escapeHtml(label)}</option>`).join('')}
           </select>
         </label>
         <label>${t('触发切换阈值')} <span class="pct">%</span>
@@ -1597,7 +1599,21 @@ function renderAbout() {
 
 /* ---------------- 公共刷新与引导 ---------------- */
 
-async function runWithSpinner(_btnId, fn) {
+const activeSpinnerLocks = new Set();
+
+async function runWithSpinner(btnId, fn) {
+  const btn = typeof btnId === 'string'
+    ? el(btnId)
+    : (btnId && typeof btnId === 'object' ? btnId : null);
+  const lockKey = typeof btnId === 'string' ? btnId : btn;
+  if (lockKey && activeSpinnerLocks.has(lockKey)) return;
+  if (lockKey) activeSpinnerLocks.add(lockKey);
+  const hasDisabledProp = Boolean(btn && 'disabled' in btn);
+  const wasDisabled = hasDisabledProp ? Boolean(btn.disabled) : false;
+  if (hasDisabledProp) {
+    btn.disabled = true;
+    btn.setAttribute?.('aria-busy', 'true');
+  }
   try {
     await fn();
   } catch (error) {
@@ -1606,6 +1622,12 @@ async function runWithSpinner(_btnId, fn) {
     box.textContent = `${t('操作失败:')}${error.message}`;
     document.querySelector('.page.active')?.prepend(box);
     setTimeout(() => box.remove(), 6000);
+  } finally {
+    if (lockKey) activeSpinnerLocks.delete(lockKey);
+    if (hasDisabledProp) {
+      btn.disabled = wasDisabled;
+      btn.removeAttribute?.('aria-busy');
+    }
   }
 }
 

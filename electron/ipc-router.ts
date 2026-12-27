@@ -18,6 +18,7 @@ import {
   handleAccountScanLocal,
   type AccountTransferDialogHost,
 } from './ipc-account-guards.js';
+import { redactWindowsPaths } from './security.js';
 
 type Handler = (payload: any) => Promise<Record<string, unknown>>;
 
@@ -32,9 +33,7 @@ export interface RouterHooks {
 
 function sanitize(error: unknown): string {
   const msg = error instanceof Error ? error.message : String(error);
-  return sanitizeError(msg)
-    .replace(/[A-Za-z]:\\(?:[^\\s'"]+\\)*[^\\s'"]+/g, '[路径]')
-    .slice(0, 200);
+  return redactWindowsPaths(sanitizeError(msg), '[路径]').slice(0, 200);
 }
 
 export function createRouter(backend: Backend, hud?: HudService, hooks: RouterHooks = {}) {
@@ -317,8 +316,19 @@ export function createRouter(backend: Backend, hud?: HudService, hooks: RouterHo
       return await hooks.launchAntigravity();
     },
     language_set: async (p) => {
-      if (!hud) throw new Error('HUD 服务尚未启动');
-      return hud.setLanguage(String(p?.language ?? 'system'));
+      const target = String(p?.language ?? 'system').trim() || 'system';
+      if (hud) {
+        try {
+          return await hud.setLanguage(target);
+        } catch {
+          // HUD 尚未启动时回退写入偏好并更新后端语言
+        }
+      }
+      await backend.savePreferences({ language: target });
+      const { resolveLocale, setActiveLocale } = await import('../core/i18n.js');
+      const locale = resolveLocale(target);
+      setActiveLocale(locale);
+      return { locale };
     },
     hud_safe_relaunch: async () => {
       const { safeRelaunchForDebug } = await import('../windows/lifecycle.js');

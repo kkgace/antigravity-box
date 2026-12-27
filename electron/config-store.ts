@@ -1,0 +1,303 @@
+/**
+ * AntigravityBox — 统一配置持久化服务（Electron 主进程 Backend 与 HudService 共用）。
+ * M-09 加固：
+ * 1. 按 stateDir 维护共享串行 Promise 队列锁，消除 Backend / HudService 并发读写覆盖；
+ * 2. 对 runtime-preferences.json 与 config.json 实施严格字段白名单与类型校验，过滤未知键；
+ * 3. 提供安全同步冷启动读取与异步队列化读写，避免冷启动早期缓存竞态。
+ */
+import { readFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { atomicJson, readOptionalJson } from '../core/files.js';
+import { OWN_REPO_SLUG } from '../core/repo-config.js';
+import { ensurePrivateDirAcl } from '../windows/dpapi.js';
+import { resolveAllowedUpdateRepo } from './update-core.js';
+
+export interface RuntimePreferencesData {
+  language?: string;
+  hudEnabled?: boolean;
+  skinEnhance?: boolean;
+  bootSplash?: boolean;
+  quotaRefreshIntervalMinutes?: number;
+  followAntigravity?: boolean;
+  autoLaunchAntigravity?: boolean;
+  privacyMaskEnabled?: boolean;
+  updateAutoCheck?: boolean;
+  updateRepo?: string;
+  themeMode?: 'system' | 'light' | 'dark';
+  notificationsEnabled?: boolean;
+  quotaResetNotifyEnabled?: boolean;
+  dailyBudgetUsd?: number;
+  hotkeyEnabled?: boolean;
+}
+
+export interface ConfigJsonPatch {
+  schema?: number;
+  appLanguage?: string;
+  hudEnabled?: boolean;
+  skinEnhance?: boolean;
+  quotaRefreshMinutes?: number;
+  antigravityProxyMode?: 'off' | 'system' | 'manual';
+  antigravityProxyManualUrl?: string;
+}
+
+export const ALLOWED_RUNTIME_PREFERENCE_KEYS: ReadonlySet<string> = new Set([
+  'language',
+  'hudEnabled',
+  'skinEnhance',
+  'bootSplash',
+  'quotaRefreshIntervalMinutes',
+  'followAntigravity',
+  'autoLaunchAntigravity',
+  'privacyMaskEnabled',
+  'updateAutoCheck',
+  'updateRepo',
+  'themeMode',
+  'notificationsEnabled',
+  'quotaResetNotifyEnabled',
+  'dailyBudgetUsd',
+  'hotkeyEnabled',
+]);
+
+export const ALLOWED_CONFIG_JSON_PATCH_KEYS: ReadonlySet<string> = new Set([
+  'schema',
+  'appLanguage',
+  'hudEnabled',
+  'skinEnhance',
+  'quotaRefreshMinutes',
+  'antigravityProxyMode',
+  'antigravityProxyManualUrl',
+]);
+
+function normalizeLanguageValue(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 32 || !/^[A-Za-z0-9_-]+$/.test(trimmed)) return undefined;
+  return trimmed;
+}
+
+/** 严格按白名单与类型清洗 runtime-preferences.json 载荷。 */
+export function sanitizeRuntimePreferencesPatch(
+  raw: Record<string, unknown>,
+  options?: { strictUpdateRepo?: boolean },
+): RuntimePreferencesData {
+  const out: RuntimePreferencesData = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+
+  if (options?.strictUpdateRepo && raw.updateRepo !== undefined) {
+    if (!resolveAllowedUpdateRepo(raw.updateRepo)) {
+      throw new Error(`仅允许使用官方更新仓库 ${OWN_REPO_SLUG}`);
+    }
+    out.updateRepo = OWN_REPO_SLUG;
+  } else if (raw.updateRepo !== undefined && resolveAllowedUpdateRepo(raw.updateRepo)) {
+    out.updateRepo = OWN_REPO_SLUG;
+  }
+
+  const lang = normalizeLanguageValue(raw.language);
+  if (lang !== undefined) out.language = lang;
+
+  if (typeof raw.hudEnabled === 'boolean') out.hudEnabled = raw.hudEnabled;
+  if (typeof raw.skinEnhance === 'boolean') out.skinEnhance = raw.skinEnhance;
+  if (typeof raw.bootSplash === 'boolean') out.bootSplash = raw.bootSplash;
+  if (typeof raw.followAntigravity === 'boolean') out.followAntigravity = raw.followAntigravity;
+  if (typeof raw.autoLaunchAntigravity === 'boolean') out.autoLaunchAntigravity = raw.autoLaunchAntigravity;
+  if (typeof raw.privacyMaskEnabled === 'boolean') out.privacyMaskEnabled = raw.privacyMaskEnabled;
+  if (typeof raw.updateAutoCheck === 'boolean') out.updateAutoCheck = raw.updateAutoCheck;
+  if (typeof raw.notificationsEnabled === 'boolean') out.notificationsEnabled = raw.notificationsEnabled;
+  if (typeof raw.quotaResetNotifyEnabled === 'boolean') out.quotaResetNotifyEnabled = raw.quotaResetNotifyEnabled;
+  if (typeof raw.hotkeyEnabled === 'boolean') out.hotkeyEnabled = raw.hotkeyEnabled;
+
+  if (typeof raw.quotaRefreshIntervalMinutes === 'number' && Number.isFinite(raw.quotaRefreshIntervalMinutes)) {
+    out.quotaRefreshIntervalMinutes = Math.max(0, Math.min(1440, raw.quotaRefreshIntervalMinutes));
+  }
+  if (raw.themeMode === 'system' || raw.themeMode === 'light' || raw.themeMode === 'dark') {
+    out.themeMode = raw.themeMode;
+  }
+  if (typeof raw.dailyBudgetUsd === 'number' && Number.isFinite(raw.dailyBudgetUsd)) {
+    out.dailyBudgetUsd = raw.dailyBudgetUsd > 0 ? Math.round(raw.dailyBudgetUsd * 100) / 100 : 0;
+  }
+
+  return out;
+}
+
+/** 严格按白名单清洗 config.json 增量补丁。 */
+export function sanitizeConfigJsonPatch(raw: Record<string, unknown>): ConfigJsonPatch {
+  const out: ConfigJsonPatch = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+
+  if (typeof raw.schema === 'number' && Number.isInteger(raw.schema) && raw.schema >= 1 && raw.schema <= 10) {
+    out.schema = raw.schema;
+  }
+  const appLang = normalizeLanguageValue(raw.appLanguage);
+  if (appLang !== undefined) out.appLanguage = appLang;
+  if (typeof raw.hudEnabled === 'boolean') out.hudEnabled = raw.hudEnabled;
+  if (typeof raw.skinEnhance === 'boolean') out.skinEnhance = raw.skinEnhance;
+  if (typeof raw.quotaRefreshMinutes === 'number' && Number.isFinite(raw.quotaRefreshMinutes)) {
+    out.quotaRefreshMinutes = Math.max(0, Math.min(1440, Math.floor(raw.quotaRefreshMinutes)));
+  }
+  if (
+    raw.antigravityProxyMode === 'off' ||
+    raw.antigravityProxyMode === 'system' ||
+    raw.antigravityProxyMode === 'manual'
+  ) {
+    out.antigravityProxyMode = raw.antigravityProxyMode;
+  }
+  if (typeof raw.antigravityProxyManualUrl === 'string') {
+    out.antigravityProxyManualUrl = raw.antigravityProxyManualUrl.trim();
+  }
+
+  return out;
+}
+
+function readJsonSyncSafe<T>(filePath: string): T | null {
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as T) : null;
+  } catch {
+    return null;
+  }
+}
+
+export class ConfigStore {
+  readonly stateDir: string;
+  private queue: Promise<void> = Promise.resolve();
+
+  constructor(stateDir: string) {
+    this.stateDir = resolve(stateDir);
+  }
+
+  get runtimePreferencesPath(): string {
+    return join(this.stateDir, 'runtime-preferences.json');
+  }
+
+  get configJsonPath(): string {
+    return join(this.stateDir, 'config.json');
+  }
+
+  get pricingPreferencesPath(): string {
+    return join(this.stateDir, 'pricing-preferences.json');
+  }
+
+  /** 将读写操作排入该 stateDir 专属串行队列，保证不会互相覆盖且单次异常不阻塞后续队列。 */
+  enqueue<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.queue.then(task, task);
+    this.queue = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
+  /** 同步冷启动安全读取（用于构造函数早期初始化缓存，绝不抛错）。 */
+  readRuntimePreferencesSync(): RuntimePreferencesData {
+    const raw = readJsonSyncSafe<Record<string, unknown>>(this.runtimePreferencesPath);
+    return raw ? sanitizeRuntimePreferencesPatch(raw) : {};
+  }
+
+  readPricingPreferencesSync(): { enabled: boolean } | null {
+    const raw = readJsonSyncSafe<Record<string, unknown>>(this.pricingPreferencesPath);
+    return raw ? { enabled: raw.enabled === true } : null;
+  }
+
+  async readRuntimePreferences(): Promise<RuntimePreferencesData> {
+    return this.enqueue(async () => {
+      const raw = await readOptionalJson<Record<string, unknown>>(
+        this.runtimePreferencesPath,
+        'runtime-preferences.json',
+      );
+      return raw ? sanitizeRuntimePreferencesPatch(raw) : {};
+    });
+  }
+
+  async readConfigJson(): Promise<Record<string, unknown> | null> {
+    return this.enqueue(async () => {
+      const raw = await readOptionalJson<Record<string, unknown>>(this.configJsonPath, 'config.json');
+      return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : null;
+    });
+  }
+
+  async readPricingPreferences(): Promise<{ enabled: boolean } | null> {
+    return this.enqueue(async () => {
+      const raw = await readOptionalJson<Record<string, unknown>>(
+        this.pricingPreferencesPath,
+        'pricing-preferences.json',
+      );
+      return raw ? { enabled: raw.enabled === true } : null;
+    });
+  }
+
+  async savePricingPreferences(enabled: boolean): Promise<void> {
+    return this.enqueue(async () => {
+      await ensurePrivateDirAcl(this.stateDir);
+      await atomicJson(this.pricingPreferencesPath, { enabled: enabled === true });
+    });
+  }
+
+  /**
+   * 原子合并并持久化 runtime-preferences.json（严格白名单），
+   * 可选同步写入 config.json（与 HUD 诊断兼容）。
+   */
+  async updateRuntimePreferences(
+    patch: Record<string, unknown>,
+    options?: {
+      strictUpdateRepo?: boolean;
+      syncConfigJsonIfSchema2?: boolean;
+    },
+  ): Promise<RuntimePreferencesData> {
+    const cleanPatch = sanitizeRuntimePreferencesPatch(patch, {
+      strictUpdateRepo: options?.strictUpdateRepo,
+    });
+    return this.enqueue(async () => {
+      const rawCurrent = await readOptionalJson<Record<string, unknown>>(
+        this.runtimePreferencesPath,
+        'runtime-preferences.json',
+      );
+      const current = rawCurrent ? sanitizeRuntimePreferencesPatch(rawCurrent) : {};
+      const next: RuntimePreferencesData = {
+        ...current,
+        ...cleanPatch,
+        updateRepo: OWN_REPO_SLUG,
+      };
+      await ensurePrivateDirAcl(this.stateDir);
+      await atomicJson(this.runtimePreferencesPath, next);
+
+      if (options?.syncConfigJsonIfSchema2) {
+        const cfg = await readOptionalJson<Record<string, unknown>>(this.configJsonPath, 'config.json');
+        if (cfg && typeof cfg === 'object' && !Array.isArray(cfg) && (cfg.schema === undefined || cfg.schema === 2)) {
+          const cfgPatch = sanitizeConfigJsonPatch({
+            ...(typeof cleanPatch.hudEnabled === 'boolean' ? { hudEnabled: cleanPatch.hudEnabled } : {}),
+            ...(typeof cleanPatch.skinEnhance === 'boolean' ? { skinEnhance: cleanPatch.skinEnhance } : {}),
+            ...(typeof cleanPatch.language === 'string' ? { appLanguage: cleanPatch.language } : {}),
+          });
+          if (Object.keys(cfgPatch).length > 0) {
+            await atomicJson(this.configJsonPath, { ...cfg, ...cfgPatch });
+          }
+        }
+      }
+      return next;
+    });
+  }
+
+  /** 串行队列保护下原子更新 config.json（仅接受白名单字段，异常向上传播不吞错）。 */
+  async updateConfigJson(patch: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const cleanPatch = sanitizeConfigJsonPatch(patch);
+    return this.enqueue(async () => {
+      const rawCurrent = await readOptionalJson<Record<string, unknown>>(this.configJsonPath, 'config.json');
+      const current = rawCurrent && typeof rawCurrent === 'object' && !Array.isArray(rawCurrent) ? rawCurrent : {};
+      const next = { ...current, ...cleanPatch };
+      await ensurePrivateDirAcl(this.stateDir);
+      await atomicJson(this.configJsonPath, next);
+      return next;
+    });
+  }
+}
+
+const storesByDir = new Map<string, ConfigStore>();
+
+/** 按规范化 stateDir 返回共享的 ConfigStore 单例，确保 Backend 与 HudService 共用同一串行队列。 */
+export function getConfigStore(stateDir: string): ConfigStore {
+  const resolved = resolve(stateDir);
+  const key = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  let store = storesByDir.get(key);
+  if (!store) {
+    store = new ConfigStore(resolved);
+    storesByDir.set(key, store);
+  }
+  return store;
+}

@@ -15,7 +15,12 @@ import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { spawn } from 'node:child_process';
 import { resolveOutboundFetch } from '../core/proxy.js';
-import { formatReleaseNoteLines, type ReleaseNoteLine } from '../core/release-update-checker.js';
+import {
+  formatReleaseNoteLines,
+  isSafeWindowsInstallerAssetName,
+  WINDOWS_INSTALLER_ASSET_RE,
+  type ReleaseNoteLine,
+} from '../core/release-update-checker.js';
 import { OWN_REPO_SLUG } from '../core/repo-config.js';
 import { isPathUnder } from '../core/platform/paths.js';
 import { stateDir } from '../windows/paths.js';
@@ -48,7 +53,7 @@ const ALLOWED_DOWNLOAD_HOSTS = new Set([
   'codeload.github.com',
 ]);
 
-const SAFE_INSTALLER_ASSET_RE = /^AntigravityBox-Setup-[0-9A-Za-z._-]+-x64\.exe$/i;
+export const SAFE_INSTALLER_ASSET_RE = WINDOWS_INSTALLER_ASSET_RE;
 
 export interface UpdateCheckResult {
   status: 'up-to-date' | 'available' | 'no-repo' | 'no-asset' | 'error';
@@ -79,6 +84,7 @@ export interface UpdateRuntimeDeps {
   spawnImpl?: (command: string, args: string[]) => void;
   quitApp?: () => void;
   warn?: (message: string) => void;
+  now?: () => number;
 }
 
 /** 校验更新源仓库是否属于官方白名单（默认仅允许 `kkgace/antigravity-box`）。 */
@@ -89,13 +95,9 @@ export function resolveAllowedUpdateRepo(repo: unknown): string | null {
   return OWN_REPO_SLUG;
 }
 
-/** 严格校验 Windows 安装包资产名，阻断路径分隔符与 `..` 穿越。 */
+/** 严格校验 Windows 安装包资产名，统一复用 release-update-checker 规则并阻断路径分隔符与 `..` 穿越。 */
 export function isSafeInstallerAssetName(name: unknown): name is string {
-  if (typeof name !== 'string') return false;
-  if (!SAFE_INSTALLER_ASSET_RE.test(name)) return false;
-  if (name.includes('..') || name.includes('/') || name.includes('\\') || /[\x00-\x1f\x7f]/.test(name)) {
-    return false;
-  }
+  if (!isSafeWindowsInstallerAssetName(name)) return false;
   return basename(name) === name && win32Path.basename(name) === name;
 }
 
@@ -250,11 +252,16 @@ interface PendingUpdateState {
   dir: string;
 }
 
-let lastCheck: { at: number; repo: string; currentVersion: string; result: UpdateCheckResult } | null = null;
+const MAX_CHECK_CACHE_ENTRIES = 16;
+const lastCheckCache = new Map<string, { at: number; repo: string; currentVersion: string; result: UpdateCheckResult }>();
 let pendingUpdate: PendingUpdateState | null = null;
 
+export function buildUpdateCheckCacheKey(repo: string, currentVersion: string): string {
+  return `${String(repo ?? '').trim().toLowerCase()}::${String(currentVersion ?? '').trim()}`;
+}
+
 export function resetUpdateStateForTest(): void {
-  lastCheck = null;
+  lastCheckCache.clear();
   pendingUpdate = null;
 }
 
@@ -302,14 +309,17 @@ export async function checkForUpdateCore(
       notes: `更新源不在官方白名单内，仅允许官方仓库 ${OWN_REPO_SLUG}。`,
     };
   }
+  const nowMs = deps?.now ? deps.now() : Date.now();
+  const cacheKey = buildUpdateCheckCacheKey(allowedRepo, current);
+  const cached = lastCheckCache.get(cacheKey);
   if (
     !force &&
-    lastCheck &&
-    lastCheck.repo === allowedRepo &&
-    lastCheck.currentVersion === current &&
-    Date.now() - lastCheck.at < 10 * 60 * 1000
+    cached &&
+    cached.repo === allowedRepo &&
+    cached.currentVersion === current &&
+    nowMs - cached.at < 10 * 60 * 1000
   ) {
-    return lastCheck.result;
+    return cached.result;
   }
   const fetcher = deps?.fetchImpl ?? resolveOutboundFetch();
   try {
@@ -341,7 +351,11 @@ export async function checkForUpdateCore(
         ? `发现新版本 ${latestVersion}，可在本页下载并校验后安装${summaryLine}`
         : `发现新版本 ${latestVersion}，请前往 Release 页面手动下载${summaryLine}`;
     }
-    lastCheck = { at: Date.now(), repo: allowedRepo, currentVersion: current, result };
+    if (lastCheckCache.size >= MAX_CHECK_CACHE_ENTRIES && !lastCheckCache.has(cacheKey)) {
+      const oldestKey = lastCheckCache.keys().next().value;
+      if (oldestKey !== undefined) lastCheckCache.delete(oldestKey);
+    }
+    lastCheckCache.set(cacheKey, { at: nowMs, repo: allowedRepo, currentVersion: current, result });
     return result;
   } catch (error) {
     return {

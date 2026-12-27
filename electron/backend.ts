@@ -6,7 +6,7 @@
  */
 import { join } from 'node:path';
 import { homedir } from 'node:os';
-import { readOptionalJson, atomicJson, sanitizeError } from '../core/files.js';
+import { sanitizeError } from '../core/files.js';
 import { appendQuotaSnapshot, readQuotaHistory } from '../core/quota-history.js';
 import {
   applicationTarget,
@@ -39,17 +39,22 @@ type CustomDateRange = ReturnType<typeof parseCustomTimeRange>;
 import {
   getRuntimeProxyConfig,
   loadProxyConfigFromStateDir,
+  loadProxyConfigFromStateDirAsync,
+  protectProxyManualUrlForStorage,
+  proxyUrlHasCredentials,
   redactProxyUrl,
   resolveEffectiveProxy,
   setRuntimeProxyConfig,
 } from '../core/proxy.js';
 import { bt } from '../core/i18n.js';
 import { OWN_REPO_SLUG } from '../core/repo-config.js';
-import { resolveAllowedUpdateRepo } from './update-core.js';
 import { cacheDir, defaultGeminiDir, stateDir as platformStateDir } from '../windows/paths.js';
+import type { CredentialProtector } from '../windows/dpapi.js';
 import { inspectProcessProxies } from '../windows/processes.js';
 import type { LaunchOptions } from '../windows/lifecycle.js';
 import type { RemoteSessionState } from '../core/controller.js';
+import { getConfigStore, type ConfigStore } from './config-store.js';
+import { redactWindowsPaths } from './security.js';
 
 function formatResetTime(resetTime: number | string | null | undefined): string {
   if (!resetTime) return '';
@@ -68,12 +73,10 @@ function formatResetTime(resetTime: number | string | null | undefined): string 
     : String(resetTime);
 }
 
-function sanitizeErrorMessage(error: unknown): string {
+export function sanitizeErrorMessage(error: unknown): string {
   const msg = error instanceof Error ? error.message : String(error);
   const redacted = sanitizeError(msg);
-  return redacted
-    .replace(/[A-Za-z]:\\(?:[^\\s'"]+\\)*[^\\s'"]+/g, bt('common.path_token'))
-    .slice(0, 200);
+  return redactWindowsPaths(redacted, bt('common.path_token')).slice(0, 200);
 }
 
 export interface BackendOptions {
@@ -81,6 +84,8 @@ export interface BackendOptions {
   geminiDir?: string;
   appPath?: string;
   profile?: string;
+  configStore?: ConfigStore;
+  credentialProtector?: CredentialProtector;
 }
 
 export interface UsageQueryOptions {
@@ -107,6 +112,7 @@ export interface UsageQueryOptions {
 export class Backend {
   readonly stateDir: string;
   readonly geminiDir: string;
+  readonly configStore: ConfigStore;
   target: ApplicationTarget;
   channel: 'stable' = 'stable';
   accountsManager: AccountsManager;
@@ -114,11 +120,14 @@ export class Backend {
   switchService: AccountSwitchService;
   maintenance: CacheMaintenance;
   oauthLogin: GoogleAccountLogin;
+  private readonly credentialProtector?: CredentialProtector;
   private probeCache: { at: number; value: Awaited<ReturnType<AccountsManager['probeLiveLanguageServer']>> } | null = null;
   private identityProbeCache: { at: number; value: Awaited<ReturnType<AccountsManager['probeLiveLanguageServer']>> } | null = null;
   private startedAt = Date.now();
   private cachedAppVersion: string | null = null;
   private cachedRefreshIntervalMinutes = 0;
+  private preferencesInitPromise: Promise<void>;
+  private proxyInitPromise: Promise<void>;
 
   /** 由 Electron 壳层注入的回调函数：实时更新统计或 HUD 刷新。 */
   onRuntimePreferencesChanged: (() => void) | null = null;
@@ -136,12 +145,21 @@ export class Backend {
   constructor(options: BackendOptions = {}) {
     this.stateDir = options.stateDir ?? platformStateDir();
     this.geminiDir = options.geminiDir ?? process.env.ANTIGRAVITYBOX_GEMINI_DIR ?? defaultGeminiDir();
+    this.configStore = options.configStore ?? getConfigStore(this.stateDir);
+    this.credentialProtector = options.credentialProtector;
     this.target = applicationTarget('stable', homedir(), {
       appPath: options.appPath,
       profile: options.profile,
     });
-    // 启动时从 stateDir 加载已保存的代理配置
+    // 冷启动同步加载本地偏好与无加密代理基线，消除早期缓存竞态；含 DPAPI 凭据的代理配置随后异步解密就绪
+    const initialPrefs = this.configStore.readRuntimePreferencesSync();
+    this.cachedRefreshIntervalMinutes = Number.isFinite(initialPrefs.quotaRefreshIntervalMinutes)
+      ? Math.max(0, Number(initialPrefs.quotaRefreshIntervalMinutes))
+      : 0;
     loadProxyConfigFromStateDir(this.stateDir);
+    this.proxyInitPromise = loadProxyConfigFromStateDirAsync(this.stateDir, {
+      protector: this.credentialProtector,
+    }).then(() => undefined, () => undefined);
 
     this.accountsManager = new AccountsManager(this.stateDir, { target: this.target });
     this.usageManager = new UsageStatsManager({
@@ -149,6 +167,10 @@ export class Backend {
       geminiDir: this.geminiDir,
       dataDirectoryName: this.target.dataDirectoryName,
     });
+    const initialPricePrefs = this.configStore.readPricingPreferencesSync();
+    if (initialPricePrefs) {
+      this.usageManager.setAutoRemotePricingSync(initialPricePrefs.enabled === true);
+    }
     this.switchService = new AccountSwitchService(this.accountsManager, {
       stateDir: this.stateDir,
       profile: this.target.profile,
@@ -189,25 +211,27 @@ export class Backend {
       })().catch(() => {});
     });
 
-    // 初始化本地刷新周期与定价偏好
-    void this.syncPreferencesCache().catch(() => {});
+    // 经共享配置队列二次校准偏好缓存（外部调用可通过 ensurePreferencesReady 安全等待）
+    this.preferencesInitPromise = this.syncPreferencesCache().catch(() => {});
   }
 
   private async syncPreferencesCache(): Promise<void> {
-    const prefs = await readOptionalJson<{ quotaRefreshIntervalMinutes?: number }>(
-      join(this.stateDir, 'runtime-preferences.json'),
-      'runtime-preferences.json',
-    );
-    this.cachedRefreshIntervalMinutes = Number.isFinite(prefs?.quotaRefreshIntervalMinutes)
-      ? Math.max(0, Number(prefs!.quotaRefreshIntervalMinutes))
+    const prefs = await this.configStore.readRuntimePreferences();
+    this.cachedRefreshIntervalMinutes = Number.isFinite(prefs.quotaRefreshIntervalMinutes)
+      ? Math.max(0, Number(prefs.quotaRefreshIntervalMinutes))
       : 0;
-    const pricePrefs = await readOptionalJson<{ enabled?: boolean }>(
-      join(this.stateDir, 'pricing-preferences.json'),
-      'pricing-preferences.json',
-    );
+    const pricePrefs = await this.configStore.readPricingPreferences();
     if (pricePrefs) {
       this.usageManager.setAutoRemotePricingSync(pricePrefs.enabled === true);
     }
+  }
+
+  private async ensurePreferencesReady(): Promise<void> {
+    await this.preferencesInitPromise;
+  }
+
+  private async ensureProxyReady(): Promise<void> {
+    await this.proxyInitPromise;
   }
 
   /** 清空短周期 probe 缓存（手动刷新配额后调用，确保列表立即可见最新值）。 */
@@ -251,6 +275,7 @@ export class Backend {
 
   async syncAccountContextToUsage(options: { forceProbe?: boolean } = {}) {
     try {
+      await this.ensurePreferencesReady();
       const identityOnly = this.getEffectiveProbeIdentityOnly(options.forceProbe);
       const live = await this.probeLiveCached(false, { identityOnly }).catch(() => null);
       const listRes = await this.accountsManager.listAccounts({ liveEmailHint: live?.email ?? null }).catch(() => null);
@@ -276,6 +301,7 @@ export class Backend {
   }
 
   async accountList(options: { forceLive?: boolean } = {}) {
+    await this.ensurePreferencesReady();
     const index = await this.accountsManager.loadIndex();
     const listNowMs = Date.now();
     const identityOnly = this.getEffectiveProbeIdentityOnly(options.forceLive);
@@ -358,6 +384,7 @@ export class Backend {
     let liveAccountEmail: string | null = null;
     let accountsRevision = '';
     try {
+      await this.ensurePreferencesReady();
       const identityOnly = this.getEffectiveProbeIdentityOnly(false);
       const liveLs = await this.probeLiveCached(false, { identityOnly });
       const listRes = await this.accountsManager.listAccounts({ liveEmailHint: liveLs?.email ?? null });
@@ -649,6 +676,7 @@ export class Backend {
 
   /** 读取当前网络代理配置及实际生效 URL（已对口令脱敏）。 */
   async getProxy(forceRefreshSystem = false) {
+    await this.ensureProxyReady();
     const resolved = await resolveEffectiveProxy({ forceRefreshSystem });
     return {
       mode: resolved.mode,
@@ -658,19 +686,37 @@ export class Backend {
     };
   }
 
-  /** 更新网络代理模式并持久化至 config.json。 */
+  /** 更新网络代理模式并持久化至 config.json（含凭据 URL 自动 DPAPI 加密，写盘失败回滚内存态并上抛错误）。 */
   async setProxy(mode: unknown, manualUrl?: unknown) {
+    await this.ensureProxyReady();
+    const previous = getRuntimeProxyConfig();
+    const manualInput =
+      typeof manualUrl === 'string' &&
+      previous.manualUrl &&
+      proxyUrlHasCredentials(previous.manualUrl) &&
+      manualUrl.trim() === redactProxyUrl(previous.manualUrl)
+        ? undefined
+        : manualUrl;
+
     const next = setRuntimeProxyConfig({
       mode,
-      ...(manualUrl !== undefined ? { manualUrl } : {}),
+      ...(manualInput !== undefined ? { manualUrl: manualInput } : {}),
     });
-    const configPath = join(this.stateDir, 'config.json');
-    const currentCfg = (await readOptionalJson<Record<string, unknown>>(configPath, 'config.json')) ?? {};
-    await atomicJson(configPath, {
-      ...currentCfg,
-      antigravityProxyMode: next.mode,
-      antigravityProxyManualUrl: next.manualUrl,
-    }).catch(() => {});
+
+    try {
+      const persistedManualUrl = await protectProxyManualUrlForStorage(next.manualUrl, {
+        protector: this.credentialProtector,
+      });
+      await this.configStore.updateConfigJson({
+        antigravityProxyMode: next.mode,
+        antigravityProxyManualUrl: persistedManualUrl,
+      });
+    } catch (error) {
+      try {
+        setRuntimeProxyConfig({ mode: previous.mode, manualUrl: previous.manualUrl });
+      } catch { /* 恢复旧内存态失败不覆盖原始落盘异常 */ }
+      throw error;
+    }
 
     this.usageManager.resetRemotePricingFailureCooldown();
     const resolved = await resolveEffectiveProxy({ forceRefreshSystem: true });
@@ -684,6 +730,7 @@ export class Backend {
 
   /** 检查正在运行的 Antigravity 主进程与 language_server 实际承载的代理参数，并与当前设置比对。 */
   async inspectRunningProxy() {
+    await this.ensureProxyReady();
     const resolved = await resolveEffectiveProxy({ forceRefreshSystem: true });
     const processes = await inspectProcessProxies([this.target.appPath]).catch(() => []);
     const targetUrl = resolved.mode === 'off' ? null : (resolved.httpsUrl ?? resolved.httpUrl ?? null);
@@ -713,6 +760,7 @@ export class Backend {
 
   /** 构造用于启动/重启 Antigravity 的代理环境变量和 CLI 参数。 */
   async buildLaunchProxyOptions(): Promise<LaunchOptions> {
+    await this.ensureProxyReady();
     const cfg = getRuntimeProxyConfig();
     if (cfg.mode === 'off') {
       return {
@@ -744,52 +792,37 @@ export class Backend {
   }
 
   async config() {
-    const configured = await readOptionalJson<{
-      language?: string;
-      hudEnabled?: boolean;
-      skinEnhance?: boolean;
-      bootSplash?: boolean;
-      quotaRefreshIntervalMinutes?: number;
-      followAntigravity?: boolean;
-      autoLaunchAntigravity?: boolean;
-      privacyMaskEnabled?: boolean;
-      updateAutoCheck?: boolean;
-      updateRepo?: string;
-      themeMode?: string;
-      notificationsEnabled?: boolean;
-      quotaResetNotifyEnabled?: boolean;
-      dailyBudgetUsd?: number;
-      hotkeyEnabled?: boolean;
-    }>(join(this.stateDir, 'runtime-preferences.json'), 'runtime-preferences.json');
+    await this.ensurePreferencesReady();
+    const configured = await this.configStore.readRuntimePreferences();
     const autoSwitch = await this.accountsManager.getAutoSwitchConfig().catch(() => null);
-    const pricePrefs = await readOptionalJson<{ enabled?: boolean }>(join(this.stateDir, 'pricing-preferences.json'), 'pricing-preferences.json');
+    const pricePrefs = await this.configStore.readPricingPreferences();
     const proxy = await this.getProxy().catch(() => ({ mode: 'off', manualUrl: '', effectiveUrl: null, source: 'off' }));
-    const autoLaunch = typeof configured?.autoLaunchAntigravity === 'boolean'
+    const autoLaunch = typeof configured.autoLaunchAntigravity === 'boolean'
       ? configured.autoLaunchAntigravity
-      : configured?.followAntigravity === true;
-    const refreshMins = Number.isFinite(configured?.quotaRefreshIntervalMinutes)
-      ? Math.max(0, Number(configured?.quotaRefreshIntervalMinutes))
+      : configured.followAntigravity === true;
+    const refreshMins = Number.isFinite(configured.quotaRefreshIntervalMinutes)
+      ? Math.max(0, Number(configured.quotaRefreshIntervalMinutes))
       : 0;
     this.cachedRefreshIntervalMinutes = refreshMins;
     return {
-      language: configured?.language ?? 'system',
-      hudEnabled: configured?.hudEnabled ?? true,
-      skinEnhance: configured?.skinEnhance === true,
-      bootSplash: configured?.bootSplash !== false,
+      language: configured.language ?? 'system',
+      hudEnabled: configured.hudEnabled ?? true,
+      skinEnhance: configured.skinEnhance === true,
+      bootSplash: configured.bootSplash !== false,
       quotaRefreshIntervalMinutes: refreshMins,
       autoLaunchAntigravity: autoLaunch,
-      followAntigravity: configured?.followAntigravity === true,
-      privacyMaskEnabled: configured?.privacyMaskEnabled === true,
-      updateAutoCheck: configured?.updateAutoCheck === true,
+      followAntigravity: configured.followAntigravity === true,
+      privacyMaskEnabled: configured.privacyMaskEnabled === true,
+      updateAutoCheck: configured.updateAutoCheck === true,
       // C-02: 更新源锁定为官方白名单仓库，忽略本地配置文件中任何篡改的第三方仓库。
       updateRepo: OWN_REPO_SLUG,
-      themeMode: configured?.themeMode === 'light' || configured?.themeMode === 'dark' ? configured.themeMode : 'system',
-      notificationsEnabled: configured?.notificationsEnabled !== false,
-      quotaResetNotifyEnabled: configured?.quotaResetNotifyEnabled !== false,
-      dailyBudgetUsd: Number.isFinite(configured?.dailyBudgetUsd) && Number(configured?.dailyBudgetUsd) > 0
-        ? Math.round(Number(configured?.dailyBudgetUsd) * 100) / 100
+      themeMode: configured.themeMode === 'light' || configured.themeMode === 'dark' ? configured.themeMode : 'system',
+      notificationsEnabled: configured.notificationsEnabled !== false,
+      quotaResetNotifyEnabled: configured.quotaResetNotifyEnabled !== false,
+      dailyBudgetUsd: Number.isFinite(configured.dailyBudgetUsd) && Number(configured.dailyBudgetUsd) > 0
+        ? Math.round(Number(configured.dailyBudgetUsd) * 100) / 100
         : 0,
-      hotkeyEnabled: configured?.hotkeyEnabled !== false,
+      hotkeyEnabled: configured.hotkeyEnabled !== false,
       autoSwitch,
       autoRemotePricingSync: pricePrefs?.enabled === true,
       proxy,
@@ -813,27 +846,16 @@ export class Backend {
   ] as const;
 
   async savePreferences(patch: Record<string, unknown>) {
-    const current = await readOptionalJson<Record<string, unknown>>(
-      join(this.stateDir, 'runtime-preferences.json'),
-      'runtime-preferences.json',
-    ) ?? {};
-    const {
-      translationEnabled: _legacyTranslation,
-      autoDictionarySync: _legacyAutoDict,
-      updateRepo: requestedUpdateRepo,
-      ...cleanPatch
-    } = patch;
-    if (requestedUpdateRepo !== undefined && !resolveAllowedUpdateRepo(requestedUpdateRepo)) {
-      throw new Error(`仅允许使用官方更新仓库 ${OWN_REPO_SLUG}`);
-    }
-    const next = { ...current, ...cleanPatch, updateRepo: OWN_REPO_SLUG };
-    await atomicJson(join(this.stateDir, 'runtime-preferences.json'), next);
-    if (typeof patch.quotaRefreshIntervalMinutes === 'number' && Number.isFinite(patch.quotaRefreshIntervalMinutes)) {
-      this.cachedRefreshIntervalMinutes = Math.max(0, patch.quotaRefreshIntervalMinutes);
+    await this.ensurePreferencesReady();
+    const next = await this.configStore.updateRuntimePreferences(patch, {
+      strictUpdateRepo: true,
+    });
+    if (typeof next.quotaRefreshIntervalMinutes === 'number' && Number.isFinite(next.quotaRefreshIntervalMinutes)) {
+      this.cachedRefreshIntervalMinutes = Math.max(0, next.quotaRefreshIntervalMinutes);
     }
     if (typeof patch.autoRemotePricingSync === 'boolean') {
       this.usageManager.setAutoRemotePricingSync(patch.autoRemotePricingSync === true);
-      await atomicJson(join(this.stateDir, 'pricing-preferences.json'), { enabled: patch.autoRemotePricingSync === true });
+      await this.configStore.savePricingPreferences(patch.autoRemotePricingSync === true);
     }
     if (Backend.RUNTIME_PREF_KEYS.some(key => key in patch)) {
       this.onRuntimePreferencesChanged?.();
@@ -845,6 +867,7 @@ export class Backend {
    * 智能切换推荐：复用核心层 selectBestAccount 算法，结合当前活动账号的实时配额。
    */
   async autoSwitchRecommend() {
+    await this.ensurePreferencesReady();
     const identityOnly = this.getEffectiveProbeIdentityOnly(false);
     const live = await this.probeLiveCached(false, { identityOnly }).catch(() => null);
     const listRes = await this.accountsManager.listAccounts({ liveEmailHint: live?.email ?? null }).catch(() => null);
@@ -950,6 +973,7 @@ export class Backend {
   }
 
   private async buildDashboardAggregate() {
+    await this.ensurePreferencesReady();
     const identityOnly = this.getEffectiveProbeIdentityOnly(false);
     const livePromise = this.probeLiveCached(false, { identityOnly }).catch(() => null);
     let accounts: unknown = null;

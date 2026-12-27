@@ -3,11 +3,10 @@
  * 负责通过 CDP Isolated World 注入独立对话 HUD（hud-runtime.js）与 L2 外观增强层（skin.js），
  * 绝不改写 Antigravity 安装文件。
  */
-import { readFile, mkdir } from 'node:fs/promises';
-import { join } from 'node:path';
+import { mkdir } from 'node:fs/promises';
 import { Controller, type ConnectedRemoteRpcTarget, type RemoteSessionState } from '../core/controller.js';
 import { resolveInitialRuntimeLanguage, resolveLocale, setActiveLocale } from '../core/i18n.js';
-import { atomicJson } from '../core/files.js';
+import { getConfigStore, type ConfigStore } from './config-store.js';
 
 export interface HudRuntimePreferences {
   language?: string;
@@ -15,20 +14,11 @@ export interface HudRuntimePreferences {
   skinEnhance?: boolean;
 }
 
-async function readOptionalJson<T>(path: string): Promise<T | undefined> {
-  try {
-    const raw = await readFile(path, 'utf8');
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as T) : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 export class HudService {
   private controller?: Controller;
   private started = false;
   private lastStatus?: Record<string, unknown>;
+  private readonly configStore: ConfigStore;
 
   constructor(
     private appPath: string,
@@ -36,7 +26,10 @@ export class HudService {
     private geminiDir: string,
     private dirs: string,
     private onStatus?: (status: Record<string, unknown>) => void,
-  ) {}
+    configStore?: ConfigStore,
+  ) {
+    this.configStore = configStore ?? getConfigStore(dirs);
+  }
 
   /** 状态快照广播给主窗口/托盘；渲染层据此展示连接模式。 */
   private handleStatus = (status: Record<string, unknown>) => {
@@ -45,8 +38,7 @@ export class HudService {
   };
 
   private async loadPreferences(): Promise<HudRuntimePreferences> {
-    const raw = await readOptionalJson<Record<string, unknown>>(join(this.dirs, 'runtime-preferences.json'));
-    if (!raw) return {};
+    const raw = await this.configStore.readRuntimePreferences();
     return {
       ...(typeof raw.language === 'string' ? { language: raw.language } : {}),
       ...(typeof raw.hudEnabled === 'boolean' ? { hudEnabled: raw.hudEnabled } : {}),
@@ -55,20 +47,9 @@ export class HudService {
   }
 
   private async savePreferences(patch: HudRuntimePreferences): Promise<void> {
-    const current = (await readOptionalJson<Record<string, unknown>>(join(this.dirs, 'runtime-preferences.json'))) ?? {};
-    const nextPrefs = { ...current, ...patch };
-    await atomicJson(join(this.dirs, 'runtime-preferences.json'), nextPrefs);
-    // 同步 config.json 供外部诊断与版本兼容读取
-    const configPath = join(this.dirs, 'config.json');
-    const cfg = await readOptionalJson<Record<string, unknown>>(configPath);
-    if (cfg && (cfg.schema === undefined || cfg.schema === 2)) {
-      await atomicJson(configPath, {
-        ...cfg,
-        ...(typeof patch.hudEnabled === 'boolean' ? { hudEnabled: patch.hudEnabled } : {}),
-        ...(typeof patch.skinEnhance === 'boolean' ? { skinEnhance: patch.skinEnhance } : {}),
-        ...(typeof patch.language === 'string' ? { appLanguage: patch.language } : {}),
-      }).catch(() => {});
-    }
+    await this.configStore.updateRuntimePreferences(patch as Record<string, unknown>, {
+      syncConfigJsonIfSchema2: true,
+    });
   }
 
   async start(): Promise<Record<string, unknown>> {
@@ -76,7 +57,7 @@ export class HudService {
     await mkdir(this.dirs, { recursive: true });
 
     const prefs = await this.loadPreferences();
-    const configObj = await readOptionalJson<Record<string, unknown>>(join(this.dirs, 'config.json'));
+    const configObj = await this.configStore.readConfigJson();
     const requested = typeof prefs.language === 'string' && prefs.language
       ? prefs.language
       : (typeof configObj?.appLanguage === 'string' && configObj.appLanguage ? configObj.appLanguage : 'system');
