@@ -12,7 +12,18 @@ import { Backend } from './backend.js';
 import { createRouter } from './ipc-router.js';
 import { HudService } from './hud.js';
 import { autoCheckIfDue } from './update.js';
-import { checkQuotaThresholdNotification, checkQuotaResetNotification, checkDailyBudgetNotification, notifyUpdateAvailable, type NotifyDeps } from './notifications.js';
+import {
+  checkQuotaThresholdNotification,
+  checkQuotaResetNotification,
+  checkDailyBudgetNotification,
+  dispatchAgentNotification,
+  notifyUpdateAvailable,
+  playGentleChimeWindows,
+  type NotifyDeps,
+} from './notifications.js';
+import { AgentTaskNotifier } from '../core/agent-notifier.js';
+import type { HudAgentActivitySignal } from '../core/hud/types.js';
+import { detectAntigravityForegroundFocus } from '../windows/foreground.js';
 import { cacheDir, defaultGeminiDir, stateDir } from '../windows/paths.js';
 import {
   assertTrustedSender,
@@ -78,7 +89,10 @@ if (!gotLock) {
   let followArmed = false;
   let updateTimer: ReturnType<typeof setInterval> | null = null;
   let notifyTimer: ReturnType<typeof setInterval> | null = null;
+  let agentNotifyTickTimer: ReturnType<typeof setInterval> | null = null;
+  let agentNotifier: AgentTaskNotifier | null = null;
   let notifyEnabled = true;
+  let notifySilentWhenFocused = true;
   let quotaResetNotifyEnabled = true;
   let dailyBudgetUsd = 0;
   let privacyMaskEnabled = false;
@@ -86,6 +100,12 @@ if (!gotLock) {
   const notifyDeps: NotifyDeps = {
     enabled: () => notifyEnabled,
     onActivate: () => showMainWindow(),
+    shouldSilenceForFocus: async () => {
+      if (!notifySilentWhenFocused || !backend) return false;
+      const focus = await detectAntigravityForegroundFocus({ appPath: backend.target.appPath });
+      return Boolean(focus.available && focus.isAntigravityFocused);
+    },
+    playSound: () => playGentleChimeWindows(),
   };
 
   function broadcastToWindows(channel: string, payload: unknown) {
@@ -353,8 +373,28 @@ if (!gotLock) {
     try { globalShortcut.register('Control+Shift+M', () => togglePrivacyMask()); } catch { /* 快捷键冲突时忽略 */ }
 
     notifyEnabled = cfg.notificationsEnabled !== false;
+    notifySilentWhenFocused = cfg.notifySilentWhenFocused !== false;
     quotaResetNotifyEnabled = cfg.quotaResetNotifyEnabled !== false;
     dailyBudgetUsd = Number(cfg.dailyBudgetUsd ?? 0) || 0;
+    if (agentNotifier && backend) {
+      void backend.getWebhookPlainUrl().then((plainWebhookUrl) => {
+        agentNotifier?.updateConfig({
+          notificationsEnabled: notifyEnabled,
+          agentNotifyEnabled: cfg.agentNotifyEnabled !== false,
+          notifySilentWhenFocused,
+          agentNotifyLongTaskEnabled: cfg.agentNotifyLongTaskEnabled !== false,
+          agentNotifyLongTaskMinSec: Number(cfg.agentNotifyLongTaskMinSec ?? 30),
+          agentNotifyApprovalEnabled: cfg.agentNotifyApprovalEnabled !== false,
+          agentNotifyApprovalWaitSec: Number(cfg.agentNotifyApprovalWaitSec ?? 15),
+          agentNotifyErrorEnabled: cfg.agentNotifyErrorEnabled !== false,
+          agentNotifySoundEnabled: cfg.agentNotifySoundEnabled === true,
+          webhookEnabled: cfg.webhookEnabled === true && Boolean(plainWebhookUrl),
+          webhookPreset: cfg.webhookPreset ?? 'custom',
+          webhookUrl: plainWebhookUrl,
+          webhookTemplate: typeof cfg.webhookTemplate === 'string' ? cfg.webhookTemplate : '',
+        });
+      }).catch(() => {});
+    }
     if (notifyTimer) { clearInterval(notifyTimer); notifyTimer = null; }
     if (backend) {
       if (notifyEnabled && quotaResetNotifyEnabled) {
@@ -481,6 +521,48 @@ if (!gotLock) {
     trayWindow = createTrayWindow();
     createTray();
 
+    agentNotifier = new AgentTaskNotifier(undefined, {
+      checkFocused: () => detectAntigravityForegroundFocus({ appPath: backend!.target.appPath }),
+      sendDesktopNotification: (event) => {
+        dispatchAgentNotification(notifyDeps, event.title, event.body, { playSound: false });
+        broadcastToWindows('agbox:agent-alert', {
+          title: event.title,
+          body: event.body,
+          eventType: event.type,
+          projectLabel: event.meta.project,
+          durationSec: event.meta.durationSec,
+          tokensTotal: event.meta.tokens,
+          timestamp: event.meta.timestamp,
+        });
+        if (tray && !privacyMaskEnabled) {
+          try { tray.setToolTip(`AntigravityBox · ${event.title}`); } catch { /* 忽略托盘更新异常 */ }
+        }
+      },
+      playSound: () => playGentleChimeWindows(),
+    });
+    agentNotifyTickTimer = setInterval(() => {
+      void agentNotifier?.tick().catch(() => {});
+    }, 3000);
+
+    const handleHudAgentActivity = (signal: HudAgentActivitySignal) => {
+      if (!agentNotifier || !signal?.conversationId) return;
+      const status = signal.waitingApproval
+        ? 'waiting_approval'
+        : (signal.hasError || signal.turnError)
+        ? 'error'
+        : (signal.isStreaming || signal.isSubagentRunning)
+        ? 'running'
+        : 'idle';
+      void agentNotifier.observe({
+        sessionId: `${signal.targetId}::${signal.paneSlotId}::${signal.conversationId}`,
+        conversationId: signal.conversationId,
+        status,
+        turnDurationSec: signal.turnDurationSec,
+        tokensTotal: signal.tokensTotal,
+        nowMs: signal.timestamp,
+      }).catch(() => {});
+    };
+
     hud = new HudService(
       backend.target.appPath,
       backend.target.profile,
@@ -488,6 +570,7 @@ if (!gotLock) {
       backend.stateDir,
       broadcastHudStatus,
       backend.configStore,
+      handleHudAgentActivity,
     );
     backend.remoteSessionsProvider = () => hud?.getRemoteSessionsSnapshot() ?? [];
 
@@ -551,6 +634,7 @@ if (!gotLock) {
         splash?.showPreview(opts);
       },
       launchAntigravity: () => launchAntigravityFromBox(),
+      getAgentNotifyLogs: () => agentNotifier?.getRecentLogs() ?? [],
     });
 
     backend.onRuntimePreferencesChanged = () => {
@@ -599,6 +683,7 @@ if (!gotLock) {
     if (followTimer) { clearInterval(followTimer); followTimer = null; }
     if (updateTimer) { clearInterval(updateTimer); updateTimer = null; }
     if (notifyTimer) { clearInterval(notifyTimer); notifyTimer = null; }
+    if (agentNotifyTickTimer) { clearInterval(agentNotifyTickTimer); agentNotifyTickTimer = null; }
     globalShortcut.unregisterAll();
     splash?.dispose();
 

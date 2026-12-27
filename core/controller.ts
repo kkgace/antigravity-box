@@ -22,7 +22,7 @@ import {
 } from './controller/types.js';
 import { PreflightProbe } from './controller/preflight-probe.js';
 import { HudCoordinator } from './controller/hud-coordinator.js';
-import type { HudExportRequest, HudExportResult } from './hud/types.js';
+import type { HudAgentActivitySignal, HudExportRequest, HudExportResult } from './hud/types.js';
 import { CdpSessionManager } from './controller/cdp-session-manager.js';
 
 export type AssistantStatus = BaseAssistantStatus & {
@@ -151,6 +151,7 @@ export class Controller {
       localBrowserContextIds: ReadonlySet<string>;
     }) => Promise<RemoteWindowVerification>;
     onHudExportConversation?: (req: HudExportRequest) => Promise<HudExportResult>;
+    onAgentActivity?: (signal: HudAgentActivitySignal) => void;
     onStatus: (status: AssistantStatus) => void;
   }) {
     const initialLocale = normalizeLocale(options.locale ?? '') ?? 'zh-Hans';
@@ -234,6 +235,7 @@ export class Controller {
         this.sessions.evaluateInIsolatedWorld(session, contextId, navGeneration, expression),
       scheduleSync: delayMs => this.sessions.scheduleSync(delayMs),
       onExportConversation: options.onHudExportConversation,
+      onAgentActivity: options.onAgentActivity,
       t: (key, params) => this.t(key, params),
     });
 

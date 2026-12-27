@@ -424,3 +424,117 @@ export function resolveActivityPhaseFromDom(view, precomputedSubagentState = nul
 
   return 'generating';
 }
+
+const APPROVAL_STATUS_RE =
+  /(?:Waiting for (?:your )?(?:tool permission |computer app access )?approval|Needs your approval|Awaiting (?:your )?(?:approval|confirmation)|等待您的批准|正在等待批准|需要您的批准|正在等待您确认敏感操作|等待审批|等待确认|等待用户输入)/i;
+const APPROVAL_ALLOW_BTN_RE =
+  /^(?:Allow|Allow Once|Allow Always|Approve|Accept|Confirm|Run Command|Run|允许|仅允许本次|始终允许|批准|同意|确认执行|继续执行)$/i;
+const APPROVAL_DENY_BTN_RE =
+  /^(?:Deny|Reject|Decline|Cancel|Skip|拒绝|不允许|取消|跳过)$/i;
+const ERROR_ALERT_TEXT_RE =
+  /(?:Something went wrong|Request failed|Generation failed|Rate limit|Quota exceeded|Connection lost|Network error|Internal error|Stream interrupted|发生错误|请求失败|生成失败|连接中断|响应中断|配额已耗尽|服务不可用)/i;
+
+/**
+ * 轻量探测聊天页审批阻塞与运行异常增强信号（Isolated World）。
+ * DOM 结构不可用或上游改版时优雅降级返回 false，绝不抛错或影响 HUD 渲染。
+ */
+export function resolveAgentAlertSignalsFromDom(view, options = {}) {
+  const fallback = { waitingApproval: false, hasError: false };
+  if (!view || typeof view.querySelectorAll !== 'function') return fallback;
+  try {
+    const { isSubpane } = inferPaneContextFromDom(view, options);
+    const as = ANTIGRAVITY_DOM_SELECTORS.activity;
+    let waitingApproval = false;
+    let hasError = false;
+
+    const toolStatusNodes = view.querySelectorAll(as.ephemeralToolStatus);
+    if (toolStatusNodes && typeof toolStatusNodes.forEach === 'function') {
+      toolStatusNodes.forEach((node) => {
+        if (waitingApproval) return;
+        if (!isSubpane && isInsideNestedSubpaneInDom(view, node)) return;
+        const txt = (node.textContent || '').replace(/\s+/g, ' ').trim();
+        if (txt && APPROVAL_STATUS_RE.test(txt)) {
+          waitingApproval = true;
+        }
+      });
+    }
+
+    if (!waitingApproval) {
+      const explicitApprovalNodes = view.querySelectorAll(
+        '[data-testid*="approve"], [data-testid*="permission-allow"], [data-testid*="confirm-tool"], [data-testid="agent-status-waiting"], [data-testid="agent-status-blocked"]'
+      );
+      if (explicitApprovalNodes && typeof explicitApprovalNodes.forEach === 'function') {
+        explicitApprovalNodes.forEach((node) => {
+          if (waitingApproval) return;
+          if (!isSubpane && isInsideNestedSubpaneInDom(view, node)) return;
+          if (isInsideFloatingComposerInDom(node)) return;
+          waitingApproval = true;
+        });
+      }
+    }
+
+    if (!waitingApproval) {
+      const buttons =
+        options?.buttons ?? view.querySelectorAll(as.interactiveButtons);
+      if (buttons && typeof buttons.forEach === 'function') {
+        let sawAllow = false;
+        let sawDeny = false;
+        buttons.forEach((btn) => {
+          if (waitingApproval) return;
+          if (!isSubpane && isInsideNestedSubpaneInDom(view, btn)) return;
+          if (isInsideFloatingComposerInDom(btn)) return;
+          const label = (
+            btn.getAttribute?.('aria-label') ||
+            btn.getAttribute?.('title') ||
+            btn.textContent ||
+            ''
+          ).trim();
+          if (!label || label.length > 48) return;
+          if (APPROVAL_ALLOW_BTN_RE.test(label)) {
+            const inToolOrConfirm = Boolean(
+              btn.closest?.('[data-testid*="tool"], [data-testid*="permission"], [data-testid*="approval"], [data-testid*="confirm"], [role="alertdialog"]')
+            );
+            if (inToolOrConfirm) {
+              waitingApproval = true;
+              return;
+            }
+            sawAllow = true;
+          } else if (APPROVAL_DENY_BTN_RE.test(label)) {
+            sawDeny = true;
+          }
+        });
+        if (sawAllow && sawDeny) {
+          waitingApproval = true;
+        }
+      }
+    }
+
+    const errorNodes = view.querySelectorAll(
+      '[data-testid="agent-status-error"], [data-testid="agent-status-failed"], [data-testid*="turn-error"], [data-testid*="error-banner"], [role="alert"]'
+    );
+    if (errorNodes && typeof errorNodes.forEach === 'function') {
+      errorNodes.forEach((node) => {
+        if (hasError) return;
+        if (!isSubpane && isInsideNestedSubpaneInDom(view, node)) return;
+        const tid = (node.getAttribute?.('data-testid') || '').toLowerCase();
+        if (
+          tid === 'agent-status-error' ||
+          tid === 'agent-status-failed' ||
+          tid.includes('turn-error') ||
+          tid.includes('error-banner')
+        ) {
+          hasError = true;
+          return;
+        }
+        const txt = (node.textContent || '').replace(/\s+/g, ' ').trim();
+        if (txt && txt.length <= 400 && ERROR_ALERT_TEXT_RE.test(txt)) {
+          hasError = true;
+        }
+      });
+    }
+
+    return { waitingApproval, hasError };
+  } catch {
+    return fallback;
+  }
+}

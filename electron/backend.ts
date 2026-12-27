@@ -57,6 +57,19 @@ import {
   type UsageQuotaCycleOption,
 } from '../core/quota-equivalence.js';
 import { parseCustomTimeRange } from '../core/usage-speed.js';
+import {
+  ALLOWED_WEBHOOK_PRESETS,
+  DEFAULT_AGENT_NOTIFIER_CONFIG,
+  buildSanitizedWebhookMeta,
+  extractWebhookHost,
+  protectWebhookUrlForStorage,
+  redactWebhookUrl,
+  sendSanitizedWebhook,
+  unprotectWebhookUrlFromStorage,
+  validateWebhookTemplate,
+  validateWebhookUrl,
+  type WebhookPreset,
+} from '../core/agent-notifier.js';
 type CustomDateRange = ReturnType<typeof parseCustomTimeRange>;
 import {
   getRuntimeProxyConfig,
@@ -176,10 +189,12 @@ export class Backend {
   private startedAt = Date.now();
   private cachedAppVersion: string | null = null;
   private cachedRefreshIntervalMinutes = 0;
+  private cachedWebhookUrlPlain = '';
   private preferencesInitPromise: Promise<void>;
   private proxyInitPromise: Promise<void>;
   private customizationsWhitelist = new Map<string, InternalWhitelistEntry>();
   private customizationsWorkspaces = new Map<string, InternalWorkspaceRecord>();
+  private webhookInitPromise: Promise<void>;
 
   /** 由 Electron 壳层注入的回调函数：实时更新统计或 HUD 刷新。 */
   onRuntimePreferencesChanged: (() => void) | null = null;
@@ -213,6 +228,22 @@ export class Backend {
     this.proxyInitPromise = loadProxyConfigFromStateDirAsync(this.stateDir, {
       protector: this.credentialProtector,
     }).then(() => undefined, () => undefined);
+    this.webhookInitPromise = (async () => {
+      try {
+        const stored = typeof initialPrefs.webhookUrl === 'string' ? initialPrefs.webhookUrl.trim() : '';
+        if (!stored) {
+          this.cachedWebhookUrlPlain = '';
+          return;
+        }
+        const plain = await unprotectWebhookUrlFromStorage(stored, {
+          protector: this.credentialProtector,
+        });
+        const checked = validateWebhookUrl(plain);
+        this.cachedWebhookUrlPlain = checked.ok && checked.normalizedUrl ? checked.normalizedUrl : '';
+      } catch {
+        this.cachedWebhookUrlPlain = '';
+      }
+    })();
 
     this.accountsManager = new AccountsManager(this.stateDir, { target: this.target });
     this.usageManager = new UsageStatsManager({
@@ -906,8 +937,16 @@ export class Backend {
     };
   }
 
+  /** 仅供主进程内部提醒编排读取明文 Webhook URL，严禁直接经 IPC 透出到渲染层。 */
+  async getWebhookPlainUrl(): Promise<string> {
+    await this.ensurePreferencesReady();
+    await this.webhookInitPromise;
+    return this.cachedWebhookUrlPlain;
+  }
+
   async config() {
     await this.ensurePreferencesReady();
+    await this.webhookInitPromise;
     const configured = await this.configStore.readRuntimePreferences();
     const autoSwitch = await this.accountsManager.getAutoSwitchConfig().catch(() => null);
     const pricePrefs = await this.configStore.readPricingPreferences();
@@ -919,6 +958,11 @@ export class Backend {
       ? Math.max(0, Number(configured.quotaRefreshIntervalMinutes))
       : 0;
     this.cachedRefreshIntervalMinutes = refreshMins;
+    const webhookPreset: WebhookPreset =
+      typeof configured.webhookPreset === 'string' && ALLOWED_WEBHOOK_PRESETS.has(configured.webhookPreset as WebhookPreset)
+        ? (configured.webhookPreset as WebhookPreset)
+        : DEFAULT_AGENT_NOTIFIER_CONFIG.webhookPreset;
+    const webhookConfigured = Boolean(this.cachedWebhookUrlPlain);
     return {
       language: configured.language ?? 'system',
       hudEnabled: configured.hudEnabled ?? true,
@@ -939,6 +983,25 @@ export class Backend {
         : 0,
       hotkeyEnabled: configured.hotkeyEnabled !== false,
       syncAgyCliOnSwitch: configured.syncAgyCliOnSwitch !== false,
+      // P1-2: 焦点感知智能通知与可选 Webhook（Webhook 严格默认关闭，UI 仅返回脱敏 URL 与域名）
+      agentNotifyEnabled: configured.agentNotifyEnabled !== false,
+      notifySilentWhenFocused: configured.notifySilentWhenFocused !== false,
+      agentNotifyLongTaskEnabled: configured.agentNotifyLongTaskEnabled !== false,
+      agentNotifyLongTaskMinSec: Number.isFinite(configured.agentNotifyLongTaskMinSec)
+        ? Math.max(5, Math.min(3600, Math.round(Number(configured.agentNotifyLongTaskMinSec))))
+        : DEFAULT_AGENT_NOTIFIER_CONFIG.agentNotifyLongTaskMinSec,
+      agentNotifyApprovalEnabled: configured.agentNotifyApprovalEnabled !== false,
+      agentNotifyApprovalWaitSec: Number.isFinite(configured.agentNotifyApprovalWaitSec)
+        ? Math.max(3, Math.min(600, Math.round(Number(configured.agentNotifyApprovalWaitSec))))
+        : DEFAULT_AGENT_NOTIFIER_CONFIG.agentNotifyApprovalWaitSec,
+      agentNotifyErrorEnabled: configured.agentNotifyErrorEnabled !== false,
+      agentNotifySoundEnabled: configured.agentNotifySoundEnabled === true,
+      webhookEnabled: configured.webhookEnabled === true && webhookConfigured,
+      webhookPreset,
+      webhookUrl: webhookConfigured ? redactWebhookUrl(this.cachedWebhookUrlPlain) : '',
+      webhookHost: webhookConfigured ? extractWebhookHost(this.cachedWebhookUrlPlain) : '',
+      webhookConfigured,
+      webhookTemplate: typeof configured.webhookTemplate === 'string' ? configured.webhookTemplate : '',
       autoSwitch,
       autoRemotePricingSync: pricePrefs?.enabled === true,
       proxy,
@@ -959,11 +1022,63 @@ export class Backend {
     'quotaResetNotifyEnabled',
     'dailyBudgetUsd',
     'hotkeyEnabled',
+    'agentNotifyEnabled',
+    'notifySilentWhenFocused',
+    'agentNotifyLongTaskEnabled',
+    'agentNotifyLongTaskMinSec',
+    'agentNotifyApprovalEnabled',
+    'agentNotifyApprovalWaitSec',
+    'agentNotifyErrorEnabled',
+    'agentNotifySoundEnabled',
+    'webhookEnabled',
+    'webhookPreset',
+    'webhookUrl',
+    'webhookTemplate',
   ] as const;
 
   async savePreferences(patch: Record<string, unknown>) {
     await this.ensurePreferencesReady();
-    const next = await this.configStore.updateRuntimePreferences(patch, {
+    await this.webhookInitPromise;
+    const normalizedPatch: Record<string, unknown> = { ...patch };
+
+    if ('webhookTemplate' in normalizedPatch) {
+      const tpl = typeof normalizedPatch.webhookTemplate === 'string' ? normalizedPatch.webhookTemplate : '';
+      const tplCheck = validateWebhookTemplate(tpl);
+      if (!tplCheck.ok) {
+        throw new Error(tplCheck.error || 'Webhook JSON 模板格式无效');
+      }
+      normalizedPatch.webhookTemplate = tpl;
+    }
+
+    if ('webhookUrl' in normalizedPatch) {
+      const rawUrl = typeof normalizedPatch.webhookUrl === 'string' ? normalizedPatch.webhookUrl.trim() : '';
+      if (!rawUrl) {
+        this.cachedWebhookUrlPlain = '';
+        normalizedPatch.webhookUrl = '';
+      } else if (this.cachedWebhookUrlPlain && rawUrl === redactWebhookUrl(this.cachedWebhookUrlPlain)) {
+        // 渲染层回传脱敏展示串且未修改目标地址时，保留已落盘加密凭据
+        delete normalizedPatch.webhookUrl;
+      } else {
+        const checked = validateWebhookUrl(rawUrl);
+        if (!checked.ok || !checked.normalizedUrl) {
+          throw new Error(checked.error || 'Webhook URL 校验未通过');
+        }
+        const protectedUrl = await protectWebhookUrlForStorage(checked.normalizedUrl, {
+          protector: this.credentialProtector,
+        });
+        this.cachedWebhookUrlPlain = checked.normalizedUrl;
+        normalizedPatch.webhookUrl = protectedUrl;
+      }
+    }
+
+    if (normalizedPatch.webhookEnabled === true && !this.cachedWebhookUrlPlain) {
+      throw new Error('请先填写合法的 HTTPS 或本机回环 Webhook URL');
+    }
+    if (!this.cachedWebhookUrlPlain && 'webhookUrl' in normalizedPatch) {
+      normalizedPatch.webhookEnabled = false;
+    }
+
+    const next = await this.configStore.updateRuntimePreferences(normalizedPatch, {
       strictUpdateRepo: true,
     });
     if (typeof next.quotaRefreshIntervalMinutes === 'number' && Number.isFinite(next.quotaRefreshIntervalMinutes)) {
@@ -977,6 +1092,70 @@ export class Backend {
       this.onRuntimePreferencesChanged?.();
     }
     return this.config();
+  }
+
+  /** 发送严格脱敏样例载荷测试 Webhook 连通性（不依赖 webhookEnabled 开关，但仍强制 URL/SSRF 校验）。 */
+  async testWebhookPush(override?: {
+    url?: unknown;
+    preset?: unknown;
+    template?: unknown;
+  }) {
+    await this.ensurePreferencesReady();
+    await this.proxyInitPromise;
+    await this.webhookInitPromise;
+    const configured = await this.configStore.readRuntimePreferences();
+
+    let targetUrl = this.cachedWebhookUrlPlain;
+    if (typeof override?.url === 'string') {
+      const candidate = override.url.trim();
+      if (candidate && (!this.cachedWebhookUrlPlain || candidate !== redactWebhookUrl(this.cachedWebhookUrlPlain))) {
+        targetUrl = candidate;
+      } else if (!candidate && !this.cachedWebhookUrlPlain) {
+        targetUrl = '';
+      }
+    }
+    const urlCheck = validateWebhookUrl(targetUrl);
+    if (!urlCheck.ok || !urlCheck.normalizedUrl) {
+      throw new Error(urlCheck.error || 'Webhook URL 校验未通过');
+    }
+
+    const preset: WebhookPreset =
+      typeof override?.preset === 'string' && ALLOWED_WEBHOOK_PRESETS.has(override.preset as WebhookPreset)
+        ? (override.preset as WebhookPreset)
+        : typeof configured.webhookPreset === 'string' && ALLOWED_WEBHOOK_PRESETS.has(configured.webhookPreset as WebhookPreset)
+        ? (configured.webhookPreset as WebhookPreset)
+        : 'custom';
+
+    const template =
+      typeof override?.template === 'string'
+        ? override.template
+        : (typeof configured.webhookTemplate === 'string' ? configured.webhookTemplate : '');
+
+    const tplCheck = validateWebhookTemplate(template);
+    if (!tplCheck.ok) {
+      throw new Error(tplCheck.error || 'Webhook JSON 模板格式无效');
+    }
+
+    const sampleMeta = buildSanitizedWebhookMeta({
+      event: 'test',
+      project: 'Project #1',
+      durationSec: 42,
+      tokens: 12800,
+    });
+    const res = await sendSanitizedWebhook({
+      url: urlCheck.normalizedUrl,
+      preset,
+      template,
+      meta: sampleMeta,
+    });
+    return {
+      delivered: res.ok,
+      statusCode: res.status ?? null,
+      host: res.host ?? '',
+      durationMs: res.durationMs,
+      error: res.error ?? null,
+      payloadPreview: res.payloadPreview ?? null,
+    };
   }
 
   /**

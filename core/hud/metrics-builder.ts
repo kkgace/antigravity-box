@@ -1080,6 +1080,10 @@ export function buildConversationHudMetrics(input: ComputeHudMetricsInput): Conv
       hasSubagentInTurn,
       ...(lastTurnStepAborted ? { turnAborted: true } : {}),
       ...(lastTurnStepAbortedMissingEnd ? { turnAbortedMissingEnd: true } : {}),
+      ...(lastTurnStep?.status === CORTEX_STEP_STATUS.WAITING ? { waitingApproval: true } : {}),
+      ...(lastTurnStep?.status === CORTEX_STEP_STATUS.ERROR || lastTurnStep?.status === CORTEX_STEP_STATUS.INTERRUPTED
+        ? { turnError: true }
+        : {}),
       ...(input.isSubagentTrajectory ? { isSubagentTrajectory: true } : {}),
       ...(input.isBtwTrajectory ? { isBtwTrajectory: true } : {}),
       ...(awaitingFirstTurnStep ? { awaitingFirstTurnStep: true } : {}),

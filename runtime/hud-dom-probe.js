@@ -14,6 +14,7 @@ import {
 export {
   resolveSubagentStateFromDom,
   resolveActivityPhaseFromDom,
+  resolveAgentAlertSignalsFromDom,
 } from './hud-dom-activity-probe.js';
 
 /**

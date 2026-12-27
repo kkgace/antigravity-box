@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { clipboard } from 'electron';
 import { Controller, type ConnectedRemoteRpcTarget, type RemoteSessionState } from '../core/controller.js';
 import { exportConversationsFromDir } from '../core/conversation-export.js';
-import type { HudExportRequest, HudExportResult } from '../core/hud/types.js';
+import type { HudAgentActivitySignal, HudExportRequest, HudExportResult } from '../core/hud/types.js';
 import { resolveInitialRuntimeLanguage, resolveLocale, setActiveLocale } from '../core/i18n.js';
 import { getConfigStore, type ConfigStore } from './config-store.js';
 
@@ -31,6 +31,7 @@ export class HudService {
     private dirs: string,
     private onStatus?: (status: Record<string, unknown>) => void,
     configStore?: ConfigStore,
+    private onAgentActivity?: (signal: HudAgentActivitySignal) => void,
   ) {
     this.configStore = configStore ?? getConfigStore(dirs);
   }
@@ -83,6 +84,9 @@ export class HudService {
       hudEnabled: prefs.hudEnabled !== false,
       skinEnabled: prefs.skinEnhance === true,
       onHudExportConversation: (req) => this.handleHudExportConversation(req),
+      onAgentActivity: (signal) => {
+        try { this.onAgentActivity?.(signal); } catch { /* 通知观测失败不阻断 HUD */ }
+      },
       onStatus: this.handleStatus,
     });
     this.controller = controller;

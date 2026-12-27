@@ -133,6 +133,10 @@ export interface ConversationHudMetrics {
     turnAborted?: boolean;
     /** 当前轮次末步因停止/异常终止且底层尚未写入完成时间戳（供前端在多步轮次中保留中止时刻高水位） */
     turnAbortedMissingEnd?: boolean;
+    /** 当前轮次末步处于 WAITING (9) 等待用户审批确认状态 */
+    waitingApproval?: boolean;
+    /** 当前轮次末步处于 ERROR (7) 或 INTERRUPTED (12) 异常中断状态 */
+    turnError?: boolean;
     /** 模型累计总用时 (秒) */
     modelDurationSeconds: number;
     /** 模型用时中文格式化展示 (如 "22 分 28 秒") */
@@ -442,6 +446,8 @@ export type HudClientEvent =
       isSubagentRunning?: boolean;
       runningSubagentCount?: number;
       childConversationIds?: string[];
+      waitingApproval?: boolean;
+      hasError?: boolean;
       timestamp: number;
     }
   | {
@@ -468,6 +474,8 @@ export type HudClientEvent =
       isSubagentRunning?: boolean;
       runningSubagentCount?: number;
       childConversationIds?: string[];
+      waitingApproval?: boolean;
+      hasError?: boolean;
       timestamp: number;
     }
   | {
@@ -484,6 +492,8 @@ export type HudClientEvent =
       isSubagentRunning?: boolean;
       runningSubagentCount?: number;
       childConversationIds?: string[];
+      waitingApproval?: boolean;
+      hasError?: boolean;
       timestamp: number;
     }
   | {
@@ -500,6 +510,8 @@ export type HudClientEvent =
       isSubagentRunning?: boolean;
       runningSubagentCount?: number;
       childConversationIds?: string[];
+      waitingApproval?: boolean;
+      hasError?: boolean;
       timestamp: number;
     }
   | {
@@ -513,6 +525,21 @@ export type HudClientEvent =
       requestId?: string;
       timestamp: number;
     };
+
+export interface HudAgentActivitySignal {
+  targetId: string;
+  paneSlotId: string;
+  conversationId: string;
+  isStreaming: boolean;
+  isSubagentRunning: boolean;
+  activityPhase: HudActivityPhase;
+  waitingApproval: boolean;
+  hasError: boolean;
+  turnError?: boolean;
+  turnDurationSec?: number;
+  tokensTotal?: number;
+  timestamp: number;
+}
 
 export interface HudExportRequest {
   targetId: string;

@@ -31,6 +31,18 @@ export interface RuntimePreferencesData {
   hotkeyEnabled?: boolean;
   syncAgyCliOnSwitch?: boolean;
   customWorkspaces?: string[];
+  agentNotifyEnabled?: boolean;
+  notifySilentWhenFocused?: boolean;
+  agentNotifyLongTaskEnabled?: boolean;
+  agentNotifyLongTaskMinSec?: number;
+  agentNotifyApprovalEnabled?: boolean;
+  agentNotifyApprovalWaitSec?: number;
+  agentNotifyErrorEnabled?: boolean;
+  agentNotifySoundEnabled?: boolean;
+  webhookEnabled?: boolean;
+  webhookPreset?: 'custom' | 'feishu' | 'wecom' | 'dingtalk' | 'telegram' | 'bark';
+  webhookUrl?: string;
+  webhookTemplate?: string;
 }
 
 export interface ConfigJsonPatch {
@@ -61,6 +73,18 @@ export const ALLOWED_RUNTIME_PREFERENCE_KEYS: ReadonlySet<string> = new Set([
   'hotkeyEnabled',
   'syncAgyCliOnSwitch',
   'customWorkspaces',
+  'agentNotifyEnabled',
+  'notifySilentWhenFocused',
+  'agentNotifyLongTaskEnabled',
+  'agentNotifyLongTaskMinSec',
+  'agentNotifyApprovalEnabled',
+  'agentNotifyApprovalWaitSec',
+  'agentNotifyErrorEnabled',
+  'agentNotifySoundEnabled',
+  'webhookEnabled',
+  'webhookPreset',
+  'webhookUrl',
+  'webhookTemplate',
 ]);
 
 export const ALLOWED_CONFIG_JSON_PATCH_KEYS: ReadonlySet<string> = new Set([
@@ -148,6 +172,41 @@ export function sanitizeRuntimePreferencesPatch(
       }
     }
     out.customWorkspaces = cleaned;
+  }
+
+  if (typeof raw.agentNotifyEnabled === 'boolean') out.agentNotifyEnabled = raw.agentNotifyEnabled;
+  if (typeof raw.notifySilentWhenFocused === 'boolean') out.notifySilentWhenFocused = raw.notifySilentWhenFocused;
+  if (typeof raw.agentNotifyLongTaskEnabled === 'boolean') out.agentNotifyLongTaskEnabled = raw.agentNotifyLongTaskEnabled;
+  if (typeof raw.agentNotifyLongTaskMinSec === 'number' && Number.isFinite(raw.agentNotifyLongTaskMinSec)) {
+    out.agentNotifyLongTaskMinSec = Math.max(5, Math.min(3600, Math.round(raw.agentNotifyLongTaskMinSec)));
+  }
+  if (typeof raw.agentNotifyApprovalEnabled === 'boolean') out.agentNotifyApprovalEnabled = raw.agentNotifyApprovalEnabled;
+  if (typeof raw.agentNotifyApprovalWaitSec === 'number' && Number.isFinite(raw.agentNotifyApprovalWaitSec)) {
+    out.agentNotifyApprovalWaitSec = Math.max(3, Math.min(600, Math.round(raw.agentNotifyApprovalWaitSec)));
+  }
+  if (typeof raw.agentNotifyErrorEnabled === 'boolean') out.agentNotifyErrorEnabled = raw.agentNotifyErrorEnabled;
+  if (typeof raw.agentNotifySoundEnabled === 'boolean') out.agentNotifySoundEnabled = raw.agentNotifySoundEnabled;
+  if (typeof raw.webhookEnabled === 'boolean') out.webhookEnabled = raw.webhookEnabled;
+  if (
+    raw.webhookPreset === 'custom' ||
+    raw.webhookPreset === 'feishu' ||
+    raw.webhookPreset === 'wecom' ||
+    raw.webhookPreset === 'dingtalk' ||
+    raw.webhookPreset === 'telegram' ||
+    raw.webhookPreset === 'bark'
+  ) {
+    out.webhookPreset = raw.webhookPreset;
+  }
+  if (typeof raw.webhookUrl === 'string') {
+    const trimmed = raw.webhookUrl.trim();
+    if (trimmed.length <= 4096 && !/[\r\n\0]/.test(trimmed)) {
+      out.webhookUrl = trimmed;
+    }
+  }
+  if (typeof raw.webhookTemplate === 'string') {
+    if (raw.webhookTemplate.length <= 4096 && !/\0/.test(raw.webhookTemplate)) {
+      out.webhookTemplate = raw.webhookTemplate;
+    }
   }
 
   return out;

@@ -50,6 +50,7 @@ export interface RouterHooks {
   onAntigravityLaunchFailed?: (token?: number) => void;
   onPreviewBootSplash?: () => Promise<void> | void;
   launchAntigravity?: () => Promise<{ launched: boolean; alreadyRunning: boolean }>;
+  getAgentNotifyLogs?: () => unknown[];
 }
 
 function sanitize(error: unknown): string {
@@ -506,6 +507,14 @@ export function createRouter(backend: Backend, hud?: HudService, hooks: RouterHo
       }
       return cfg;
     },
+    webhook_test_push: async (p) => backend.testWebhookPush({
+      url: p?.url,
+      preset: p?.preset,
+      template: p?.template,
+    }),
+    agent_notify_logs: async () => ({
+      logs: hooks.getAgentNotifyLogs?.() ?? [],
+    }),
 
     maintenance_scan: async (p) => backend.maintenanceScan({ retentionDays: p?.retentionDays }) as unknown as Record<string, unknown>,
     maintenance_history: async () => ({ history: await backend.maintenance.history() }),

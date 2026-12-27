@@ -1418,18 +1418,6 @@ async function renderSettings() {
         </select>
       </div>
       <div class="setting-row">
-        <div class="info"><div class="title">${t('系统通知')}</div><div class="desc">${t('配额接近阈值换号提醒、新版本提醒;点击通知打开主界面')}</div></div>
-        <label class="switch"><input type="checkbox" id="cfg-notify" ${cfg.notificationsEnabled !== false ? 'checked' : ''} /><span class="slider"></span></label>
-      </div>
-      <div class="setting-row">
-        <div class="info"><div class="title">${t('配额重置恢复提醒')}</div><div class="desc">${t('当低水位或已耗尽的 5 小时 / 每周配额完成重置恢复时推送桌面通知')}</div></div>
-        <label class="switch"><input type="checkbox" id="cfg-notify-reset" ${cfg.quotaResetNotifyEnabled !== false ? 'checked' : ''} /><span class="slider"></span></label>
-      </div>
-      <div class="setting-row">
-        <div class="info"><div class="title">${t('每日费用预警上限 (USD)')}</div><div class="desc">${t('当日估算消费达到该金额时发送一次系统通知，填 0 关闭')}</div></div>
-        <input type="number" id="cfg-daily-budget" min="0" step="0.5" value="${Number(cfg.dailyBudgetUsd ?? 0)}" style="width:110px" />
-      </div>
-      <div class="setting-row">
         <div class="info"><div class="title">${t('全局快捷键呼出面板')}</div><div class="desc">${t('Ctrl+Shift+B 随时呼出/隐藏快捷面板;Ctrl+, 打开主界面,Ctrl+Q 退出')}</div></div>
         <label class="switch"><input type="checkbox" id="cfg-hotkey" ${cfg.hotkeyEnabled !== false ? 'checked' : ''} /><span class="slider"></span></label>
       </div>
@@ -1439,6 +1427,95 @@ async function renderSettings() {
           <button class="btn small" id="cfg-pricing-now">${t('立即同步定价')}</button>
           <label class="switch"><input type="checkbox" id="cfg-pricing" ${cfg.autoRemotePricingSync ? 'checked' : ''} /><span class="slider"></span></label>
         </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>${t('通知设置')}</h2>
+      <div class="setting-row">
+        <div class="info"><div class="title">${t('系统通知')}</div><div class="desc">${t('配额接近阈值换号提醒、新版本提醒;点击通知打开主界面')}</div></div>
+        <label class="switch"><input type="checkbox" id="cfg-notify" ${cfg.notificationsEnabled !== false ? 'checked' : ''} /><span class="slider"></span></label>
+      </div>
+      <div class="setting-row">
+        <div class="info"><div class="title">${t('Antigravity 在前台聚焦时静默提醒')}</div><div class="desc">${t('检测到 Antigravity 窗口正在前台聚焦时自动静默桌面通知，避免弹窗遮挡 Submit 按钮')}</div></div>
+        <label class="switch"><input type="checkbox" id="cfg-notify-silent-focused" ${cfg.notifySilentWhenFocused !== false ? 'checked' : ''} /><span class="slider"></span></label>
+      </div>
+      <div class="setting-row">
+        <div class="info"><div class="title">${t('配额重置恢复提醒')}</div><div class="desc">${t('当低水位或已耗尽的 5 小时 / 每周配额完成重置恢复时推送桌面通知')}</div></div>
+        <label class="switch"><input type="checkbox" id="cfg-notify-reset" ${cfg.quotaResetNotifyEnabled !== false ? 'checked' : ''} /><span class="slider"></span></label>
+      </div>
+      <div class="setting-row">
+        <div class="info"><div class="title">${t('每日费用预警上限 (USD)')}</div><div class="desc">${t('当日估算消费达到该金额时发送一次系统通知，填 0 关闭')}</div></div>
+        <input type="number" id="cfg-daily-budget" min="0" step="0.5" value="${Number(cfg.dailyBudgetUsd ?? 0)}" style="width:110px" />
+      </div>
+
+      <h3 class="settings-subhead">${t('Agent 任务状态提醒')}</h3>
+      <div class="setting-row">
+        <div class="info"><div class="title">${t('启用 Agent 任务提醒')}</div><div class="desc">${t('观测长任务完成、权限审批阻塞与异常中断状态，失焦时提醒并按冷却去重')}</div></div>
+        <label class="switch"><input type="checkbox" id="cfg-agent-notify" ${cfg.agentNotifyEnabled !== false ? 'checked' : ''} /><span class="slider"></span></label>
+      </div>
+      <div class="setting-row">
+        <div class="info"><div class="title">${t('长任务完成提醒')}</div><div class="desc">${t('单轮生成或执行达到设定时长后恢复空闲时发出提醒')}</div></div>
+        <div class="notify-inline-ctrl">
+          <span class="muted">${t('最低耗时 (秒)')}</span>
+          <input type="number" id="cfg-agent-long-min-sec" min="5" max="3600" step="5" value="${Number(cfg.agentNotifyLongTaskMinSec ?? 30)}" style="width:82px" />
+          <label class="switch"><input type="checkbox" id="cfg-agent-long-task" ${cfg.agentNotifyLongTaskEnabled !== false ? 'checked' : ''} /><span class="slider"></span></label>
+        </div>
+      </div>
+      <div class="setting-row">
+        <div class="info"><div class="title">${t('审批阻塞提醒')}</div><div class="desc">${t('Agent 等待权限审批或确认超过设定秒数时提醒处理')}</div></div>
+        <div class="notify-inline-ctrl">
+          <span class="muted">${t('等待超过 (秒)')}</span>
+          <input type="number" id="cfg-agent-approval-wait-sec" min="3" max="600" step="5" value="${Number(cfg.agentNotifyApprovalWaitSec ?? 15)}" style="width:82px" />
+          <label class="switch"><input type="checkbox" id="cfg-agent-approval" ${cfg.agentNotifyApprovalEnabled !== false ? 'checked' : ''} /><span class="slider"></span></label>
+        </div>
+      </div>
+      <div class="setting-row">
+        <div class="info"><div class="title">${t('运行异常中断提醒')}</div><div class="desc">${t('检测到会话报错或生成异常中断时发送提醒')}</div></div>
+        <label class="switch"><input type="checkbox" id="cfg-agent-error" ${cfg.agentNotifyErrorEnabled !== false ? 'checked' : ''} /><span class="slider"></span></label>
+      </div>
+      <div class="setting-row">
+        <div class="info"><div class="title">${t('本地轻柔提示音')}</div><div class="desc">${t('触发 Agent 提醒时播放内置轻柔双音提示（零外部音频文件）')}</div></div>
+        <label class="switch"><input type="checkbox" id="cfg-agent-sound" ${cfg.agentNotifySoundEnabled === true ? 'checked' : ''} /><span class="slider"></span></label>
+      </div>
+
+      <h3 class="settings-subhead">${t('可选 Webhook 推送')}</h3>
+      <div class="setting-row">
+        <div class="info"><div class="title">${t('启用 Webhook 推送')}</div><div class="desc">${t('默认严格关闭（零外联）；开启后仅发送脱敏元信息，绝不包含聊天正文、代码片段、绝对路径或邮箱')}</div></div>
+        <label class="switch"><input type="checkbox" id="cfg-webhook-enabled" ${cfg.webhookEnabled === true ? 'checked' : ''} /><span class="slider"></span></label>
+      </div>
+      <div class="setting-row">
+        <div class="info"><div class="title">${t('Webhook 模板预设')}</div><div class="desc">${t('选择常用群机器人格式或使用自定义 JSON 模板')}</div></div>
+        <select id="cfg-webhook-preset">
+          <option value="custom" ${(cfg.webhookPreset ?? 'custom') === 'custom' ? 'selected' : ''}>${t('自定义 JSON')}</option>
+          <option value="feishu" ${cfg.webhookPreset === 'feishu' ? 'selected' : ''}>${t('飞书')}</option>
+          <option value="wecom" ${cfg.webhookPreset === 'wecom' ? 'selected' : ''}>${t('企业微信')}</option>
+          <option value="dingtalk" ${cfg.webhookPreset === 'dingtalk' ? 'selected' : ''}>${t('钉钉')}</option>
+          <option value="telegram" ${cfg.webhookPreset === 'telegram' ? 'selected' : ''}>Telegram</option>
+          <option value="bark" ${cfg.webhookPreset === 'bark' ? 'selected' : ''}>Bark</option>
+        </select>
+      </div>
+      <div class="setting-row setting-row-stack">
+        <div class="info">
+          <div class="title">${t('Webhook 目标地址')}</div>
+          <div class="desc">${t('仅允许合法 HTTPS 或本机回环地址（127.0.0.1 / localhost），URL 凭据落盘加密保护并脱敏展示')}</div>
+        </div>
+        <div class="webhook-url-wrap">
+          <input type="text" id="cfg-webhook-url" value="${escapeHtml(cfg.webhookUrl || '')}" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..." style="flex:1;min-width:240px;" />
+          <span class="webhook-host-pill" id="cfg-webhook-host-badge">${cfg.webhookHost ? `${t('目标域名：')}${escapeHtml(cfg.webhookHost)}` : t('未配置目标域名')}</span>
+        </div>
+      </div>
+      <div class="setting-row setting-row-stack">
+        <div class="info">
+          <div class="title">${t('自定义 JSON 模板（可选）')}</div>
+          <div class="desc">${t('留空则按所选预设构造；支持占位符 {{event}}、{{project}}、{{durationSec}}、{{tokens}}、{{timestamp}}')}</div>
+        </div>
+        <textarea id="cfg-webhook-template" class="webhook-template-input" rows="3" placeholder='{"event":"{{event}}","project":"{{project}}","durationSec":{{durationSec}},"tokens":{{tokens}},"timestamp":"{{timestamp}}"}'>${escapeHtml(cfg.webhookTemplate || '')}</textarea>
+      </div>
+      <div class="webhook-actions-row">
+        <button class="btn small primary" id="cfg-webhook-save">${t('保存 Webhook 配置')}</button>
+        <button class="btn small" id="cfg-webhook-test">${t('测试推送（仅发送脱敏样例）')}</button>
+        <span class="muted webhook-status-msg" id="cfg-webhook-status"></span>
       </div>
     </div>`;
 
@@ -1570,6 +1647,10 @@ async function renderSettings() {
     await invoke('config_set', { patch: { notificationsEnabled: el('cfg-notify').checked } });
     state.config = await invoke('config_get');
   };
+  el('cfg-notify-silent-focused').onchange = async () => {
+    await invoke('config_set', { patch: { notifySilentWhenFocused: el('cfg-notify-silent-focused').checked } });
+    state.config = await invoke('config_get');
+  };
   el('cfg-notify-reset').onchange = async () => {
     await invoke('config_set', { patch: { quotaResetNotifyEnabled: el('cfg-notify-reset').checked } });
     state.config = await invoke('config_get');
@@ -1580,6 +1661,95 @@ async function renderSettings() {
     await invoke('config_set', { patch: { dailyBudgetUsd: val } });
     state.config = await invoke('config_get');
   };
+  el('cfg-agent-notify').onchange = async () => {
+    await invoke('config_set', { patch: { agentNotifyEnabled: el('cfg-agent-notify').checked } });
+    state.config = await invoke('config_get');
+  };
+  el('cfg-agent-long-task').onchange = async () => {
+    await invoke('config_set', { patch: { agentNotifyLongTaskEnabled: el('cfg-agent-long-task').checked } });
+    state.config = await invoke('config_get');
+  };
+  el('cfg-agent-long-min-sec').onchange = async () => {
+    const sec = Math.max(5, Math.min(3600, Math.round(Number(el('cfg-agent-long-min-sec').value) || 30)));
+    el('cfg-agent-long-min-sec').value = String(sec);
+    await invoke('config_set', { patch: { agentNotifyLongTaskMinSec: sec } });
+    state.config = await invoke('config_get');
+  };
+  el('cfg-agent-approval').onchange = async () => {
+    await invoke('config_set', { patch: { agentNotifyApprovalEnabled: el('cfg-agent-approval').checked } });
+    state.config = await invoke('config_get');
+  };
+  el('cfg-agent-approval-wait-sec').onchange = async () => {
+    const sec = Math.max(3, Math.min(600, Math.round(Number(el('cfg-agent-approval-wait-sec').value) || 15)));
+    el('cfg-agent-approval-wait-sec').value = String(sec);
+    await invoke('config_set', { patch: { agentNotifyApprovalWaitSec: sec } });
+    state.config = await invoke('config_get');
+  };
+  el('cfg-agent-error').onchange = async () => {
+    await invoke('config_set', { patch: { agentNotifyErrorEnabled: el('cfg-agent-error').checked } });
+    state.config = await invoke('config_get');
+  };
+  el('cfg-agent-sound').onchange = async () => {
+    await invoke('config_set', { patch: { agentNotifySoundEnabled: el('cfg-agent-sound').checked } });
+    state.config = await invoke('config_get');
+  };
+  const updateWebhookHostPreview = (rawUrl) => {
+    const badge = el('cfg-webhook-host-badge');
+    const trimmed = String(rawUrl || '').trim();
+    if (!trimmed) {
+      badge.textContent = t('未配置目标域名');
+      return;
+    }
+    try {
+      const parsed = new URL(trimmed);
+      badge.textContent = `${t('目标域名：')}${parsed.host}`;
+    } catch {
+      badge.textContent = t('目标地址格式无效');
+    }
+  };
+  el('cfg-webhook-url').oninput = () => updateWebhookHostPreview(el('cfg-webhook-url').value);
+  const saveWebhookConfig = async () => {
+    const statusEl = el('cfg-webhook-status');
+    try {
+      const nextCfg = await invoke('config_set', {
+        patch: {
+          webhookEnabled: el('cfg-webhook-enabled').checked,
+          webhookPreset: el('cfg-webhook-preset').value,
+          webhookUrl: el('cfg-webhook-url').value.trim(),
+          webhookTemplate: el('cfg-webhook-template').value,
+        },
+      });
+      state.config = nextCfg;
+      el('cfg-webhook-enabled').checked = nextCfg.webhookEnabled === true;
+      el('cfg-webhook-url').value = nextCfg.webhookUrl || '';
+      el('cfg-webhook-host-badge').textContent = nextCfg.webhookHost
+        ? `${t('目标域名：')}${nextCfg.webhookHost}`
+        : t('未配置目标域名');
+      statusEl.innerHTML = `<span style="color:var(--ok)">${escapeHtml(t('Webhook 配置已保存'))}</span>`;
+    } catch (e) {
+      el('cfg-webhook-enabled').checked = Boolean(state.config?.webhookEnabled);
+      statusEl.innerHTML = `<span style="color:var(--bad)">${escapeHtml(e.message || t('保存失败'))}</span>`;
+    }
+  };
+  el('cfg-webhook-enabled').onchange = () => void saveWebhookConfig();
+  el('cfg-webhook-save').onclick = () => runWithSpinner('cfg-webhook-save', saveWebhookConfig);
+  el('cfg-webhook-test').onclick = () => runWithSpinner('cfg-webhook-test', async () => {
+    const statusEl = el('cfg-webhook-status');
+    try {
+      const res = await invoke('webhook_test_push', {
+        url: el('cfg-webhook-url').value.trim(),
+        preset: el('cfg-webhook-preset').value,
+        template: el('cfg-webhook-template').value,
+      });
+      if (res?.delivered) {
+        statusEl.innerHTML = `<span style="color:var(--ok)">${escapeHtml(t('测试推送成功'))} · ${escapeHtml(res.host || '')} (HTTP ${escapeHtml(String(res.statusCode ?? ''))}, ${escapeHtml(String(res.durationMs ?? 0))}ms)</span>`;
+      } else {
+        statusEl.innerHTML = `<span style="color:var(--bad)">${escapeHtml(t('测试推送失败'))}${res?.error ? ` · ${escapeHtml(res.error)}` : ''}</span>`;
+      }
+    } catch (e) {
+      statusEl.innerHTML = `<span style="color:var(--bad)">${escapeHtml(t('测试推送失败'))} · ${escapeHtml(e.message || '')}</span>`;
+    }
+  });
   el('cfg-hotkey').onchange = async () => {
     await invoke('config_set', { patch: { hotkeyEnabled: el('cfg-hotkey').checked } });
     state.config = await invoke('config_get');

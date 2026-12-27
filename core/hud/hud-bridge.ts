@@ -4,6 +4,7 @@ import type { CDP } from '../cdp.js';
 import type {
   ConversationHudMetrics,
   HudActivityPhase,
+  HudAgentActivitySignal,
   HudClientEvent,
   HudExportRequest,
   HudExportResult,
@@ -101,6 +102,8 @@ export interface ActivePaneSession {
   isSubagentRunning: boolean;
   runningSubagentCount: number;
   childConversationIds: string[];
+  waitingApproval?: boolean;
+  hasError?: boolean;
   lastUpdatedAt: number;
   lastMetricsKey: string;
   lastActivityAt: number;
@@ -139,6 +142,7 @@ export class CdpHudBridge implements ICdpHudBridge {
   private sequenceCounter = Date.now();
   private readonly basePollIntervalMs: number;
   private exportHandler: ((req: HudExportRequest) => Promise<HudExportResult>) | null = null;
+  private agentActivityHandler: ((signal: HudAgentActivitySignal) => void) | null = null;
   private disposed = false;
 
   constructor(options?: {
@@ -148,6 +152,7 @@ export class CdpHudBridge implements ICdpHudBridge {
     stateDir?: string;
     pollIntervalMs?: number;
     onExportConversation?: (req: HudExportRequest) => Promise<HudExportResult>;
+    onAgentActivity?: (signal: HudAgentActivitySignal) => void;
   }) {
     this.engine =
       options?.engine ??
@@ -159,10 +164,22 @@ export class CdpHudBridge implements ICdpHudBridge {
     const interval = options?.pollIntervalMs ?? 250;
     this.basePollIntervalMs = interval;
     this.exportHandler = options?.onExportConversation ?? null;
+    this.agentActivityHandler = options?.onAgentActivity ?? null;
   }
 
   public setExportHandler(handler: ((req: HudExportRequest) => Promise<HudExportResult>) | null): void {
     this.exportHandler = handler;
+  }
+
+  public setAgentActivityHandler(handler: ((signal: HudAgentActivitySignal) => void) | null): void {
+    this.agentActivityHandler = handler;
+  }
+
+  private emitAgentActivity(signal: HudAgentActivitySignal): void {
+    if (!this.agentActivityHandler || this.disposed) return;
+    try {
+      this.agentActivityHandler(signal);
+    } catch {}
   }
 
   private clearPollTimer(): void {
@@ -688,6 +705,18 @@ export class CdpHudBridge implements ICdpHudBridge {
         ? parsed.paneKind
         : sameConv?.paneKind;
     const isSoftWake = parsed.type === 'REQUEST_REFRESH' && parsed.softWake === true;
+    const waitingApproval =
+      typeof parsed.waitingApproval === 'boolean'
+        ? parsed.waitingApproval
+        : (parsed.type === 'STREAMING_CHANGED' || parsed.type === 'SESSION_ATTACHED')
+        ? false
+        : Boolean(sameConv?.waitingApproval);
+    const hasError =
+      typeof parsed.hasError === 'boolean'
+        ? parsed.hasError
+        : (parsed.type === 'STREAMING_CHANGED' || parsed.type === 'SESSION_ATTACHED')
+        ? false
+        : Boolean(sameConv?.hasError);
     const session: ActivePaneSession = {
       targetId,
       paneSlotId,
@@ -704,6 +733,8 @@ export class CdpHudBridge implements ICdpHudBridge {
       isSubagentRunning,
       runningSubagentCount,
       childConversationIds,
+      waitingApproval,
+      hasError,
       lastUpdatedAt: nowMs,
       lastMetricsKey:
         !sameConv ||
@@ -720,6 +751,17 @@ export class CdpHudBridge implements ICdpHudBridge {
     };
 
     this.activePanes.set(paneKey, session);
+    this.emitAgentActivity({
+      targetId,
+      paneSlotId,
+      conversationId,
+      isStreaming: resolvedStreaming,
+      isSubagentRunning,
+      activityPhase: resolvedPhase,
+      waitingApproval,
+      hasError,
+      timestamp: nowMs,
+    });
     this.scheduleNextPoll(true);
     if (isSoftWake) {
       void this.refreshPaneMetrics(paneKey, false, { queueIfInFlight: true }).catch(() => {});
@@ -841,6 +883,28 @@ export class CdpHudBridge implements ICdpHudBridge {
       session.isStreaming = Boolean(session.foregroundStreaming || metrics.isStreaming);
       session.activityPhase =
         metrics.activityPhase ?? (session.foregroundStreaming ? 'generating' : 'idle');
+      const dbWaitingApproval = Boolean(metrics.session?.waitingApproval);
+      const dbTurnError = Boolean(metrics.session?.turnError);
+      this.emitAgentActivity({
+        targetId: session.targetId,
+        paneSlotId: session.paneSlotId,
+        conversationId: session.conversationId,
+        isStreaming: Boolean(session.isStreaming || metrics.isSubagentRunning),
+        isSubagentRunning: Boolean(session.isSubagentRunning || metrics.isSubagentRunning),
+        activityPhase: session.activityPhase,
+        waitingApproval: Boolean(session.waitingApproval || dbWaitingApproval),
+        hasError: Boolean(session.hasError || dbTurnError),
+        turnError: dbTurnError,
+        turnDurationSec:
+          typeof metrics.session?.currentTurnDurationSeconds === 'number'
+            ? metrics.session.currentTurnDurationSeconds
+            : undefined,
+        tokensTotal:
+          typeof metrics.tokens?.totalTokens === 'number'
+            ? metrics.tokens.totalTokens
+            : undefined,
+        timestamp: session.lastUpdatedAt,
+      });
       if (session.foregroundStreaming || metrics.isStreaming || metrics.isSubagentRunning) {
         session.lastActivityAt = Date.now();
         this.scheduleNextPoll(true);

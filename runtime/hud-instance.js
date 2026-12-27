@@ -101,6 +101,8 @@ export class HudInstance {
     this.activityPhase = 'idle';
     this.domIsSubagentRunning = false;
     this.domRunningSubagentCount = 0;
+    this.domWaitingApproval = false;
+    this.domHasError = false;
     this.backendIsSubagentRunning = false;
     this.backendRunningSubagentCount = 0;
     this.childConversationIds = [];
@@ -163,7 +165,8 @@ export class HudInstance {
     runningSubagentCount = 0,
     childConversationIds = null,
     activityPhase = null,
-    modelCapacity = undefined
+    modelCapacity = undefined,
+    alertSignals = null
   ) {
     return hudInstanceSwitchConversation(
       this,
@@ -174,7 +177,8 @@ export class HudInstance {
       runningSubagentCount,
       childConversationIds,
       activityPhase,
-      modelCapacity
+      modelCapacity,
+      alertSignals
     );
   }
 
@@ -193,7 +197,8 @@ export class HudInstance {
     runningSubagentCount = 0,
     childConversationIds = null,
     activityPhase = null,
-    modelCapacity = undefined
+    modelCapacity = undefined,
+    alertSignals = null
   ) {
     return hudInstanceNotifyModelOrStreamingChange(
       this,
@@ -203,7 +208,8 @@ export class HudInstance {
       runningSubagentCount,
       childConversationIds,
       activityPhase,
-      modelCapacity
+      modelCapacity,
+      alertSignals
     );
   }
 

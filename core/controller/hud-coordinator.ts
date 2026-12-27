@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { CdpHudBridge } from '../hud.js';
-import type { HudExportRequest, HudExportResult } from '../hud/types.js';
+import type { HudAgentActivitySignal, HudExportRequest, HudExportResult } from '../hud/types.js';
 import { isValidExecutionContextId } from '../cdp.js';
 import type { Endpoint } from '../discovery.js';
 import {
@@ -25,6 +25,7 @@ export interface HudCoordinatorDeps {
   evaluateInIsolatedWorld: (session: PageSession, contextId: number, navGeneration: number, expression: string) => Promise<any>;
   scheduleSync: (delayMs?: number) => void;
   onExportConversation?: (req: HudExportRequest) => Promise<HudExportResult>;
+  onAgentActivity?: (signal: HudAgentActivitySignal) => void;
   t: TranslateFn;
 }
 
@@ -39,6 +40,7 @@ export class HudCoordinator {
       geminiDir: deps.geminiDir || process.env.GRAVITYBOX_GEMINI_DIR || process.env.GEMINI_DIR,
       stateDir: deps.stateDir,
       onExportConversation: deps.onExportConversation,
+      onAgentActivity: deps.onAgentActivity,
     });
   }
 

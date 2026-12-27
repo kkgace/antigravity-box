@@ -29,4 +29,10 @@ contextBridge.exposeInMainWorld('agbox', {
     ipcRenderer.on('agbox:switch-flow-status', listener);
     return () => ipcRenderer.removeListener('agbox:switch-flow-status', listener);
   },
+  // Agent 智能提醒推送（主进程 → 渲染层单向广播，仅含脱敏元信息）。
+  onAgentAlert: (callback) => {
+    const listener = (_event, alert) => { try { callback(alert); } catch { /* 渲染层异常不回流主进程 */ } };
+    ipcRenderer.on('agbox:agent-alert', listener);
+    return () => ipcRenderer.removeListener('agbox:agent-alert', listener);
+  },
 });

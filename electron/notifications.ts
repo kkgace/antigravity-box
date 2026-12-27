@@ -4,6 +4,8 @@
  * 主进程独占 Notification;渲染层不感知。设置里 notificationsEnabled=false 时全部静默。
  */
 import electron from 'electron';
+import { generateGentleChimeWavBase64 } from '../core/agent-notifier.js';
+import { runPowerShellScriptViaStdin } from '../windows/shell.js';
 import { Backend } from './backend.js';
 
 export interface NotifyDeps {
@@ -13,6 +15,12 @@ export interface NotifyDeps {
   enabled: () => boolean;
   /** 可选自定义发送器（用于单测拦截，不依赖 Electron 运行时）。 */
   send?: (title: string, body: string) => void;
+  /** 可选焦点静默判定：返回 true 时抑制系统桌面通知弹窗。 */
+  shouldSilenceForFocus?: () => Promise<boolean> | boolean;
+  /** 焦点静默触发回调（便于记录静默日志）。 */
+  onFocusSilenced?: (title: string, body: string) => void;
+  /** 可选本地轻柔提示音播放钩子。 */
+  playSound?: () => void;
 }
 
 const MAX_GATE_ENTRIES = 256;
@@ -56,7 +64,7 @@ class NotificationGate {
   get size(): number { return this.lastFired.size; }
 }
 
-function showNotification(deps: NotifyDeps, title: string, body: string): void {
+function showNotification(deps: NotifyDeps, title: string, body: string, silent = false): void {
   if (deps.send) {
     deps.send(title, body);
     return;
@@ -66,12 +74,69 @@ function showNotification(deps: NotifyDeps, title: string, body: string): void {
   const notification = new NotificationCtor({
     title,
     body,
-    silent: false,
+    silent,
   });
   notification.on('click', () => {
     try { deps.onActivate?.(); } catch { /* 窗口创建失败不致命 */ }
   });
   notification.show();
+}
+
+async function isSilencedByFocus(deps: NotifyDeps): Promise<boolean> {
+  if (!deps.shouldSilenceForFocus) return false;
+  try {
+    return Boolean(await deps.shouldSilenceForFocus());
+  } catch {
+    return false;
+  }
+}
+
+let cachedChimeWavBase64: string | null = null;
+
+/**
+ * 播放内置零依赖轻柔双音提示音（Windows SoundPlayer 内存流，无外部音频文件，WinPS 5.1 兼容）。
+ */
+export function playGentleChimeWindows(): void {
+  if (process.platform !== 'win32') return;
+  try {
+    if (!cachedChimeWavBase64) {
+      cachedChimeWavBase64 = generateGentleChimeWavBase64();
+    }
+    const script = [
+      '$b64 = $env:AGBOX_WAV_B64',
+      'if ([string]::IsNullOrEmpty($b64)) { exit 0 }',
+      '$bytes = [System.Convert]::FromBase64String($b64)',
+      '$ms = New-Object System.IO.MemoryStream(,$bytes)',
+      '$sp = New-Object System.Media.SoundPlayer($ms)',
+      'try { $sp.PlaySync() } finally { $sp.Dispose(); $ms.Dispose() }',
+    ].join('\n');
+    void runPowerShellScriptViaStdin(script, {
+      timeoutMs: 4000,
+      env: { AGBOX_WAV_B64: cachedChimeWavBase64 },
+    }).catch(() => {});
+  } catch {
+    // 提示音播放失败绝不阻断主流程
+  }
+}
+
+/** 分发 Agent 状态桌面提醒（复用主进程单实例 Electron Notification 与激活回调）。 */
+export function dispatchAgentNotification(
+  deps: NotifyDeps,
+  title: string,
+  body: string,
+  options?: { playSound?: boolean; silent?: boolean },
+): boolean {
+  if (!deps.enabled()) return false;
+  showNotification(deps, title, body, options?.silent === true);
+  if (options?.playSound) {
+    try {
+      if (deps.playSound) deps.playSound();
+      else playGentleChimeWindows();
+    } catch {
+      // 忽略提示音异常
+    }
+  }
+  return true;
 }
 
 const quotaGate = new NotificationGate(MAX_GATE_ENTRIES);
@@ -138,15 +203,17 @@ export async function checkQuotaThresholdNotification(backend: Backend, deps: No
       return false;
     }
     // 同一下跌周期内最多提醒一次(30 分钟冷却)
+    const candidate = recommend.bestCandidate
+      ? `。建议切换到 ${recommend.bestCandidate.email}(${recommend.bestCandidate.remaining}%)`
+      : '。没有达到准入线的备用账号';
+    const title = '配额接近阈值';
+    const body = `${recommend.currentEmail} 的监测配额仅剩 ${Math.round(remaining)}%${candidate}`;
+    if (await isSilencedByFocus(deps)) {
+      deps.onFocusSilenced?.(title, body);
+      return false;
+    }
     return quotaGate.fire(`low:${recommend.currentEmail}`, 30 * 60_000, () => {
-      const candidate = recommend.bestCandidate
-        ? `。建议切换到 ${recommend.bestCandidate.email}(${recommend.bestCandidate.remaining}%)`
-        : '。没有达到准入线的备用账号';
-      showNotification(
-        deps,
-        '配额接近阈值',
-        `${recommend.currentEmail} 的监测配额仅剩 ${Math.round(remaining)}%${candidate}`,
-      );
+      showNotification(deps, title, body);
     });
   } catch { /* 推荐服务暂不可用:静默,下轮再试 */ }
   return false;
@@ -191,12 +258,14 @@ export async function checkQuotaResetNotification(
           if (prev.remaining <= 0.5 && win.remaining >= 0.85 && (bigJump || crossedResetAt || resetTimeChanged)) {
             const gateKey = `reset:${trackKey}:${resetTime || Math.floor(nowMs / 1_800_000)}`;
             const periodLabel = win.period === '5h' ? '5 小时' : '每周';
+            const title = '配额已重置恢复';
+            const body = `${email} 的 ${groupLabel}（${periodLabel}）配额已恢复至 ${Math.round(win.remaining * 100)}%。`;
+            if (await isSilencedByFocus(deps)) {
+              deps.onFocusSilenced?.(title, body);
+              continue;
+            }
             const didFire = resetGate.fire(gateKey, 30 * 60_000, () => {
-              showNotification(
-                deps,
-                '配额已重置恢复',
-                `${email} 的 ${groupLabel}（${periodLabel}）配额已恢复至 ${Math.round(win.remaining * 100)}%。`,
-              );
+              showNotification(deps, title, body);
             }, nowMs);
             if (didFire) fired = true;
           }
@@ -244,12 +313,14 @@ export async function checkDailyBudgetNotification(
       // 同日内消费仅单调递增，瞬时返回 0 或低于阈值时不清除当日门控，杜绝重复弹框。
       return false;
     }
+    const title = '今日费用已达预算上限';
+    const body = `今日估算消费 $${todayUsd.toFixed(2)}，已达到设定阈值 $${dailyBudgetUsd.toFixed(2)}。`;
+    if (await isSilencedByFocus(deps)) {
+      deps.onFocusSilenced?.(title, body);
+      return false;
+    }
     return budgetGate.fire(gateKey, 24 * 3600_000, () => {
-      showNotification(
-        deps,
-        '今日费用已达预算上限',
-        `今日估算消费 $${todayUsd.toFixed(2)}，已达到设定阈值 $${dailyBudgetUsd.toFixed(2)}。`,
-      );
+      showNotification(deps, title, body);
     }, now.getTime());
   } catch { /* 用量扫描暂不可用时静默，保持原门控不清除 */ }
   return false;

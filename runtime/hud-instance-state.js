@@ -21,6 +21,8 @@ export function hudInstanceResetToEmptyState(inst) {
   inst.activityPhase = 'idle';
   inst.domIsSubagentRunning = false;
   inst.domRunningSubagentCount = 0;
+  inst.domWaitingApproval = false;
+  inst.domHasError = false;
   inst.backendIsSubagentRunning = false;
   inst.backendRunningSubagentCount = 0;
   inst.childConversationIds = [];
@@ -73,7 +75,8 @@ export function hudInstanceSwitchConversation(
   runningSubagentCount = 0,
   childConversationIds = null,
   activityPhase = null,
-  modelCapacity = undefined
+  modelCapacity = undefined,
+  alertSignals = null
 ) {
   if (!newConvId) return inst.sessionRevision;
   const changed = inst.currentConvId !== newConvId;
@@ -92,6 +95,8 @@ export function hudInstanceSwitchConversation(
   const prevDomStreaming = inst.domIsStreaming;
   inst.domIsSubagentRunning = Boolean(isSubagentRunning);
   inst.domRunningSubagentCount = Math.max(0, Number(runningSubagentCount) || 0);
+  inst.domWaitingApproval = Boolean(alertSignals?.waitingApproval);
+  inst.domHasError = Boolean(alertSignals?.hasError);
   // domIsStreaming 与 domActivityPhase 仅由当前分栏前台模型/流式状态决定，不与独立子智能体混用
   inst.domIsStreaming = Boolean(isStreaming);
   inst.domActivityPhase = !inst.domIsStreaming
@@ -171,7 +176,8 @@ export function hudInstanceNotifyModelOrStreamingChange(
   runningSubagentCount = 0,
   childConversationIds = null,
   activityPhase = null,
-  modelCapacity = undefined
+  modelCapacity = undefined,
+  alertSignals = null
 ) {
   let changed = false;
   const validCap =
@@ -199,13 +205,19 @@ export function hudInstanceNotifyModelOrStreamingChange(
     ? [...new Set(childConversationIds.filter(Boolean))]
     : inst.childConversationIds;
   const childIdsChanged = nextChildIds.join(',') !== inst.childConversationIds.join(',');
+  const nextDomWaitingApproval = Boolean(alertSignals?.waitingApproval);
+  const nextDomHasError = Boolean(alertSignals?.hasError);
+  const alertSignalsChanged =
+    nextDomWaitingApproval !== Boolean(inst.domWaitingApproval) ||
+    nextDomHasError !== Boolean(inst.domHasError);
 
   if (
     nextDomStreaming !== inst.domIsStreaming ||
     nextDomPhase !== inst.domActivityPhase ||
     nextDomSubagentRunning !== inst.domIsSubagentRunning ||
     nextDomSubagentCount !== inst.domRunningSubagentCount ||
-    childIdsChanged
+    childIdsChanged ||
+    alertSignalsChanged
   ) {
     const wasActiveWork = inst.hasActiveWork;
     if (
@@ -221,6 +233,8 @@ export function hudInstanceNotifyModelOrStreamingChange(
     inst.domActivityPhase = nextDomPhase;
     inst.domIsSubagentRunning = nextDomSubagentRunning;
     inst.domRunningSubagentCount = nextDomSubagentCount;
+    inst.domWaitingApproval = nextDomWaitingApproval;
+    inst.domHasError = nextDomHasError;
     inst.childConversationIds = nextChildIds;
     inst.isSubagentRunning = Boolean(inst.domIsSubagentRunning || inst.backendIsSubagentRunning);
     inst.runningSubagentCount = Math.max(
@@ -282,6 +296,8 @@ export function hudInstanceEmitBridgeEvent(inst, type, extra = undefined) {
     activityPhase: inst.domActivityPhase,
     isSubagentRunning: inst.domIsSubagentRunning,
     runningSubagentCount: inst.domRunningSubagentCount,
+    ...(inst.domWaitingApproval ? { waitingApproval: true } : {}),
+    ...(inst.domHasError ? { hasError: true } : {}),
     ...(inst.childConversationIds.length > 0
       ? { childConversationIds: inst.childConversationIds }
       : {}),

@@ -27,6 +27,7 @@ import {
   resolveActiveModelFromDom,
   resolveSubagentStateFromDom,
   resolveActivityPhaseFromDom,
+  resolveAgentAlertSignalsFromDom,
 } from './hud-dom-probe.js';
 import {
   hudManagerAttachDomObservers,
@@ -352,6 +353,11 @@ export class AntigravityHudManager {
         buttons: mergedButtons,
         composer: externalComposer,
       });
+      const alertSignals = this.resolveAgentAlertSignals(probeRoot, {
+        isSubpane,
+        paneKind,
+        buttons: mergedButtons,
+      });
       const isStreaming = activityPhase !== 'idle';
       let instance = this.instances.get(slotId);
       if (!instance) {
@@ -391,7 +397,8 @@ export class AntigravityHudManager {
           subagentState.runningSubagentCount,
           domSubagentIds,
           activityPhase,
-          modelCapacity
+          modelCapacity,
+          alertSignals
         );
       } else {
         instance.notifyModelOrStreamingChange(
@@ -401,7 +408,8 @@ export class AntigravityHudManager {
           subagentState.runningSubagentCount,
           domSubagentIds,
           activityPhase,
-          modelCapacity
+          modelCapacity,
+          alertSignals
         );
       }
     }
@@ -477,6 +485,10 @@ export class AntigravityHudManager {
 
   resolveActivityPhase(view, precomputedSubagentState = null, options = {}) {
     return resolveActivityPhaseFromDom(view, precomputedSubagentState, options);
+  }
+
+  resolveAgentAlertSignals(view, options = {}) {
+    return resolveAgentAlertSignalsFromDom(view, options);
   }
 
   resolveStreamingState(view, precomputedSubagentState = null, options = {}) {
