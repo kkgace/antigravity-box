@@ -51,7 +51,7 @@
 2. （推荐）校验完整性：
 
    ```powershell
-   Get-FileHash .\AntigravityBox-Setup-0.2.4-x64.exe -Algorithm SHA256   # 与 .sha256 文件内容比对
+   Get-FileHash .\AntigravityBox-Setup-0.3.0-x64.exe -Algorithm SHA256   # 与 .sha256 文件内容比对
    ```
 
 3. 运行安装（支持自定义安装目录，写入用户目录，无需管理员权限）

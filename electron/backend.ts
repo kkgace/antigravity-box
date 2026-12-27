@@ -1676,7 +1676,7 @@ export class Backend {
       targetZipPath,
       geminiDir: this.geminiDir,
       stateDir: this.stateDir,
-      appVersion: options.appVersion ?? (this.appVersion || '0.2.4'),
+      appVersion: options.appVersion ?? (this.appVersion || '0.3.0'),
     });
   }
 

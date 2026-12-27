@@ -48,7 +48,7 @@ import {
 } from '../windows/paths.js';
 
 export const LOCAL_MCP_SERVER_NAME = 'antigravity-box-readonly';
-export const LOCAL_MCP_SERVER_VERSION = '0.2.4';
+export const LOCAL_MCP_SERVER_VERSION = '0.3.0';
 export const LOCAL_MCP_PROTOCOL_VERSION = '2025-03-26';
 export const SUPPORTED_MCP_PROTOCOL_VERSIONS: ReadonlySet<string> = new Set([
   '2025-06-18',

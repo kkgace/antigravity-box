@@ -896,7 +896,7 @@ export async function createBackupArchive(options: BackupCreateOptions): Promise
     const manifest: BackupManifest = {
       schema: 1,
       format: BACKUP_FORMAT_ID,
-      appVersion: options.appVersion ?? '0.2.4',
+      appVersion: options.appVersion ?? '0.3.0',
       createdAt: new Date().toISOString(),
       platform: process.platform,
       scopes,
