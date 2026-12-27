@@ -59,6 +59,7 @@ type CliSnapshot = {
   afterEmail?: string;
   afterRefreshDigest?: string;
 };
+type JournalRecoveryReason = 'host_credential_refresh' | 'external_change' | 'commit_ambiguous';
 type Journal = {
   version: 1;
   status: string;
@@ -72,6 +73,8 @@ type Journal = {
   keychainBefore: string | null;
   keychainAfter: string;
   keychainAfterDigest?: string;
+  recoveryReason?: JournalRecoveryReason;
+  recoveryGuidance?: string;
   at: string;
 };
 type RollbackRecord = {
@@ -109,6 +112,7 @@ function loadDatabaseSync(): new (location: string) => DatabaseSyncType {
 
 interface DatabaseTransactionBackend {
   sql?(sql: string): Promise<string>;
+  readRows?(): Promise<Rows>;
   begin(): Promise<void>;
   rows(): Promise<Rows>;
   replace(rows: Rows): Promise<void>;
@@ -159,6 +163,10 @@ class PosixSqliteCliTransaction implements DatabaseTransactionBackend {
     finally { clearTimeout(timer); }
   }
   async begin() { await this.sql('.timeout 3000\n.mode json\nBEGIN IMMEDIATE;'); }
+  async readRows(): Promise<Rows> {
+    const raw = await this.sql(`.timeout 3000\n.mode json\nSELECT key,value FROM ItemTable WHERE key IN (${KEYS.map(quote).join(',')});`);
+    return Object.fromEntries((JSON.parse(raw || '[]') as { key: string; value: string }[]).map(r => [r.key, r.value]));
+  }
   async rows(): Promise<Rows> {
     const raw = await this.sql(`SELECT key,value FROM ItemTable WHERE key IN (${KEYS.map(quote).join(',')});`);
     return Object.fromEntries((JSON.parse(raw || '[]') as { key: string; value: string }[]).map(r => [r.key, r.value]));
@@ -232,6 +240,10 @@ class WindowsNodeSqliteTransaction implements DatabaseTransactionBackend {
     }
   }
 
+  async readRows(): Promise<Rows> {
+    return await this.rows();
+  }
+
   async rows(): Promise<Rows> {
     const db = this.requireDb();
     try {
@@ -302,6 +314,18 @@ export class DatabaseTransaction {
     await this.backend.begin();
   }
 
+  async readRows(): Promise<Rows> {
+    if (this.backend.readRows) {
+      return await this.backend.readRows();
+    }
+    await this.backend.begin();
+    try {
+      return await this.backend.rows();
+    } finally {
+      await this.backend.finish(false).catch(() => {});
+    }
+  }
+
   async rows(): Promise<Rows> {
     return await this.backend.rows();
   }
@@ -320,9 +344,63 @@ export class DatabaseTransaction {
 }
 
 
-function nextRows(before: Rows, acc: Account): Rows {
+export const PERSONAL_EMAIL_DOMAINS: ReadonlySet<string> = new Set([
+  'gmail.com',
+  'googlemail.com',
+  'outlook.com',
+  'hotmail.com',
+  'live.com',
+  'msn.com',
+  'icloud.com',
+  'me.com',
+  'mac.com',
+  'proton.me',
+  'protonmail.com',
+  'pm.me',
+  'yahoo.com',
+  'ymail.com',
+  'aol.com',
+  'qq.com',
+  'foxmail.com',
+  '163.com',
+  '126.com',
+  'yeah.net',
+  'sina.com',
+  'sina.cn',
+  'sohu.com',
+  'aliyun.com',
+  'fastmail.com',
+  'zoho.com',
+  'gmx.com',
+  'gmx.net',
+  'mail.com',
+  'naver.com',
+  'daum.net',
+]);
+
+export function isPersonalEmailDomain(email: string): boolean {
+  const trimmed = typeof email === 'string' ? email.trim().toLowerCase() : '';
+  const at = trimmed.lastIndexOf('@');
+  if (at <= 0 || at >= trimmed.length - 1) return false;
+  return PERSONAL_EMAIL_DOMAINS.has(trimmed.slice(at + 1));
+}
+
+/**
+ * 账号个人/组织分类：优先以元数据 `token.is_gcp_tos` 显式布尔值为准；
+ * 仅在缺失该元数据时回退至常见个人邮箱域名白名单判定。
+ */
+export function classifyAccountKind(
+  acc: Pick<Account, 'email'> & { token?: Partial<Account['token']> | null },
+): 'personal' | 'organization' {
+  if (typeof acc.token?.is_gcp_tos === 'boolean') {
+    return acc.token.is_gcp_tos ? 'organization' : 'personal';
+  }
+  return isPersonalEmailDomain(acc.email) ? 'personal' : 'organization';
+}
+
+export function nextRows(before: Rows, acc: Account): Rows {
   const token = acc.token;
-  const personal = /@(gmail|outlook|hotmail|qq|163)\.com$/i.test(acc.email);
+  const isGcpTos = classifyAccountKind(acc) === 'organization';
   const accessToken = token.access_token && token.access_token !== 'pending_refresh' ? token.access_token : '';
   const expirySec = Number.isFinite(token.expiry_timestamp) && token.expiry_timestamp > 0 ? Math.floor(token.expiry_timestamp) : 0;
   const payload = encodeOauthTokenTopicPayload({
@@ -330,7 +408,7 @@ function nextRows(before: Rows, acc: Account): Rows {
     refreshToken: token.refresh_token,
     expirySec,
     idToken: token.id_token,
-    isGcpTos: !personal && Boolean(token.is_gcp_tos),
+    isGcpTos,
   });
   const after: Rows = { ...before,
     [TOKEN]: replaceTopicRow(before[TOKEN], ANTIGRAVITY_TOPIC_SENTINELS.OAUTH_TOKEN_INFO, payload),
@@ -574,6 +652,7 @@ export class AccountSwitchService {
   private journalPath: string;
   private target: ApplicationTarget;
   private protector: CredentialProtector | null;
+  private operationInFlight = false;
   constructor(private manager: AccountsManager, private options: {
     stateDir: string; profile: string; keychain?: KeychainAdapter; channel?: ApplicationChannel; target?: ApplicationTarget;
     homeDir?: string; geminiDir?: string;
@@ -616,6 +695,8 @@ export class AccountSwitchService {
         ...(journal.keychainAfterDigest !== undefined ? { keychainAfterDigest: journal.keychainAfterDigest } : {}),
         ...(journal.cliSyncedPaths ? { cliSyncedPaths: journal.cliSyncedPaths } : {}),
         ...(journal.cliWarnings ? { cliWarnings: journal.cliWarnings } : {}),
+        ...(journal.recoveryReason ? { recoveryReason: journal.recoveryReason } : {}),
+        ...(journal.recoveryGuidance ? { recoveryGuidance: journal.recoveryGuidance } : {}),
         containsCredentials,
         protectedPayload,
       });
@@ -647,6 +728,8 @@ export class AccountSwitchService {
         keychainBefore: decrypted.keychainBefore ?? null,
         keychainAfter: decrypted.keychainAfter ?? '',
         ...(parsed.keychainAfterDigest !== undefined ? { keychainAfterDigest: parsed.keychainAfterDigest } : {}),
+        ...(typeof parsed.recoveryReason === 'string' ? { recoveryReason: parsed.recoveryReason as JournalRecoveryReason } : {}),
+        ...(typeof parsed.recoveryGuidance === 'string' ? { recoveryGuidance: parsed.recoveryGuidance } : {}),
         at: String(parsed.at ?? ''),
       };
       return { raw, journal };
@@ -755,6 +838,23 @@ export class AccountSwitchService {
 
   private get rollbackPath() { return this.journalPath + '.rollback.json'; }
   private database(path: string) { return this.options.databaseFactory?.(path) ?? new DatabaseTransaction(path); }
+
+  private async snapshotDbRows(dbPath: string): Promise<Rows> {
+    const reader = this.database(dbPath);
+    try {
+      if (typeof reader.readRows === 'function') {
+        return await reader.readRows();
+      }
+      await reader.begin();
+      try {
+        return await reader.rows();
+      } finally {
+        await reader.finish(false).catch(() => {});
+      }
+    } finally {
+      await reader.close().catch(() => {});
+    }
+  }
 
   private async snapshotExistingCliCredentials(payloadJson: string | null, acc: Account): Promise<CliSnapshot[]> {
     const snapshots: CliSnapshot[] = [];
@@ -875,7 +975,9 @@ export class AccountSwitchService {
       afterDigest: undefined, files: sanitizeJournalFiles(journal.files),
       ...(journal.cliSnapshots ? { cliSnapshots: sanitizeJournalCliSnapshots(journal.cliSnapshots) } : {}),
       keychainBefore: null,
-      keychainAfter: '', keychainAfterDigest: undefined, status: 'rolled-back' };
+      keychainAfter: '', keychainAfterDigest: undefined,
+      recoveryReason: undefined, recoveryGuidance: undefined,
+      status: 'rolled-back' };
   }
 
   /** Reconcile an interrupted undo using the committed database as the decision point.
@@ -1056,13 +1158,21 @@ export class AccountSwitchService {
     }
   }
   private async locked<T>(operation: () => Promise<T>): Promise<T> {
-    await mkdir(this.options.stateDir, { recursive: true, mode: 0o700 });
-    const path = join(this.options.stateDir, 'account-switch.lock');
-    return withProcessLease(
-      path,
-      () => this.manager.runExclusive(operation),
-      { timeoutMs: 0, busyMessage: bt('switch.err.busy') }
-    );
+    if (this.operationInFlight) {
+      throw new Error(bt('switch.err.busy'));
+    }
+    this.operationInFlight = true;
+    try {
+      await mkdir(this.options.stateDir, { recursive: true, mode: 0o700 });
+      const path = join(this.options.stateDir, 'account-switch.lock');
+      return await withProcessLease(
+        path,
+        () => this.manager.runExclusive(operation),
+        { timeoutMs: 0, busyMessage: bt('switch.err.busy') }
+      );
+    } finally {
+      this.operationInFlight = false;
+    }
   }
   private async restoreFiles(files: SavedFile[], keychainBefore: string | null, keychainAfter: string, keychainAfterDigest?: string) {
     const resolvedTargets: Array<{ path: string; current: string; target: string }> = [];
@@ -1118,7 +1228,7 @@ export class AccountSwitchService {
       }
       const db = join(this.options.profile, 'User', 'globalStorage', 'state.vscdb');
       const hasDb = await this.optionalRegular(db);
-      const transaction = hasDb ? this.database(db) : undefined;
+      let transaction: DatabaseTransaction | undefined;
       let journal: Journal | undefined, committed = false, commitAttempted = false, transactionClosed = false;
       const finalizeCommittedSwitch = async (activeJournal: Journal, activeAfter: Rows, activeFilesWithDigest: SavedFile[], activeCliPayload: ReturnType<typeof buildGoOauthPayload>) => {
         this.manager.invalidateRuntimeCaches?.();
@@ -1128,6 +1238,8 @@ export class AccountSwitchService {
         await this.writeJournalFile({
           ...activeJournal,
           status: 'complete',
+          recoveryReason: undefined,
+          recoveryGuidance: undefined,
           after: sanitizeJournalRows(activeAfter),
           keychainAfter: '[REDACTED]',
           files: activeFilesWithDigest.map(f => ({
@@ -1146,16 +1258,29 @@ export class AccountSwitchService {
           ...(cliSync.warnings.length ? { cliWarnings: cliSync.warnings } : {}),
         };
       };
+      const markJournalRecoveryRequired = async (
+        activeJournal: Journal,
+        reason: JournalRecoveryReason,
+        guidance: string,
+      ) => {
+        await this.writeJournalFile({
+          ...activeJournal,
+          status: 'recovery-required',
+          recoveryReason: reason,
+          recoveryGuidance: guidance,
+        }).catch(() => {});
+      };
       let switchAfter: Rows = {};
       let switchFilesWithDigest: SavedFile[] = [];
       let switchCliPayload: ReturnType<typeof buildGoOauthPayload> | undefined;
       try {
+        // M-03: 准备阶段不持有 SQLite BEGIN IMMEDIATE 写锁，避免在读钥匙串/写加密日志/探测进程期间长时间占锁
         let before: Rows = {}, after: Rows = {};
-        if (transaction) {
-          await transaction.begin();
-          before = await transaction.rows();
+        if (hasDb) {
+          before = await this.snapshotDbRows(db);
           after = nextRows(before, acc);
         }
+        const beforeDigest = rowsDigest(before);
         switchAfter = after;
         const index = await this.manager.loadIndex();
         const stamp = Math.floor(Date.now() / 1000);
@@ -1181,14 +1306,21 @@ export class AccountSwitchService {
         await this.writeJournalFile(preparedJournal);
         journal = preparedJournal;
         await this.guardStopped();
-        if (transaction) await transaction.replace(after);
         await this.keychain.writePassword('gemini', 'antigravity', keychainAfter);
         for (const file of files) {
           if (await readFile(file.path, 'utf8') !== file.before) throw new Error(bt('switch.err.record_changed_retry'));
           await atomicText(file.path, file.after);
         }
         await this.guardStopped();
-        if (transaction) {
+        // M-03: 仅在最后的纯 SQLite 校验+替换+提交窗口持有 BEGIN IMMEDIATE 写锁（毫秒级），锁内零外部进程调用
+        if (hasDb) {
+          transaction = this.database(db);
+          await transaction.begin();
+          const currentRows = await transaction.rows();
+          if (rowsDigest(currentRows) !== beforeDigest) {
+            throw new Error(bt('switch.err.db_external_modified'));
+          }
+          await transaction.replace(after);
           commitAttempted = true;
           await transaction.finish(true);
         }
@@ -1231,15 +1363,32 @@ export class AccountSwitchService {
               }
             }
             if (outcome === 'ambiguous') {
-              // Preserve pending journal and recovery material without rolling back files/keychain blindly.
-              throw new Error(bt('switch.err.restore_blocked'));
+              const guidance = '检测到数据库提交结果不明确，已转为 recovery-required 状态。请完全退出 Antigravity 后核对当前登录账号，再清除恢复记录或重新切换。';
+              await markJournalRecoveryRequired(journal, 'commit_ambiguous', guidance);
+              throw new Error(`${bt('switch.err.restore_blocked')}（${guidance}）`);
             }
           } else {
             await transaction?.finish(false).catch(() => {});
           }
           if (journal) {
-            try { await this.restoreFiles(journal.files, journal.keychainBefore, journal.keychainAfter, journal.keychainAfterDigest); await this.writeJournalFile(this.completedRollback(journal)); }
-            catch { throw new Error(bt('switch.err.restore_blocked')); }
+            try {
+              await this.restoreFiles(journal.files, journal.keychainBefore, journal.keychainAfter, journal.keychainAfterDigest);
+              await this.writeJournalFile(this.completedRollback(journal));
+            } catch (restoreErr) {
+              const restoreMsg = restoreErr instanceof Error ? restoreErr.message : String(restoreErr ?? '');
+              const hostRunning = await this.guardStopped().then(() => false, () => true);
+              const keychainRefreshed =
+                restoreMsg === bt('switch.err.keychain_updated') ||
+                /凭据|钥匙串|keychain|credential/i.test(restoreMsg);
+              const reason: JournalRecoveryReason =
+                keychainRefreshed || hostRunning ? 'host_credential_refresh' : 'external_change';
+              const guidance =
+                reason === 'host_credential_refresh'
+                  ? '检测到 Antigravity 在切号回滚期间重启并刷新了本地凭据，已中止自动回滚以防覆盖新凭据。请完全退出 Antigravity，在账号列表确认当前生效账号后执行清除恢复记录并重新切换。'
+                  : '切号回滚阶段检测到本地状态被外部修改，已中止自动回滚并标记为 recovery-required。请完全退出 Antigravity 并核对当前账号后清除恢复记录再重试。';
+              await markJournalRecoveryRequired(journal, reason, guidance);
+              throw new Error(`${bt('switch.err.restore_blocked')}（${guidance}）`);
+            }
           }
           throw new Error(error instanceof Error ? error.message : bt('switch.err.switch_failed_restored'));
         }
@@ -1253,8 +1402,21 @@ export class AccountSwitchService {
       const at=Date.parse(journal.at), expiresAt=Number.isFinite(at)?new Date(at+7*86400000).toISOString():null;
       const interruptedUndo = await this.optionalRegular(this.rollbackPath);
       const pending=interruptedUndo||!['complete','rolled-back','cleared'].includes(journal.status);
+      const recoveryRequired = !interruptedUndo && journal.status === 'recovery-required';
       const hasCliCreds = Boolean(journal.cliSnapshots?.some(s => s.existedBefore && s.before !== null && s.before !== '[REDACTED_CLI]'));
-      return {available:journal.status!=='cleared'||interruptedUndo,status:interruptedUndo?'rollback-pending':journal.status,createdAt:journal.at,expiresAt,pending,expired:!pending&&(!expiresAt||Date.parse(expiresAt)<Date.now()),digest:sha256(raw),containsCredentials:interruptedUndo||!!Object.keys(journal.before??{}).length||!!journal.keychainBefore||hasCliCreds};
+      return {
+        available:journal.status!=='cleared'||interruptedUndo,
+        status:interruptedUndo?'rollback-pending':journal.status,
+        createdAt:journal.at,
+        expiresAt,
+        pending,
+        recoveryRequired,
+        ...(journal.recoveryReason ? { recoveryReason: journal.recoveryReason } : {}),
+        ...(journal.recoveryGuidance ? { recoveryGuidance: journal.recoveryGuidance } : {}),
+        expired:!pending&&(!expiresAt||Date.parse(expiresAt)<Date.now()),
+        digest:sha256(raw),
+        containsCredentials:interruptedUndo||!!Object.keys(journal.before??{}).length||!!journal.keychainBefore||hasCliCreds,
+      };
     } catch(error) {if((error as NodeJS.ErrnoException).code==='ENOENT')return{available:false}; throw new Error(bt('switch.err.recovery_unreadable'));}
   }
   async clearRecovery(expectedDigest: string) {
@@ -1262,7 +1424,7 @@ export class AccountSwitchService {
       if (await this.optionalRegular(this.rollbackPath)) throw new Error(bt('switch.err.rollback_unfinished_clear'));
       const { raw, journal } = await this.readJournalWithRaw();
       if(sha256(raw)!==expectedDigest)throw new Error(bt('switch.err.recovery_changed_repreview'));
-      if(!['complete','rolled-back'].includes(journal.status))throw new Error(bt('switch.err.incomplete_clear_forbidden'));
+      if(!['complete','rolled-back','recovery-required'].includes(journal.status))throw new Error(bt('switch.err.incomplete_clear_forbidden'));
       await this.writeJournalFile({version:1,status:'cleared',at:journal.at,clearedAt:new Date().toISOString(),before:{},after:{},files:[],cliSnapshots:[],keychainBefore:null,keychainAfter:''});
       return {message:bt('switch.msg.recovery_cleared')};
     });
@@ -1335,13 +1497,13 @@ export class AccountSwitchService {
       }
       const db = join(this.options.profile, 'User', 'globalStorage', 'state.vscdb');
       const hasDb = await this.optionalRegular(db);
-      const transaction = hasDb ? this.database(db) : undefined;
+      let transaction: DatabaseTransaction | undefined;
       let record: RollbackRecord | undefined;
       try {
+        // M-03: 回滚预检与钥匙串/文件恢复阶段不持有 SQLite BEGIN IMMEDIATE 写锁
         let rows: Rows = {};
-        if (transaction) {
-          await transaction.begin();
-          rows = await transaction.rows();
+        if (hasDb) {
+          rows = await this.snapshotDbRows(db);
           const currentCanonical = JSON.stringify(Object.entries(rows).sort());
           const beforeCanonical = JSON.stringify(Object.entries(journal.before).sort());
           const matchesBefore = currentCanonical === beforeCanonical;
@@ -1352,6 +1514,7 @@ export class AccountSwitchService {
         } else {
           if (Object.keys(journal.before || {}).length > 0) throw new Error(bt('switch.err.db_changed_abort_rollback'));
         }
+        const expectedRollbackRowsDigest = rowsDigest(rows);
         const snapshots: SavedFile[] = [];
         for (const file of journal.files) {
           await this.regular(file.path);
@@ -1365,9 +1528,17 @@ export class AccountSwitchService {
         await this.writeRollbackFile(record);
         await this.writeJournalFile({ ...journal, status: 'rolling-back' });
         await this.restoreFiles(journal.files, journal.keychainBefore, journal.keychainAfter, journal.keychainAfterDigest);
-        if (transaction) await transaction.replace(journal.before);
         await this.guardStopped();
-        if (transaction) await transaction.finish(true);
+        if (hasDb) {
+          transaction = this.database(db);
+          await transaction.begin();
+          const currentDbRows = await transaction.rows();
+          if (rowsDigest(currentDbRows) !== expectedRollbackRowsDigest) {
+            throw new Error(bt('switch.err.db_changed_abort_rollback'));
+          }
+          await transaction.replace(journal.before);
+          await transaction.finish(true);
+        }
         this.manager.invalidateRuntimeCaches?.();
         record.phase = 'committed'; await this.writeRollbackFile(record);
         // P1-03: 先恢复同源 agy CLI 凭据快照，再落盘 rolled-back 并清理回滚日志。

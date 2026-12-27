@@ -54,20 +54,45 @@ export function extractCandidatesFromParsedJson(parsed: unknown): { items: any[]
   return { items: [], isIndexOnly: false };
 }
 
-type SafeReadErrorCode = 'unsafe_file' | 'file_too_large' | 'unreadable';
+export type SafeReadErrorCode = 'unsafe_file' | 'file_too_large' | 'unreadable';
 
-class SafeLocalFileReadError extends Error {
+const WIN32_UNSAFE_FILE_ERROR_CODES = new Set([
+  'UNSAFE_FILE',
+  'REPARSE_POINT',
+  'NOT_REGULAR_FILE',
+  'OWNER_MISMATCH',
+  'OWNER_CHECK_FAILED',
+]);
+
+export function mapWin32SafeReadErrorCode(code: string): SafeReadErrorCode {
+  if (code === 'FILE_TOO_LARGE') return 'file_too_large';
+  if (WIN32_UNSAFE_FILE_ERROR_CODES.has(code)) return 'unsafe_file';
+  return 'unreadable';
+}
+
+export class SafeLocalFileReadError extends Error {
   constructor(public readonly reasonCode: SafeReadErrorCode) {
     super(reasonCode);
   }
 }
 
 export type WindowsFileOwnerChecker = (filePath: string) => Promise<boolean>;
+export type WindowsSafeFileReader = (filePath: string, maxBytes: number) => Promise<Buffer>;
 let windowsFileOwnerCheckerHook: WindowsFileOwnerChecker | null = null;
+let windowsSafeFileReaderHook: WindowsSafeFileReader | null = null;
 
 /** 仅用于测试或平台注入覆盖 Windows 文件属主校验器。 */
 export function setWindowsFileOwnerCheckerForTest(checker: WindowsFileOwnerChecker | null): void {
   windowsFileOwnerCheckerHook = checker;
+}
+
+/** 仅用于测试注入覆盖 Windows 单句柄安全文件读取器。 */
+export function setWindowsSafeFileReaderForTest(reader: WindowsSafeFileReader | null): void {
+  windowsSafeFileReaderHook = reader;
+}
+
+function usesWin32AtomicSafeRead(): boolean {
+  return Boolean(windowsSafeFileReaderHook) || (isWindows() && !windowsFileOwnerCheckerHook);
 }
 
 async function verifyWindowsEntryOwned(entryPath: string): Promise<boolean> {
@@ -95,17 +120,17 @@ export async function readSafeLocalFile(
   maxBytes: number,
   expectedIdentity?: { dev: number; ino: number }
 ): Promise<Buffer> {
-  // P1-02: Windows production path reads on a single Win32 handle inside win-helper
+  // P1-02 / M-04: Windows production path reads on a single Win32 handle inside win-helper
   // (verifies ancestor reparse points, leaf non-reparse/regular file, Owner SID, and bounded bytes atomically).
-  if (isWindows() && !windowsFileOwnerCheckerHook) {
+  if (usesWin32AtomicSafeRead()) {
     try {
       const { readSafeFile, Win32HelperError } = await import('./platform/win32-helper.js');
+      const reader = windowsSafeFileReaderHook ?? readSafeFile;
       try {
-        return await readSafeFile(filePath, maxBytes);
+        return await reader(filePath, maxBytes);
       } catch (err) {
         if (err instanceof Win32HelperError) {
-          if (err.code === 'FILE_TOO_LARGE') throw new SafeLocalFileReadError('file_too_large');
-          if (err.code === 'UNSAFE_FILE') throw new SafeLocalFileReadError('unsafe_file');
+          throw new SafeLocalFileReadError(mapWin32SafeReadErrorCode(err.code));
         }
         throw new SafeLocalFileReadError('unreadable');
       }
@@ -206,17 +231,23 @@ export async function importAccountsFromJsonWithHost(
   const candidateFiles: Array<{ path: string; dev: number; ino: number }> = [];
   const seenFiles = new Set<string>();
 
+  const deferFileOwnerCheckToSafeRead = usesWin32AtomicSafeRead();
+
   for (const inputPath of inputPaths) {
     const st = await lstat(inputPath).catch(() => null);
     if (!st) {
       skipped.push({ source: inputPath, reason: bt('accounts.import.err.not_found') });
       continue;
     }
-    if (st.isSymbolicLink() || !isOwnedByCurrentUser(st) || !(await verifyWindowsEntryOwned(inputPath))) {
+    if (st.isSymbolicLink() || !isOwnedByCurrentUser(st)) {
       skipped.push({ source: inputPath, reason: bt('accounts.import.err.unsafe_file') });
       continue;
     }
     if (st.isDirectory()) {
+      if (!(await verifyWindowsEntryOwned(inputPath))) {
+        skipped.push({ source: inputPath, reason: bt('accounts.import.err.unsafe_file') });
+        continue;
+      }
       const entries = await readdir(inputPath, { withFileTypes: true }).catch(() => null);
       if (!entries) {
         skipped.push({ source: inputPath, reason: bt('accounts.import.err.unreadable') });
@@ -229,7 +260,13 @@ export async function importAccountsFromJsonWithHost(
         const childPath = join(inputPath, entry.name);
         if (seenFiles.has(childPath)) continue;
         const childSt = await lstat(childPath).catch(() => null);
-        if (!childSt || !childSt.isFile() || childSt.isSymbolicLink() || !isOwnedByCurrentUser(childSt) || !(await verifyWindowsEntryOwned(childPath))) {
+        if (
+          !childSt ||
+          !childSt.isFile() ||
+          childSt.isSymbolicLink() ||
+          !isOwnedByCurrentUser(childSt) ||
+          (!deferFileOwnerCheckToSafeRead && !(await verifyWindowsEntryOwned(childPath)))
+        ) {
           skipped.push({ source: childPath, reason: bt('accounts.import.err.unsafe_file') });
           continue;
         }
@@ -241,6 +278,10 @@ export async function importAccountsFromJsonWithHost(
         candidateFiles.push({ path: childPath, dev: childSt.dev, ino: childSt.ino });
       }
     } else if (st.isFile()) {
+      if (!deferFileOwnerCheckToSafeRead && !(await verifyWindowsEntryOwned(inputPath))) {
+        skipped.push({ source: inputPath, reason: bt('accounts.import.err.unsafe_file') });
+        continue;
+      }
       if (st.size > MAX_FILE_BYTES) {
         skipped.push({ source: inputPath, reason: bt('accounts.import.err.file_too_large') });
         continue;

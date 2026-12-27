@@ -261,8 +261,10 @@ export function resolvePricingTableFromRaw(
 export async function loadPricingSyncState(
   remotePricingCachePath: string,
   pricingSyncStatePath: string,
-  state: PricingSyncMutableState
+  state: PricingSyncMutableState,
+  options?: { allowLoopback?: boolean }
 ): Promise<void> {
+  const allowLoopback = options?.allowLoopback === true;
   if (!state.lastRemoteSyncAt) {
     const data = await readOptionalJson<{
       syncedAt?: string;
@@ -277,7 +279,7 @@ export async function loadPricingSyncState(
     );
     if (data?.syncedAt) {
       const sourceUrl = typeof data.sourceUrl === 'string' ? data.sourceUrl.trim() : '';
-      const trustedCacheSource = !sourceUrl || isOfficialPricingFeedUrl(sourceUrl) || isLoopbackPricingUrl(sourceUrl);
+      const trustedCacheSource = !sourceUrl || isOfficialPricingFeedUrl(sourceUrl) || (allowLoopback && isLoopbackPricingUrl(sourceUrl));
       state.lastRemoteSyncAt = Date.parse(data.syncedAt) || 0;
       state.lastSyncSuccess = true;
       state.lastSyncedSourceUrl = trustedCacheSource ? sourceUrl : '';
@@ -301,7 +303,7 @@ export async function loadPricingSyncState(
   );
   if (checkData && typeof checkData === 'object') {
     const checkSourceUrl = typeof checkData.lastSyncedSourceUrl === 'string' ? checkData.lastSyncedSourceUrl.trim() : '';
-    const trustedCheckSource = !checkSourceUrl || isOfficialPricingFeedUrl(checkSourceUrl) || isLoopbackPricingUrl(checkSourceUrl);
+    const trustedCheckSource = !checkSourceUrl || isOfficialPricingFeedUrl(checkSourceUrl) || (allowLoopback && isLoopbackPricingUrl(checkSourceUrl));
     if (typeof checkData.lastCheckAt === 'number' && Number.isFinite(checkData.lastCheckAt)) {
       state.lastCheckAt = checkData.lastCheckAt;
     }
@@ -382,7 +384,7 @@ export function assertAllowedPricingFeedUrl(
   }
   if (parsed.username || parsed.password) throw new Error(bt('pricing.err.url_credentials_forbidden'));
   if (isOfficialPricingFeedUrl(parsed.href)) return parsed.href;
-  const allowLoopback = options?.allowLoopback !== false;
+  const allowLoopback = options?.allowLoopback === true;
   if (allowLoopback && (parsed.protocol === 'http:' || parsed.protocol === 'https:') && isLoopbackHost(parsed.hostname)) {
     return parsed.href;
   }
@@ -410,7 +412,7 @@ async function fetchBoundedPricingFeed(
   signal: AbortSignal,
   options?: { etag?: string | null; force?: boolean; restrictToOfficialRedirect?: boolean; allowLoopback?: boolean }
 ): Promise<FetchedFeedResult> {
-  const allowLoopback = options?.allowLoopback !== false;
+  const allowLoopback = options?.allowLoopback === true;
   let currentUrl = assertAllowedPricingFeedUrl(initialUrl, { allowLoopback });
   const initialIsHttps = new URL(currentUrl).protocol === 'https:';
   const restrictOfficial = options?.restrictToOfficialRedirect ?? (!allowLoopback || isOfficialPricingFeedUrl(currentUrl));
@@ -580,7 +582,7 @@ export async function executeRemotePricingSync(options: {
   allowLoopback?: boolean;
 }): Promise<{ synced: boolean; unchanged?: boolean; error?: string; count?: number; sourceUrl?: string; version?: string; updatedAt?: string }> {
   const { candidateUrls, remotePricingCachePath, pricingSyncStatePath, state, now, force } = options;
-  const allowLoopback = options.allowLoopback ?? true;
+  const allowLoopback = options.allowLoopback === true;
   const cacheValid = await isRemotePricingCacheValid(remotePricingCachePath);
   let lastError: any = null;
   let deferredCdnUnchanged:

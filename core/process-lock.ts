@@ -7,12 +7,109 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { bt } from './i18n.js';
-import { atomicRenameWithRetry, isOwnedByCurrentUser, isWindows, normalizePathForCompare, unlinkWithRetry } from './platform/index.js';
+import {
+  atomicRenameWithRetry,
+  isOwnedByCurrentUser,
+  isWindows,
+  normalizePathForCompare,
+  pathsEqual,
+  queryProcessIdentity,
+  unlinkWithRetry,
+  type Win32ProcessIdentity,
+} from './platform/index.js';
 
 const context = new AsyncLocalStorage<Map<string, string>>();
 const active = new Map<string, string>();
 const WINDOWS_LOCK_RETRY_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
 export type ProcessLease = { release(): Promise<void>; releaseSync(): void };
+
+export type ProcessLockPayload = {
+  pid: number;
+  nonce: string;
+  execPath?: string;
+  processStartTime?: number | null;
+};
+
+export type ProcessIdentityQueryFn = (pid: number) => Promise<Win32ProcessIdentity>;
+
+let processIdentityQueryHook: ProcessIdentityQueryFn | null = null;
+let cachedSelfIdentityPromise: Promise<{ execPath: string; processStartTime: number | null }> | null = null;
+
+/** 仅用于测试注入覆盖 Windows 进程身份查询器。 */
+export function setProcessIdentityQueryForTest(queryFn: ProcessIdentityQueryFn | null): void {
+  processIdentityQueryHook = queryFn;
+  cachedSelfIdentityPromise = null;
+}
+
+function getProcessIdentityQueryFn(): ProcessIdentityQueryFn | null {
+  if (processIdentityQueryHook) return processIdentityQueryHook;
+  if (isWindows()) return (pid: number) => queryProcessIdentity(pid);
+  return null;
+}
+
+async function resolveSelfLockIdentity(): Promise<{ execPath: string; processStartTime: number | null }> {
+  if (!cachedSelfIdentityPromise) {
+    cachedSelfIdentityPromise = (async () => {
+      const queryFn = getProcessIdentityQueryFn();
+      if (!queryFn) {
+        return { execPath: process.execPath, processStartTime: null };
+      }
+      try {
+        const identity = await queryFn(process.pid);
+        return {
+          execPath: identity.exePath?.trim() || process.execPath,
+          processStartTime:
+            typeof identity.creationTime === 'number' && Number.isFinite(identity.creationTime)
+              ? identity.creationTime
+              : null,
+        };
+      } catch {
+        return { execPath: process.execPath, processStartTime: null };
+      }
+    })();
+  }
+  return cachedSelfIdentityPromise;
+}
+
+async function buildLockPayloadJson(nonce: string): Promise<string> {
+  const selfIdentity = await resolveSelfLockIdentity();
+  const payload: ProcessLockPayload = {
+    pid: process.pid,
+    nonce,
+    execPath: selfIdentity.execPath,
+    processStartTime: selfIdentity.processStartTime,
+  };
+  return JSON.stringify(payload);
+}
+
+/** 校验持锁 PID 当前对应的运行进程是否与锁记录中的身份一致（防 Windows PID 复用死锁）。 */
+export function isLockOwnerMismatch(
+  lockMeta: { execPath?: string; processStartTime?: number | null },
+  identity: Win32ProcessIdentity,
+): boolean {
+  if (!identity.alive || !identity.sameUser) return true;
+  if (
+    typeof lockMeta.processStartTime === 'number' &&
+    Number.isFinite(lockMeta.processStartTime) &&
+    typeof identity.creationTime === 'number' &&
+    Number.isFinite(identity.creationTime) &&
+    identity.creationTime !== lockMeta.processStartTime
+  ) {
+    return true;
+  }
+  if (
+    typeof lockMeta.execPath === 'string' &&
+    lockMeta.execPath.trim() &&
+    typeof identity.exePath === 'string' &&
+    identity.exePath.trim() &&
+    !pathsEqual(identity.exePath, lockMeta.execPath, 'win32')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+const IDENTITY_RECHECK_INTERVAL_MS = 500;
 
 const statLockFile = (lockPath: string) => (isWindows() ? lstat(lockPath, { bigint: true }) : lstat(lockPath));
 
@@ -74,13 +171,15 @@ async function acquireProcessLeaseInternal(
   let enoentSpins = 0;
   let postReclaimCreateRetryUsed = false;
   let reclaimedLockRetryUsed = false;
+  let lastVerifiedLiveHolder: { text: string; at: number } | null = null;
+  const payloadJson = await buildLockPayloadJson(nonce);
   while (true) {
     try {
       if (isWindows()) {
         const file = await open(path, 'wx', 0o600);
         let committed = false;
         try {
-          await file.writeFile(JSON.stringify({ pid: process.pid, nonce }));
+          await file.writeFile(payloadJson);
           await file.sync();
           committed = true;
         } finally {
@@ -89,7 +188,7 @@ async function acquireProcessLeaseInternal(
         }
       } else {
         const temporary=path+'.'+nonce+'.tmp',file=await open(temporary,'wx',0o600);
-        try {await file.writeFile(JSON.stringify({pid:process.pid,nonce}));await file.sync();await file.close();await link(temporary,path);}
+        try {await file.writeFile(payloadJson);await file.sync();await file.close();await link(temporary,path);}
         finally {await file.close().catch(()=>{});await unlink(temporary).catch(()=>{});}
       }
       const owns = (text: string) => { try { return JSON.parse(text).nonce === nonce; } catch { return false; } };
@@ -150,7 +249,18 @@ async function acquireProcessLeaseInternal(
       if (!info.isFile() || info.isSymbolicLink() || !isOwnedByCurrentUser({ uid: Number(info.uid) })) throw new Error(bt('lock.identity_mismatch'));
       const text = await readFile(path, 'utf8').catch(() => '');
       let pid = 0;
-      try { pid = JSON.parse(text).pid; } catch {
+      let lockExecPath = '';
+      let lockStartTime: number | null = null;
+      try {
+        const parsed = JSON.parse(text) as Partial<ProcessLockPayload>;
+        if (typeof parsed?.pid === 'number') pid = parsed.pid;
+        if (typeof parsed?.execPath === 'string' && parsed.execPath.trim()) {
+          lockExecPath = parsed.execPath.trim();
+        }
+        if (typeof parsed?.processStartTime === 'number' && Number.isFinite(parsed.processStartTime)) {
+          lockStartTime = parsed.processStartTime;
+        }
+      } catch {
         const legacyPid = Number(text.trim());
         if (Number.isSafeInteger(legacyPid) && legacyPid > 0) pid = legacyPid;
       }
@@ -196,13 +306,35 @@ async function acquireProcessLeaseInternal(
           const killCode = (failure as NodeJS.ErrnoException).code;
           dead = killCode === 'ESRCH';
         }
+        if (!dead) {
+          const queryFn = getProcessIdentityQueryFn();
+          const hasRecordedIdentity = lockStartTime !== null || lockExecPath.length > 0;
+          const nowMs = Date.now();
+          const recentlyVerifiedSameHolder =
+            lastVerifiedLiveHolder !== null &&
+            lastVerifiedLiveHolder.text === text &&
+            nowMs - lastVerifiedLiveHolder.at < IDENTITY_RECHECK_INTERVAL_MS;
+          if (queryFn && hasRecordedIdentity && !recentlyVerifiedSameHolder) {
+            try {
+              const identity = await queryFn(pid);
+              if (isLockOwnerMismatch({ execPath: lockExecPath, processStartTime: lockStartTime }, identity)) {
+                dead = true;
+                lastVerifiedLiveHolder = null;
+              } else {
+                lastVerifiedLiveHolder = { text, at: nowMs };
+              }
+            } catch {
+              // 查询瞬时失败时保守视为持锁进程存活，避免误抢活跃锁
+            }
+          }
+        }
         if (dead) {
           const reclaimPath = path + '.reclaim';
           let reclaim;
           let reclaimCommitted = false;
           try {
             reclaim = await open(reclaimPath, 'wx', 0o600);
-            await reclaim.writeFile(JSON.stringify({ pid: process.pid, nonce }));
+            await reclaim.writeFile(payloadJson);
             await reclaim.sync();
             reclaimCommitted = true;
           } catch (failure) {

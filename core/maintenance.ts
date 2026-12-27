@@ -1,5 +1,5 @@
 import { lstat, readdir, mkdir, readFile } from 'node:fs/promises';
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { ReentrantMutex } from './mutex.js';
 import { executeMoves, reconcileMoves, readMaintenanceManifest, type JournalMove } from './maintenance-journal.js';
@@ -30,10 +30,13 @@ import {
 } from './maintenance-catalog.js';
 import { bt } from './i18n.js';
 import {
+  checkFileOwner,
   defaultGravityBoxCacheDir,
   defaultTrashDir,
+  isOwnedByCurrentUser,
   isWindows,
   moveToSystemTrash,
+  normalizePathForCompare,
   pathsEqual,
 } from './platform/index.js';
 import {
@@ -74,6 +77,20 @@ function hasForbiddenRelativeSegment(ownerRoot: string, candidatePath: string): 
 function isTrashPermissionError(error: unknown): boolean {
   const code = (error as NodeJS.ErrnoException | undefined)?.code;
   return code === 'EPERM' || code === 'EACCES' || code === 'ENOTDIR';
+}
+
+export type MaintenanceDirectoryOwnerChecker = (dirPath: string) => Promise<boolean>;
+let maintenanceDirOwnerCheckerHook: MaintenanceDirectoryOwnerChecker | null = null;
+
+/** 仅用于测试注入覆盖 Windows 目录属主与重解析点校验器。 */
+export function setMaintenanceDirectoryOwnerCheckerForTest(checker: MaintenanceDirectoryOwnerChecker | null): void {
+  maintenanceDirOwnerCheckerHook = checker;
+}
+
+function sameDriveRoot(pathA: string, pathB: string): boolean {
+  const rootA = parse(resolve(pathA)).root.toLowerCase();
+  const rootB = parse(resolve(pathB)).root.toLowerCase();
+  return Boolean(rootA) && rootA === rootB;
 }
 
 function formatClearedBytesLabel(bytes: number): string {
@@ -142,10 +159,16 @@ export class CacheMaintenance {
     if (this.options.fallbackTrashDir) {
       return resolve(this.options.fallbackTrashDir);
     }
+    const defaultCacheTrash = join(defaultGravityBoxCacheDir(), 'maintenance-trash');
     if (this.options.stateDir) {
-      return join(resolve(this.options.stateDir), 'maintenance-trash');
+      const stateTrash = join(resolve(this.options.stateDir), 'maintenance-trash');
+      // 优先选择与 profile 同卷的暂存根，降低跨卷 cpSync+rmSync 触发概率
+      if (isWindows() && !sameDriveRoot(stateTrash, this.profile) && sameDriveRoot(defaultCacheTrash, this.profile)) {
+        return defaultCacheTrash;
+      }
+      return stateTrash;
     }
-    return join(defaultGravityBoxCacheDir(), 'maintenance-trash');
+    return defaultCacheTrash;
   }
 
   private candidateTrashDirs(): string[] {
@@ -314,40 +337,76 @@ export class CacheMaintenance {
     };
   }
 
+  private async verifyDirectoryOwned(dirPath: string): Promise<boolean> {
+    if (maintenanceDirOwnerCheckerHook) {
+      return maintenanceDirOwnerCheckerHook(dirPath).catch(() => false);
+    }
+    if (!isWindows()) return true;
+    try {
+      const res = await checkFileOwner(dirPath);
+      return res.ownedByCurrentUser && !res.isReparsePoint;
+    } catch {
+      return false;
+    }
+  }
+
   private async assertSafeDirectoryChain(
     rootDir: string,
     targetPath: string,
-    options: { allowMissing?: boolean; boundaryError: string; rootError: string; segmentError: string }
+    options: {
+      allowMissing?: boolean;
+      checkOwnership?: boolean;
+      verifiedOwnerDirs?: Set<string>;
+      boundaryError: string;
+      rootError: string;
+      segmentError: string;
+    }
   ): Promise<void> {
     const resolvedRoot = resolve(rootDir);
     const resolvedTarget = resolve(targetPath);
     if (!isStrictSubpath(resolvedRoot, resolvedTarget)) {
       throw Error(options.boundaryError);
     }
-    const rootStat = await lstat(resolvedRoot);
-    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    const statEntry = (p: string) => (isWindows() ? lstat(p, { bigint: true }) : lstat(p));
+    const ensureDirOwned = async (dirPath: string, st: { dev: number | bigint; ino: number | bigint }, errMsg: string): Promise<void> => {
+      if (!options.checkOwnership) return;
+      const key = `${normalizePathForCompare(dirPath)}|${String(st.dev)}:${String(st.ino)}`;
+      if (options.verifiedOwnerDirs?.has(key)) return;
+      if (!(await this.verifyDirectoryOwned(dirPath))) {
+        throw Error(errMsg);
+      }
+      options.verifiedOwnerDirs?.add(key);
+    };
+    const rootStat = await statEntry(resolvedRoot);
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory() || !isOwnedByCurrentUser({ uid: Number(rootStat.uid) })) {
       throw Error(options.rootError);
     }
+    await ensureDirOwned(resolvedRoot, rootStat, options.rootError);
     let cursor = resolvedRoot;
     for (const seg of relative(resolvedRoot, dirname(resolvedTarget)).split(sep).filter(Boolean)) {
       cursor = join(cursor, seg);
       const st = options.allowMissing
-        ? await lstat(cursor).catch(error => { if (error.code === 'ENOENT') return null; throw error; })
-        : await lstat(cursor);
-      if (st && (st.isSymbolicLink() || !st.isDirectory())) {
+        ? await statEntry(cursor).catch(error => { if (error.code === 'ENOENT') return null; throw error; })
+        : await statEntry(cursor);
+      if (st && (st.isSymbolicLink() || !st.isDirectory() || !isOwnedByCurrentUser({ uid: Number(st.uid) }))) {
         throw Error(options.segmentError);
+      }
+      if (st) {
+        await ensureDirOwned(cursor, st, options.segmentError);
       }
     }
   }
 
-  private async guardJournalMove(snapshot: string, move: JournalMove): Promise<void> {
+  private async guardJournalMove(snapshot: string, move: JournalMove, verifiedOwnerDirs?: Set<string>): Promise<void> {
     await this.guardHostStoppedForMutation('maintenance.err.quit_before_recovery');
     for (const path of [move.from, move.to]) {
       const root = isStrictSubpath(snapshot, path) ? snapshot : this.allowedRootDirs().find(root => isStrictSubpath(root, path));
       if (!root) throw Error(bt('maintenance.err.tx_out_of_bounds'));
-      // Reject symlink ancestors even when the last few destination directories do not exist yet.
+      // Reject symlink / non-directory / foreign-owned ancestors even when destination subdirectories do not exist yet.
       await this.assertSafeDirectoryChain(root, path, {
         allowMissing: true,
+        checkOwnership: true,
+        verifiedOwnerDirs,
         boundaryError: bt('maintenance.err.tx_out_of_bounds'),
         rootError: bt('maintenance.err.tx_root_mismatch'),
         segmentError: bt('maintenance.err.tx_parent_mismatch'),
@@ -377,7 +436,8 @@ export class CacheMaintenance {
           if (!stat || !stat.isDirectory() || stat.isSymbolicLink()) continue;
           try {
             const manifest = await readMaintenanceManifest(file);
-            await reconcileMoves(file, manifest, move => this.guardJournalMove(dir, move));
+            const verifiedOwnerDirs = new Set<string>();
+            await reconcileMoves(file, manifest, move => this.guardJournalMove(dir, move, verifiedOwnerDirs));
           } catch { /* Keep the prepared plan visible; explicit restore can retry after conflicts are resolved. */ }
         }
       }
@@ -957,7 +1017,8 @@ export class CacheMaintenance {
       fileCount: clearedFiles,
       scope: scopeNames,
     };
-    await executeMoves(join(target, '恢复清单.json'), manifest, operations, move => this.guardJournalMove(target, move));
+    const verifiedOwnerDirs = new Set<string>();
+    await executeMoves(join(target, '恢复清单.json'), manifest, operations, move => this.guardJournalMove(target, move, verifiedOwnerDirs));
     this.cachedProtectedSummary = undefined;
 
     if (this.options.onMutated) {
@@ -1211,7 +1272,8 @@ export class CacheMaintenance {
         throw Error(bt('maintenance.err.manifest_corrupt'));
       }
       if (manifest.transaction && ['prepared', 'recovery-required'].includes(manifest.transaction.phase)) {
-        await reconcileMoves(manifestPath, manifest, move => this.guardJournalMove(dir, move));
+        const verifiedOwnerDirs = new Set<string>();
+        await reconcileMoves(manifestPath, manifest, move => this.guardJournalMove(dir, move, verifiedOwnerDirs));
         this.cachedProtectedSummary = undefined;
         await this.options.onMutated?.();
         return { ok: true, restored: 0, items: [], displacedCount: 0, message: bt('maintenance.restore.reconciled') };
@@ -1291,23 +1353,29 @@ export class CacheMaintenance {
         }
       }
 
+      const verifiedOwnerDirs = new Set<string>();
       for (const plan of plans) {
         const toStat = await lstat(plan.expectedTo).catch(() => null);
-        if (!toStat || toStat.isSymbolicLink()) {
+        if (!toStat || toStat.isSymbolicLink() || (!toStat.isFile() && !toStat.isDirectory())) {
           throw Error(bt('maintenance.err.snapshot_entry_missing', { label: plan.label }));
         }
-        // 检查目标父目录链是否存在符号链接
-        const relParent = relative(plan.ownerRoot, dirname(plan.expectedFrom));
-        if (relParent && relParent !== '.') {
-          let cursor = plan.ownerRoot;
-          for (const seg of relParent.split(sep).filter(Boolean)) {
-            cursor = join(cursor, seg);
-            const pst = await lstat(cursor).catch(() => null);
-            if (pst && pst.isSymbolicLink()) {
-              throw Error(bt('maintenance.err.target_parent_symlink', { seg }));
-            }
-          }
-        }
+        // M-14: 统一复用 assertSafeDirectoryChain，完整校验父目录链非符号链接、必须为目录且归属当前用户
+        await this.assertSafeDirectoryChain(plan.ownerRoot, plan.expectedFrom, {
+          allowMissing: true,
+          checkOwnership: true,
+          verifiedOwnerDirs,
+          boundaryError: bt('maintenance.err.snapshot_out_of_bounds'),
+          rootError: bt('maintenance.err.tx_root_mismatch'),
+          segmentError: bt('maintenance.err.tx_parent_mismatch'),
+        });
+        await this.assertSafeDirectoryChain(dir, plan.expectedTo, {
+          allowMissing: false,
+          checkOwnership: true,
+          verifiedOwnerDirs,
+          boundaryError: bt('maintenance.err.snapshot_path_invalid'),
+          rootError: bt('maintenance.err.tx_root_mismatch'),
+          segmentError: bt('maintenance.err.tx_parent_mismatch'),
+        });
         for (const suffix of ['-journal', '-wal', '-shm']) {
           const sideTo = `${plan.expectedTo}${suffix}`;
           const sideStat = await lstat(sideTo).catch(() => null);
@@ -1320,7 +1388,7 @@ export class CacheMaintenance {
           }
         }
         const existingFrom = await lstat(plan.expectedFrom).catch(() => null);
-        if (existingFrom && existingFrom.isSymbolicLink()) {
+        if (existingFrom && (existingFrom.isSymbolicLink() || (!existingFrom.isFile() && !existingFrom.isDirectory()))) {
           throw Error(bt('maintenance.err.target_symlink', { path: plan.label }));
         }
       }
@@ -1351,7 +1419,7 @@ export class CacheMaintenance {
         }
       }
       const uniqueDisplacedCount = displacedItems.filter(item => !item.isSidecar).length;
-      await executeMoves(manifestPath, manifest, operations, move => this.guardJournalMove(dir, move), {
+      await executeMoves(manifestPath, manifest, operations, move => this.guardJournalMove(dir, move, verifiedOwnerDirs), {
         restoredAt: new Date().toISOString(), displacedCount: uniqueDisplacedCount,
         displaced: displacedItems.map(item => ({ from: item.original, to: item.displaced })),
       });

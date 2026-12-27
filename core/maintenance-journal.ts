@@ -1,9 +1,10 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { cpSync, lstatSync, rmSync } from 'node:fs';
 import { lstat, mkdir, readFile, readdir, open } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { atomicJson } from './files.js';
 import { bt } from './i18n.js';
-import { atomicRenameWithRetry, isOwnedByCurrentUser } from './platform/index.js';
+import { atomicRenameWithRetry, isOwnedByCurrentUser, isWindows } from './platform/index.js';
 export interface JournalMove {
     from: string;
     to: string;
@@ -25,9 +26,143 @@ export type JournalMoveFn = (from: string, to: string) => Promise<void>;
 const MAX_FULL_HASH_BYTES = 4 * 1024 * 1024;
 const SAMPLE_CHUNK_BYTES = 64 * 1024;
 const MAX_DIR_FINGERPRINT_ENTRIES = 5000;
+const WINDOWS_RETRYABLE_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+
+function assertNotSymlinkSync(targetPath: string, requireDirectory = false): void {
+    const st = lstatSync(targetPath);
+    if (st.isSymbolicLink()) {
+        throw Error(bt('maintenance.journal.err.symlink'));
+    }
+    if (requireDirectory && !st.isDirectory()) {
+        throw Error(bt('maintenance.journal.err.symlink'));
+    }
+}
+
+/**
+ * 优先执行同卷原子重命名；仅当内核返回 EXDEV（跨卷）时回退至
+ * “拒绝符号链接的受控暂存复制 -> 目的卷同卷原子提交 -> 校验后删源”，最大限度收窄 TOCTOU 窗口。
+ */
+export async function movePathPreferSameVolume(
+    from: string,
+    to: string,
+    options?: {
+        renameFn?: (src: string, dest: string) => void;
+        cpFn?: typeof cpSync;
+        rmFn?: (
+            targetPath: string,
+            rmOptions: { recursive: boolean; force: boolean; maxRetries?: number; retryDelay?: number },
+        ) => void;
+    }
+): Promise<void> {
+    try {
+        await atomicRenameWithRetry(from, to, {
+            allowCrossDevice: false,
+            ...(options?.renameFn ? { renameFn: options.renameFn } : {}),
+        });
+        return;
+    } catch (error) {
+        if ((error as NodeJS.ErrnoException | undefined)?.code !== 'EXDEV') {
+            throw error;
+        }
+    }
+
+    const cpFn = options?.cpFn ?? cpSync;
+    const rmFn = options?.rmFn ?? rmSync;
+    const win32 = isWindows();
+    const maxRetries = win32 ? 8 : 0;
+    const rmOpts = win32
+        ? { recursive: true, force: true, maxRetries: Math.max(1, maxRetries), retryDelay: 20 }
+        : { recursive: true, force: true };
+
+    assertNotSymlinkSync(from, false);
+    assertNotSymlinkSync(dirname(to), true);
+
+    const suffix = `${process.pid}-${Date.now()}-${randomUUID().slice(0, 8)}`;
+    const staging = `${to}.exdev-${suffix}.tmp`;
+    const sameVolOpts = {
+        allowCrossDevice: false,
+        ...(options?.renameFn ? { renameFn: options.renameFn } : {}),
+    };
+
+    try {
+        for (let attempt = 0; ; attempt++) {
+            try {
+                cpFn(from, staging, {
+                    recursive: true,
+                    force: true,
+                    errorOnExist: true,
+                    filter: (srcPath: string) => {
+                        if (lstatSync(srcPath).isSymbolicLink()) {
+                            throw Error(bt('maintenance.journal.err.symlink'));
+                        }
+                        return true;
+                    },
+                });
+                break;
+            } catch (cpErr) {
+                const code = (cpErr as NodeJS.ErrnoException | undefined)?.code;
+                if (attempt >= maxRetries || !code || !WINDOWS_RETRYABLE_CODES.has(code)) {
+                    throw cpErr;
+                }
+                try { rmFn(staging, rmOpts); } catch {}
+                await new Promise(r => setTimeout(r, Math.min(300, 20 * (2 ** attempt))));
+            }
+        }
+
+        // 提交前再次核验源与目的父目录均未被替换为符号链接/重解析点
+        assertNotSymlinkSync(from, false);
+        assertNotSymlinkSync(dirname(to), true);
+
+        let destIsDir = false;
+        try {
+            const destStat = lstatSync(to);
+            if (destStat.isSymbolicLink()) throw Error(bt('maintenance.journal.err.symlink'));
+            destIsDir = destStat.isDirectory();
+        } catch (stErr) {
+            if ((stErr as NodeJS.ErrnoException | undefined)?.code !== 'ENOENT') throw stErr;
+        }
+
+        if (destIsDir) {
+            const backup = `${to}.exdev-bak-${suffix}.tmp`;
+            await atomicRenameWithRetry(to, backup, sameVolOpts);
+            try {
+                await atomicRenameWithRetry(staging, to, sameVolOpts);
+            } catch (commitErr) {
+                try { await atomicRenameWithRetry(backup, to, sameVolOpts); } catch {}
+                throw commitErr;
+            }
+            try { rmFn(backup, rmOpts); } catch {}
+        } else {
+            await atomicRenameWithRetry(staging, to, sameVolOpts);
+        }
+    } catch (stageErr) {
+        try { rmFn(staging, rmOpts); } catch {}
+        throw stageErr;
+    }
+
+    const srcRmRetries = win32 ? Math.max(3, maxRetries) : 2;
+    for (let rmAttempt = 0; ; rmAttempt++) {
+        try {
+            assertNotSymlinkSync(from, false);
+            rmFn(from, rmOpts);
+            return;
+        } catch (rmErr) {
+            const code = (rmErr as NodeJS.ErrnoException | undefined)?.code;
+            if (code === 'ENOENT') return;
+            const retryable = code === 'EBUSY' || code === 'EAGAIN' || code === 'EPERM' || (win32 && code === 'EACCES');
+            if (rmAttempt >= srcRmRetries || !retryable) {
+                if (rmErr && typeof rmErr === 'object') {
+                    (rmErr as { destCommitted?: boolean }).destCommitted = true;
+                }
+                throw rmErr;
+            }
+            await new Promise(r => setTimeout(r, Math.min(300, 20 * (2 ** rmAttempt))));
+        }
+    }
+}
 
 async function defaultMovePath(from: string, to: string): Promise<void> {
-    await atomicRenameWithRetry(from, to, { allowCrossDevice: true });
+    await movePathPreferSameVolume(from, to);
 }
 
 async function hashFileContent(filePath: string, size: number): Promise<string> {
@@ -231,6 +366,7 @@ export async function reconcileMoves(
                 continue;
             }
             await mkdir(dirname(move.from), { recursive: true });
+            await guard(move);
             await moveImpl(move.to, move.from);
             const restoredFromId = await identity(move.from);
             if (restoredFromId && restoredFromId !== move.identity) {
@@ -282,9 +418,11 @@ export async function executeMoves(
     try {
         for (const move of moves) {
             await guard(move);
+            await mkdir(dirname(move.to), { recursive: true, mode: 0o700 });
+            // 创建目的父目录后紧贴 moveImpl 前再次复核边界与身份，收窄 TOCTOU 窗口
+            await guard(move);
             if (await identity(move.from) !== move.identity || await identity(move.to) !== null)
                 throw Error(bt('maintenance.journal.err.path_changed_during'));
-            await mkdir(dirname(move.to), { recursive: true, mode: 0o700 });
             await moveImpl(move.from, move.to);
             const movedDestId = await identity(move.to);
             if (movedDestId && movedDestId !== move.identity) {

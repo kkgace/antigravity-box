@@ -115,8 +115,13 @@ export function collectLanguageServerCandidates(
 
 /** Extract legacy (<= 2.33.0) `--csrf_token` from language_server CLI arguments. */
 export function extractCsrfTokenFromCommand(cmd: string): string | null {
-  const match = cmd.match(/(?:^|\s)--csrf_token(?:=|\s+)(?:"([^"]+)"|'([^']+)'|([^\s"']+))/);
-  return match?.[1] ?? match?.[2] ?? match?.[3] ?? null;
+  const wrapped = cmd.match(/(?:^|\s)"--csrf_token=([^"]+)"/);
+  const raw = wrapped?.[1] ?? (() => {
+    const match = cmd.match(/(?:^|\s)--csrf_token(?:=|\s+)(?:"([^"]+)"|'([^']+)'|([^\s"']+))/);
+    return match?.[1] ?? match?.[2] ?? match?.[3] ?? null;
+  })();
+  const trimmed = raw?.trim();
+  return trimmed ? trimmed : null;
 }
 
 /**
@@ -528,7 +533,18 @@ export async function probeLiveLanguageServerOnce(
       };
     }
 
+    const formatQuotaSummaryError = (err: unknown): string => {
+      const msg = err instanceof Error ? err.message : String(err ?? '');
+      const trimmed = msg.trim();
+      if (!trimmed) return 'rpc_error';
+      if (/timeout|timed out|abort|超时/i.test(trimmed)) return 'timeout';
+      const httpMatch = trimmed.match(/^HTTP\s+(\d{3})\b/i);
+      if (httpMatch) return `HTTP ${httpMatch[1]}`;
+      return trimmed.slice(0, 200);
+    };
+
     let quotaSummaryData: any = null;
+    let quotaSummaryError: string | undefined;
     if (options?.identityOnly !== true) {
       if (fetchImpl !== globalThis.fetch) {
         try {
@@ -539,9 +555,13 @@ export async function probeLiveLanguageServerOnce(
           });
           if (respQ.ok) {
             const qRes = await respQ.json() as any;
-            quotaSummaryData = qRes.response || qRes;
+            quotaSummaryData = qRes?.response || qRes;
+          } else {
+            quotaSummaryError = `HTTP ${respQ.status}`;
           }
-        } catch {}
+        } catch (err) {
+          quotaSummaryError = formatQuotaSummaryError(err);
+        }
       } else {
         const reqBody = JSON.stringify({ forceRefresh: options?.forceRefresh === true });
         // GetUserStatus 已验证端口传输协议，严禁反向协议重试以免超时翻倍；被动探测收紧预算防止拖慢冷启动
@@ -549,11 +569,21 @@ export async function probeLiveLanguageServerOnce(
         try {
           const qRes = await localRpcFetch(activeProtocol, port, lsRpcPath(LS_RPC_METHODS.RETRIEVE_USER_QUOTA_SUMMARY), csrfToken, reqBody, summaryTimeoutMs);
           quotaSummaryData = qRes?.response || qRes;
-        } catch {}
+        } catch (err) {
+          quotaSummaryError = formatQuotaSummaryError(err);
+        }
       }
     }
 
-    return buildLiveProbeResultFromRpc(userStatusData, quotaSummaryData, mappers);
+    return buildLiveProbeResultFromRpc(
+      userStatusData,
+      quotaSummaryData,
+      mappers,
+      {
+        sourcePrefix: 'live',
+        ...(quotaSummaryError ? { quotaSummaryError } : {}),
+      }
+    );
   };
 
   try {

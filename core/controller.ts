@@ -6,6 +6,7 @@ import {
   type Endpoint,
   type PageServiceKind,
 } from './discovery.js';
+import { sanitizeError } from './files.js';
 import { normalizeLocale, translate } from './i18n.js';
 import type { RemoteWindowVerification } from './ssh-context.js';
 import type { LiveLanguageServerStatus, QuotaData } from './accounts.js';
@@ -14,7 +15,7 @@ import {
   type RemoteSessionConnectionState,
   type RemoteSessionState,
   type ConnectedRemoteRpcTarget,
-  type AssistantStatus,
+  type AssistantStatus as BaseAssistantStatus,
   type ConnectionState,
   type HudState,
   type PageSession,
@@ -23,11 +24,23 @@ import { PreflightProbe } from './controller/preflight-probe.js';
 import { HudCoordinator } from './controller/hud-coordinator.js';
 import { CdpSessionManager } from './controller/cdp-session-manager.js';
 
+export type AssistantStatus = BaseAssistantStatus & {
+  skinDegraded?: boolean;
+  skinRuntimeError?: string | null;
+};
+
+export interface ControllerStructuredWarning {
+  level: 'warn';
+  scope: 'controller';
+  code: string;
+  message: string;
+  detail?: string;
+}
+
 export type {
   RemoteSessionConnectionState,
   RemoteSessionState,
   ConnectedRemoteRpcTarget,
-  AssistantStatus,
   ConnectionState,
   HudState,
   PageSession,
@@ -67,6 +80,7 @@ export class Controller {
   private skinEnabled = false;
   public skinRuntime = '';
   public skinRuntimeId = '';
+  private skinRuntimeError: string | null = null;
   private controlChain: Promise<void> = Promise.resolve();
 
   private readonly sessions: CdpSessionManager;
@@ -120,6 +134,8 @@ export class Controller {
     skinEnabled?: boolean;
     locale?: string;
     configuredLanguage?: string;
+    readSkinRuntime?: () => Promise<string>;
+    onWarning?: (warning: ControllerStructuredWarning) => void;
     isAppRunning?: () => Promise<boolean>;
     discoverEndpoint?: (appPath: string, profile: string) => Promise<Endpoint | undefined>;
     inspectAppBundle?: (appPath: string) => Promise<{ version: string; legacyPatch: boolean }>;
@@ -165,6 +181,8 @@ export class Controller {
       pid: process.pid,
       hudEnabled: this.hudEnabled,
       skinEnabled: this.skinEnabled,
+      skinDegraded: false,
+      skinRuntimeError: null,
       locale: effectiveLocale,
       configuredLanguage: this.configuredLanguage,
     };
@@ -249,6 +267,8 @@ export class Controller {
     this.status.hudState = orthogonal.hudState;
     this.status.hudEnabled = this.hudEnabled;
     this.status.skinEnabled = this.skinEnabled;
+    this.status.skinDegraded = this.skinEnabled && Boolean(this.skinRuntimeError);
+    this.status.skinRuntimeError = this.skinEnabled ? this.skinRuntimeError : null;
     this.status.locale = effectiveLocale;
     this.status.configuredLanguage = this.configuredLanguage;
     this.status.windows = windowCount;
@@ -278,12 +298,56 @@ export class Controller {
     this.publish(defaultMode, defaultMsg);
   }
 
-  private async loadSkinRuntime(): Promise<void> {
-    if (!this.skinRuntime) {
-      this.skinRuntime = await readFile(new URL('./skin.js', import.meta.url), 'utf8');
+  private clearSkinRuntimeError(): void {
+    this.skinRuntimeError = null;
+    this.status.errors = this.status.errors.filter(e => !e.startsWith('skin_runtime_degraded:'));
+  }
+
+  private recordSkinRuntimeFailure(detail: string): void {
+    const cleanDetail = sanitizeError(detail || 'unknown error');
+    const errorEntry = `skin_runtime_degraded: ${cleanDetail}`;
+    this.skinRuntimeError = cleanDetail;
+    this.status.errors = this.status.errors.filter(e => !e.startsWith('skin_runtime_degraded:'));
+    if (this.skinEnabled) {
+      this.status.errors.push(errorEntry);
     }
-    if (!this.skinRuntimeId) {
-      this.skinRuntimeId = createHash('sha256').update(this.skinRuntime).digest('hex');
+    const warning: ControllerStructuredWarning = {
+      level: 'warn',
+      scope: 'controller',
+      code: 'SKIN_RUNTIME_LOAD_FAILED',
+      message: 'Failed to load skin runtime; L2 skin enhancement degraded',
+      detail: cleanDetail,
+    };
+    if (this.options.onWarning) {
+      try { this.options.onWarning(warning); } catch {}
+    } else {
+      console.warn(JSON.stringify(warning));
+    }
+  }
+
+  private async loadSkinRuntime(): Promise<boolean> {
+    if (this.skinRuntime && this.skinRuntimeId) {
+      this.clearSkinRuntimeError();
+      return true;
+    }
+    try {
+      if (!this.skinRuntime) {
+        const reader = this.options.readSkinRuntime ?? (() => readFile(new URL('./skin.js', import.meta.url), 'utf8'));
+        const loaded = await reader();
+        if (typeof loaded !== 'string' || !loaded.trim()) {
+          throw new Error('skin runtime source is empty');
+        }
+        this.skinRuntime = loaded;
+      }
+      if (!this.skinRuntimeId) {
+        this.skinRuntimeId = createHash('sha256').update(this.skinRuntime).digest('hex');
+      }
+      this.clearSkinRuntimeError();
+      return true;
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err ?? 'unknown error');
+      this.recordSkinRuntimeFailure(detail);
+      return false;
     }
   }
 
@@ -300,7 +364,11 @@ export class Controller {
     const navGen = session.navigationGeneration ?? 0;
     if (!isValidExecutionContextId(ctxId)) return;
     if (this.skinEnabled) {
-      await this.loadSkinRuntime().catch(() => {});
+      const loaded = await this.loadSkinRuntime();
+      if (!loaded) {
+        this.publish();
+        return;
+      }
       const source = this.bootSkin(session.url);
       if (!source) return;
       try {
@@ -320,7 +388,14 @@ export class Controller {
   }
 
   public async start(): Promise<void> {
-    await Promise.all([this.hud.loadRuntime(), this.loadSkinRuntime().catch(() => {})]);
+    const bootTasks: Promise<unknown>[] = [this.hud.loadRuntime()];
+    if (this.skinEnabled) {
+      bootTasks.push(this.loadSkinRuntime());
+    }
+    await Promise.all(bootTasks);
+    if (this.skinEnabled && this.skinRuntimeError) {
+      this.publish();
+    }
     this.sessions.watchProfiles();
     await this.sessions.tryConnect();
   }
@@ -509,7 +584,9 @@ export class Controller {
       const resolved = normalizeLocale(nextLocale) ?? 'en';
       this.locale = resolved;
       this.configuredLanguage = configuredLanguage ?? resolved;
-      this.status.errors = [];
+      this.status.errors = this.skinEnabled && this.skinRuntimeError
+        ? [`skin_runtime_degraded: ${this.skinRuntimeError}`]
+        : [];
       this.clearBootCaches();
       if (this.hudEnabled) {
         const effectiveHudLocale = this.effectiveHudLocale();
@@ -564,7 +641,13 @@ export class Controller {
       this.skinEnabled = enabled;
       this.options.skinEnabled = enabled;
       if (enabled) {
-        await this.loadSkinRuntime().catch(() => {});
+        const loaded = await this.loadSkinRuntime();
+        if (!loaded) {
+          this.publish();
+          return;
+        }
+      } else {
+        this.clearSkinRuntimeError();
       }
       await Promise.allSettled(
         [...this.sessions.pages.values()].map(async session => {
