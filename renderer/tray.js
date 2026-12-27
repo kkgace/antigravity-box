@@ -20,6 +20,9 @@ let accounts = null;
 let usage = null;
 let config = null;
 let hudStatus = null;
+let recommend = null;
+let switchFlow = null;
+let agyCliSync = null;
 let trendMetric = 'tokens';
 let trayLang = 'zh-Hans';
 
@@ -90,6 +93,107 @@ function quotaRows(account) {
   }).join('')).join('');
 }
 
+function renderTraySwitchFlowBanner() {
+  if (!switchFlow || !switchFlow.stage || switchFlow.stage === 'idle') return '';
+  const cls = switchFlow.stage === 'aborted'
+    ? 'aborted'
+    : switchFlow.stage === 'failed'
+      ? 'failed'
+      : switchFlow.stage === 'completed'
+        ? 'completed'
+        : '';
+  const pct = Math.max(0, Math.min(100, Math.round(Number(switchFlow.progressPct ?? 0))));
+  const badge = switchFlow.stage === 'aborted'
+    ? t('流程已中止（未强杀）')
+    : switchFlow.stage === 'failed'
+      ? t('切换未完成')
+      : switchFlow.stage === 'completed'
+        ? t('切换已完成')
+        : t('一键切换进度');
+  return `
+    <div class="switch-flow-card ${cls}" style="padding:8px 10px;margin-bottom:8px;">
+      <div class="switch-flow-head" style="margin-bottom:4px;">
+        <span class="badge ${switchFlow.stage === 'aborted' ? 'warn' : switchFlow.stage === 'completed' ? 'pro' : ''}">${escapeHtml(badge)}</span>
+        ${switchFlow.targetEmail ? `<span style="font-size:11px;font-weight:600;overflow:hidden;text-overflow:ellipsis">${escapeHtml(maskEmail(switchFlow.targetEmail))}</span>` : ''}
+        <span style="margin-left:auto;font-size:11px;color:var(--fg-muted)">${pct}%</span>
+      </div>
+      <div class="bar"><div class="${switchFlow.stage === 'aborted' ? 'warn' : switchFlow.stage === 'failed' ? 'bad' : switchFlow.stage === 'completed' ? 'good' : ''}" style="width:${pct}%"></div></div>
+      ${switchFlow.message ? `<div class="switch-flow-msg" style="font-size:11px;margin-top:4px;">${escapeHtml(switchFlow.message)}</div>` : ''}
+    </div>`;
+}
+
+function renderTrayRecommendBanner() {
+  if (!recommend?.enabled || !recommend?.shouldSwitch || !recommend?.bestCandidate) return '';
+  const best = recommend.bestCandidate;
+  const masked = maskEmail(best.email);
+  const inFlight = switchFlow?.inFlight === true;
+  const cd = best.cooldown;
+  const hint = cd?.expectedReset
+    ? t('预计已重置（冷却已过）')
+    : (Number.isFinite(best.remaining) ? `${best.remaining}%` : '');
+  return `
+    <div class="tray-recommend-banner">
+      <div class="tray-recommend-row">
+        <span style="font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(t('配额偏低 · 推荐切至'))} ${escapeHtml(masked)}${hint ? ` (${escapeHtml(hint)})` : ''}</span>
+        <button class="btn small primary" data-switch-restart="${escapeHtml(best.id)}" data-email="${escapeHtml(masked)}" ${inFlight ? 'disabled' : ''}>${t('立即安全切换')}</button>
+      </div>
+      ${recommend.reason ? `<div style="font-size:11px;color:var(--fg-muted);line-height:1.4;">${escapeHtml(recommend.reason)}</div>` : ''}
+    </div>`;
+}
+
+async function triggerTraySafeSwitchAndRestart(targetId, targetEmail) {
+  if (switchFlow?.inFlight) return;
+  const confirmMsg = `${t('将安全切换账号并重启 Antigravity。\n\n请先保存 Antigravity 中未保存的工作；确认后将温和发送关闭请求（绝不强杀），等待进程完全退出后执行四阶段事务切号，并带调试端口重新启动。')}${targetEmail ? `\n\n${targetEmail}` : ''}`;
+  if (!window.confirm(confirmMsg)) return;
+  switchFlow = {
+    inFlight: true,
+    targetAccountId: targetId,
+    targetEmail: targetEmail || null,
+    stage: 'graceful_quit',
+    stageIndex: 1,
+    totalStages: 5,
+    progressPct: 8,
+    message: t('安全切换进行中…'),
+    warnings: [],
+  };
+  el('conn').textContent = t('安全切换进行中…');
+  render();
+  try {
+    const res = await invoke('account_switch_and_restart', { id: targetId });
+    if (res?.status) {
+      switchFlow = res.status;
+    } else {
+      switchFlow = {
+        ...switchFlow,
+        inFlight: false,
+        stage: res?.aborted ? 'aborted' : (res?.flowOk ? 'completed' : 'failed'),
+        progressPct: res?.flowOk ? 100 : (switchFlow?.progressPct ?? 0),
+        message: res?.message || res?.flowError || '',
+        warnings: Array.isArray(res?.warnings) ? res.warnings : [],
+      };
+    }
+    await refresh();
+  } catch (e) {
+    switchFlow = {
+      ...(switchFlow ?? {}),
+      inFlight: false,
+      stage: 'failed',
+      message: `${t('切换失败:')}${e.message}`,
+      warnings: [],
+    };
+    el('conn').textContent = e.message;
+  }
+  render();
+}
+
+function bindTraySwitchRestartButtons() {
+  for (const btn of el('content').querySelectorAll('[data-switch-restart]')) {
+    btn.onclick = () => {
+      void triggerTraySafeSwitchAndRestart(btn.dataset.switchRestart, btn.dataset.email || '');
+    };
+  }
+}
+
 function renderQuota() {
   const active = accounts?.accounts?.find(a => a.id === accounts.activeId) ?? accounts?.accounts?.[0];
   const notRunning = accounts?.identityState !== 'verified';
@@ -101,12 +205,15 @@ function renderQuota() {
       : '');
   el('content').innerHTML = `
     ${actionBanner}
+    ${renderTraySwitchFlowBanner()}
+    ${renderTrayRecommendBanner()}
     <div style="display:flex;align-items:center;gap:8px;margin-bottom:10px;">
       <span style="font-weight:600;font-size:13px">${escapeHtml(active?.email ? maskEmail(active.email) : t('未登录'))}</span>
       ${tierBadge(active?.subscription_tier)}
       <button class="btn small" id="tray-refresh-quota" style="margin-left:auto">${t('刷新配额')}</button>
     </div>
     ${quotaRows(active)}`;
+  bindTraySwitchRestartButtons();
   el('tray-refresh-quota').onclick = async () => {
     const btn = el('tray-refresh-quota');
     btn.disabled = true;
@@ -226,22 +333,76 @@ function renderUsage() {
 
 function renderAccounts() {
   const list = accounts?.accounts ?? [];
-  if (!list.length) return void (el('content').innerHTML = `<div class="empty">${t('暂无已保存账号')}</div>`);
-  el('content').innerHTML = list.map(a => {
-    const pct = Number.isFinite(a.fiveHourRemaining) ? Math.round(a.fiveHourRemaining) : null;
-    const weekly = Number.isFinite(a.weeklyRemaining) ? Math.round(a.weeklyRemaining) : null;
-    return `
-    <div class="card" style="margin-bottom:8px;padding:10px 12px;${a.id === accounts.activeId ? 'border-color:var(--accent)' : ''}">
-      <div style="display:flex;align-items:center;gap:8px;">
-        <span style="font-size:12px;font-weight:600;flex:1;overflow:hidden;text-overflow:ellipsis">${escapeHtml(maskEmail(a.email))}</span>
-        ${a.id === accounts.activeId ? `<span class="badge">${t('当前')}</span>` : `<button class="btn small" data-switch="${escapeHtml(a.id)}" data-email="${escapeHtml(maskEmail(a.email))}">${t('切换')}</button>`}
-      </div>
-      <div class="bar" style="margin-top:6px"><div class="${barClass(a.fiveHourRemaining / 100)}" style="width:${pct ?? 0}%"></div></div>
-      <div style="font-size:11px;color:var(--fg-faint);margin-top:3px">${t('5h 剩余')} ${pct === null ? '—' : pct + '%'}${weekly !== null ? ` · ${t('周剩余')} ${weekly}%` : ''}</div>
-    </div>`;
-  }).join('');
+  const inFlight = switchFlow?.inFlight === true;
+  const syncAgyEnabled = agyCliSync?.syncAgyCliOnSwitch ?? (config?.syncAgyCliOnSwitch !== false);
+  const toggleHtml = `
+    <label class="tray-cli-toggle">
+      <span>${escapeHtml(t('同步更新 agy CLI 凭据'))}</span>
+      <input type="checkbox" id="tray-sync-agy-cli" ${syncAgyEnabled ? 'checked' : ''} />
+    </label>`;
+  if (!list.length) {
+    el('content').innerHTML = `${renderTraySwitchFlowBanner()}${toggleHtml}<div class="empty">${t('暂无已保存账号')}</div>`;
+  } else {
+    el('content').innerHTML = `
+      ${renderTraySwitchFlowBanner()}
+      ${renderTrayRecommendBanner()}
+      ${toggleHtml}
+      ${list.map(a => {
+        const isCurrent = a.id === accounts.activeId;
+        const pct = Number.isFinite(a.fiveHourRemaining) ? Math.round(a.fiveHourRemaining) : null;
+        const weekly = Number.isFinite(a.weeklyRemaining) ? Math.round(a.weeklyRemaining) : null;
+        const cooldown = a.standbyCooldown;
+        const hasExpectedReset = !isCurrent && (
+          cooldown?.expectedReset === true
+          || a.standbyRefreshStatus?.mode === 'snapshot_cooldown_elapsed'
+          || (Array.isArray(a.staleGroups) && a.staleGroups.length > 0)
+        );
+        const cooldownText = !isCurrent && !hasExpectedReset && cooldown?.state === 'cooling' && cooldown?.cooldownCountdown
+          ? cooldown.cooldownCountdown
+          : '';
+        const recommended = !isCurrent && recommend?.enabled && recommend?.bestCandidate?.id === a.id;
+        return `
+        <div class="card" style="margin-bottom:8px;padding:10px 12px;${isCurrent ? 'border-color:var(--accent)' : ''}">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <span style="font-size:12px;font-weight:600;flex:1;min-width:110px;overflow:hidden;text-overflow:ellipsis">${escapeHtml(maskEmail(a.email))}</span>
+            ${isCurrent
+              ? `<span class="badge">${t('当前')}</span>`
+              : `<button class="btn small primary" data-switch-restart="${escapeHtml(a.id)}" data-email="${escapeHtml(maskEmail(a.email))}" ${inFlight ? 'disabled' : ''}>${t('安全切换并重启')}</button>`}
+          </div>
+          ${(hasExpectedReset || cooldownText || recommended) ? `
+          <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:5px;">
+            ${hasExpectedReset ? `<span class="badge warn">${escapeHtml(t(cooldown?.recoveredFromDepletion ? '预计已重置（冷却已过）' : '预计已重置'))}</span>` : ''}
+            ${cooldownText ? `<span class="badge teal">${escapeHtml(t('冷却中 · 约'))} ${escapeHtml(cooldownText)}${escapeHtml(t('后重置'))}</span>` : ''}
+            ${recommended ? `<span class="badge pro">${escapeHtml(t('推荐备用'))}</span>` : ''}
+          </div>` : ''}
+          <div class="bar" style="margin-top:6px"><div class="${barClass(a.fiveHourRemaining / 100)}" style="width:${pct ?? 0}%"></div></div>
+          <div style="display:flex;align-items:center;justify-content:space-between;font-size:11px;color:var(--fg-faint);margin-top:3px">
+            <span>${t('5h 剩余')} ${pct === null ? '—' : pct + '%'}${weekly !== null ? ` · ${t('周剩余')} ${weekly}%` : ''}</span>
+            ${isCurrent ? '' : `<button class="btn small" style="padding:1px 7px;font-size:10px;" data-switch="${escapeHtml(a.id)}" data-email="${escapeHtml(maskEmail(a.email))}" ${inFlight ? 'disabled' : ''}>${t('仅切号')}</button>`}
+          </div>
+        </div>`;
+      }).join('')}`;
+  }
+  const agyCheck = el('tray-sync-agy-cli');
+  if (agyCheck) {
+    agyCheck.onchange = async () => {
+      agyCheck.disabled = true;
+      try {
+        const res = await invoke('agy_cli_sync_set', { enabled: agyCheck.checked });
+        agyCliSync = { ...(agyCliSync ?? {}), syncAgyCliOnSwitch: res.syncAgyCliOnSwitch === true };
+        if (config) config.syncAgyCliOnSwitch = res.syncAgyCliOnSwitch === true;
+      } catch (e) {
+        el('conn').textContent = e.message;
+        agyCheck.checked = !agyCheck.checked;
+      } finally {
+        agyCheck.disabled = false;
+      }
+    };
+  }
+  bindTraySwitchRestartButtons();
   for (const btn of el('content').querySelectorAll('[data-switch]')) {
     btn.onclick = async () => {
+      if (switchFlow?.inFlight) return;
       const targetLabel = btn.dataset.email || btn.dataset.switch || '';
       if (!window.confirm(`${t('确认切换账号？请先退出 Antigravity 再继续。')}${targetLabel ? `\n${targetLabel}` : ''}`)) return;
       btn.disabled = true;
@@ -272,6 +433,10 @@ async function refresh() {
     config = await invoke('config_get');
     setPrivacyMasked(config?.privacyMaskEnabled === true);
     hudStatus = await invoke('hud_status').catch(() => hudStatus);
+    recommend = await invoke('auto_switch_recommend').catch(() => recommend);
+    agyCliSync = await invoke('agy_cli_sync_get').catch(() => agyCliSync);
+    const flowRes = await invoke('account_switch_flow_status').catch(() => null);
+    if (flowRes?.flow) switchFlow = flowRes.flow;
     applyLang();
   } catch {}
 }
@@ -304,6 +469,11 @@ window.agbox.onPrivacyMask?.(enabled => {
 window.agbox.onHudStatus?.(st => {
   hudStatus = st;
   applyLang();
+});
+window.agbox.onSwitchFlowStatus?.(flow => {
+  switchFlow = flow;
+  if (flow?.message) el('conn').textContent = flow.message;
+  render();
 });
 document.addEventListener('click', e => {
   const menu = el('tray-menu');

@@ -317,11 +317,101 @@ export function createRouter(backend: Backend, hud?: HudService, hooks: RouterHo
       return { appRunning: running, switchSupported: backend.target.supportsAccountSwitch };
     },
     account_switch: async (p) => {
-      const result = await backend.switchService.switchAccount(String(p?.id), p?.target === 'app' ? 'app' : 'all');
+      const cfg = await backend.config().catch(() => null);
+      const syncCli = typeof p?.syncAgyCli === 'boolean' ? p.syncAgyCli : cfg?.syncAgyCliOnSwitch !== false;
+      const result = await backend.switchService.switchAccount(
+        String(p?.id),
+        p?.target === 'app' ? 'app' : 'all',
+        { syncCli },
+      );
       await backend.syncAccountContextToUsage({ forceProbe: false }).catch(() => {});
       backend.usageManager.invalidateCache();
       return result as unknown as Record<string, unknown>;
     },
+    account_switch_and_restart: async (p) => {
+      const id = String(p?.id ?? '').trim();
+      if (!id) throw new Error('缺少目标账号 ID');
+      const cfg = await backend.config().catch(() => null);
+      const rawTimeout = Number(p?.waitExitTimeoutMs);
+      const waitExitTimeoutMs = Number.isFinite(rawTimeout) && rawTimeout >= 1000 && rawTimeout <= 120_000
+        ? Math.floor(rawTimeout)
+        : undefined;
+      let splashToken: number | undefined;
+      const result = await backend.switchAccountAndRestart(id, {
+        waitExitTimeoutMs,
+        ...(typeof p?.syncAgyCli === 'boolean' ? { syncAgyCli: p.syncAgyCli } : {}),
+        onBeforeLaunch: async () => {
+          if (cfg?.bootSplash !== false) {
+            splashToken = await hooks.onAntigravityLaunching?.();
+          }
+        },
+        onLaunchFailed: () => {
+          hooks.onAntigravityLaunchFailed?.(splashToken);
+        },
+        onAfterRelaunch: async () => {
+          if (hud) await hud.reapply().catch(() => {});
+        },
+      });
+      // 脱敏结果中的本机绝对路径（仅保留路径计数与脱敏提示）
+      const safeCliSync = result.cliSync
+        ? {
+            status: result.cliSync.status,
+            enabled: result.cliSync.enabled,
+            syncedCount: result.cliSync.syncedPaths.length,
+            skippedCount: result.cliSync.skippedPaths.length,
+            keychainSynced: result.cliSync.keychainSynced,
+            message: redactWindowsPaths(result.cliSync.message, '[路径]'),
+            warnings: result.cliSync.warnings.map(w => ({
+              code: w.code,
+              message: redactWindowsPaths(w.message, '[路径]'),
+            })),
+          }
+        : null;
+      return {
+        flowOk: result.ok,
+        aborted: result.aborted,
+        switched: result.switched,
+        relaunched: result.relaunched,
+        stage: result.stage,
+        reason: result.reason ?? null,
+        switchedTo: result.switchedTo ?? null,
+        remainingPids: result.remainingPids ?? [],
+        cliSync: safeCliSync,
+        warnings: result.warnings.map(w => redactWindowsPaths(w, '[路径]')),
+        message: redactWindowsPaths(result.message, '[路径]'),
+        ...(result.error ? { flowError: redactWindowsPaths(result.error, '[路径]') } : {}),
+        status: {
+          ...result.status,
+          cliSync: safeCliSync,
+          warnings: result.status.warnings.map(w => redactWindowsPaths(w, '[路径]')),
+          message: redactWindowsPaths(result.status.message, '[路径]'),
+          error: result.status.error ? redactWindowsPaths(result.status.error, '[路径]') : null,
+        },
+      };
+    },
+    account_switch_flow_status: async () => {
+      const flow = backend.getSwitchFlowStatus();
+      return {
+        flow: {
+          ...flow,
+          cliSync: flow.cliSync
+            ? {
+                status: flow.cliSync.status,
+                enabled: flow.cliSync.enabled,
+                syncedCount: flow.cliSync.syncedPaths.length,
+                skippedCount: flow.cliSync.skippedPaths.length,
+                keychainSynced: flow.cliSync.keychainSynced,
+                message: redactWindowsPaths(flow.cliSync.message, '[路径]'),
+              }
+            : null,
+          warnings: flow.warnings.map(w => redactWindowsPaths(w, '[路径]')),
+          message: redactWindowsPaths(flow.message, '[路径]'),
+          error: flow.error ? redactWindowsPaths(flow.error, '[路径]') : null,
+        },
+      };
+    },
+    agy_cli_sync_get: async () => backend.getAgyCliSyncConfig(),
+    agy_cli_sync_set: async (p) => backend.setAgyCliSyncEnabled(p?.enabled === true),
     account_switch_rollback: async () => {
       const result = await backend.switchService.rollback();
       await backend.syncAccountContextToUsage({ forceProbe: false }).catch(() => {});

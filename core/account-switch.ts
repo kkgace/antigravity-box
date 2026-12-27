@@ -1205,8 +1205,9 @@ export class AccountSwitchService {
     }
     if (firstError !== null) throw firstError;
   }
-  async switchAccount(id: string, target = 'all') {
+  async switchAccount(id: string, target = 'all', options?: { syncCli?: boolean }) {
     if (!['all', 'app'].includes(target)) throw new Error(bt('switch.err.desktop_only'));
+    const shouldSyncCli = options?.syncCli !== false;
     return this.locked(async () => {
       await this.guardStopped();
       await this.reconcileRollback();
@@ -1234,7 +1235,9 @@ export class AccountSwitchService {
         this.manager.invalidateRuntimeCaches?.();
         await this.manager.recordAutoSwitchChoice(acc.id).catch(() => {});
         // P1-03: 先执行同源 agy CLI 凭据同步，再将事务日志置为 complete，防止中途中断导致终态失真。
-        const cliSync = await this.syncExistingCliCredentials(activeCliPayload);
+        const cliSync = shouldSyncCli
+          ? await this.syncExistingCliCredentials(activeCliPayload)
+          : { syncedPaths: [] as string[], warnings: [] as string[] };
         await this.writeJournalFile({
           ...activeJournal,
           status: 'complete',
@@ -1300,7 +1303,7 @@ export class AccountSwitchService {
         switchFilesWithDigest = filesWithDigest;
         const cliPayload = buildGoOauthPayload(acc);
         switchCliPayload = cliPayload;
-        const cliSnapshots = await this.snapshotExistingCliCredentials(cliPayload, acc);
+        const cliSnapshots = shouldSyncCli ? await this.snapshotExistingCliCredentials(cliPayload, acc) : [];
         const preparedJournal: Journal = { version: 1, status: 'pending', before, after, afterDigest, files: filesWithDigest, cliSnapshots, keychainBefore, keychainAfter, keychainAfterDigest, at: new Date().toISOString() };
         if (previous) await this.archivePreviousJournal(previous);
         await this.writeJournalFile(preparedJournal);

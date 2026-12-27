@@ -399,3 +399,33 @@ body.tray-body { background: var(--bg); padding: 14px; overflow-y: auto; display
 .conv-actions { display: flex; gap: 5px; align-items: center; flex-wrap: nowrap; white-space: nowrap; }
 .conv-toast { font-size: 12px; color: var(--good); font-weight: 500; }
 .conv-toast.err { color: var(--bad, #d93025); }
+
+/* P0-2 一键安全切换重连进度条与阶段指示 */
+.switch-flow-card {
+  background: var(--bg-card); border: 1px solid var(--accent); border-radius: var(--radius);
+  padding: 12px 14px; margin-bottom: 14px; font-size: 12px;
+}
+.switch-flow-card.aborted { border-color: var(--warn); background: rgba(226, 163, 54, 0.08); }
+.switch-flow-card.failed { border-color: var(--bad); background: rgba(217, 48, 37, 0.08); }
+.switch-flow-card.completed { border-color: var(--good); background: rgba(26, 154, 92, 0.08); }
+.switch-flow-head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; flex-wrap: wrap; }
+.switch-flow-steps { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 8px; }
+.switch-flow-step {
+  padding: 2px 8px; border-radius: 999px; font-size: 11px;
+  background: var(--bg-hover); color: var(--fg-muted);
+}
+.switch-flow-step.done { background: var(--good-soft); color: var(--good); font-weight: 600; }
+.switch-flow-step.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+.switch-flow-msg { color: var(--fg); margin-top: 6px; line-height: 1.45; }
+.switch-flow-warns { margin: 6px 0 0; padding-left: 16px; color: var(--warn); font-size: 11px; line-height: 1.5; }
+.tray-recommend-banner {
+  display: flex; flex-direction: column; gap: 6px;
+  background: rgba(26, 154, 92, 0.1); border: 1px solid var(--good); border-radius: 10px;
+  padding: 8px 10px; margin-bottom: 8px; font-size: 12px;
+}
+.tray-recommend-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.tray-cli-toggle {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 7px 10px; margin-bottom: 8px; border-radius: 8px;
+  background: var(--bg-card); border: 1px solid var(--border); font-size: 12px;
+}

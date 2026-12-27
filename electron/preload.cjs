@@ -23,4 +23,10 @@ contextBridge.exposeInMainWorld('agbox', {
     ipcRenderer.on('agbox:privacy-mask', listener);
     return () => ipcRenderer.removeListener('agbox:privacy-mask', listener);
   },
+  // 一键安全切号重连流阶段进度推送（主进程 → 渲染层单向广播）。
+  onSwitchFlowStatus: (callback) => {
+    const listener = (_event, status) => { try { callback(status); } catch { /* 渲染层异常不回流主进程 */ } };
+    ipcRenderer.on('agbox:switch-flow-status', listener);
+    return () => ipcRenderer.removeListener('agbox:switch-flow-status', listener);
+  },
 });

@@ -8,7 +8,17 @@ import { randomUUID, createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { atomicJson, commitAccountAndIndex, recoverAccountCommit, commitFileSet, recoverFileSet, sanitizeError } from './files.js';
 import { ReentrantMutex } from './mutex.js';
-import { validateAccountPolicy } from './account-policy.js';
+import {
+  buildNoCandidatesReason,
+  buildStandbyRecommendationReason,
+  compareStandbyCandidateScores,
+  computeStandbyCooldownEstimate,
+  findSoonestCoolingStandby,
+  scoreStandbyCandidate,
+  validateAccountPolicy,
+  type SoonestCoolingCandidate,
+  type StandbyRecommendationScore,
+} from './account-policy.js';
 import { withProcessLease } from './process-lock.js';
 import {
   ANTIGRAVITY_DESKTOP_EMAIL_VSCDB_KEYS,
@@ -1320,11 +1330,13 @@ export class AccountsManager {
   /**
    * 智能挑选最佳切号候选账号（高阶订阅 ULTRA > PRO > FREE 优先，杜绝把免费账号优先推荐于 PRO 账号之上）
    */
-  async selectBestAccount(config?: Partial<AutoSwitchConfig> & Record<string, any>, options?: { currentId?:string; currentEmail?:string; currentQuota?:QuotaData }): Promise<{
+  async selectBestAccount(config?: Partial<AutoSwitchConfig> & Record<string, any>, options?: { currentId?:string; currentEmail?:string; currentQuota?:QuotaData; nowMs?: number }): Promise<{
     currentAccount: Account | null;
     bestCandidate: Account | null;
     shouldSwitch: boolean;
     reason: string;
+    bestCandidateScore?: StandbyRecommendationScore | null;
+    soonestCoolingCandidate?: SoonestCoolingCandidate | null;
   }> {
     if (config !== undefined) validateAccountPolicy(config);
     const savedCfg = await this.getAutoSwitchConfig();
@@ -1341,13 +1353,23 @@ export class AccountsManager {
         bestCandidate: null,
         shouldSwitch: false,
         reason: bt('accounts.recommend.disabled'),
+        bestCandidateScore: null,
+        soonestCoolingCandidate: null,
       };
     }
 
     if (!currentAccount) {
-      return { currentAccount: null, bestCandidate: null, shouldSwitch: false, reason: bt('accounts.recommend.no_current') };
+      return {
+        currentAccount: null,
+        bestCandidate: null,
+        shouldSwitch: false,
+        reason: bt('accounts.recommend.no_current'),
+        bestCandidateScore: null,
+        soonestCoolingCandidate: null,
+      };
     }
 
+    const nowMs = options?.nowMs ?? Date.now();
     const effectiveModel = resolveEffectiveMonitoredModel(currentAccount, cfg.monitored_model);
     const currentRem = this.getAccountRemaining(currentAccount, effectiveModel);
     const isLow = currentRem !== null && currentRem <= cfg.reserve_percentage;
@@ -1363,9 +1385,13 @@ export class AccountsManager {
     }
 
     // Filter valid & evaluate each candidate across fresh / snapshot / cooldown_elapsed tiers
-    const nowMs = Date.now();
     const staleAfterSeconds = this.getConfiguredQuotaStaleSeconds();
-    type ScoredCandidate = { acc: Account; evalResult: StandbyCandidateEvaluation; tierRank: number };
+    type ScoredCandidate = {
+      acc: Account;
+      evalResult: StandbyCandidateEvaluation;
+      tierRank: number;
+      scored: StandbyRecommendationScore;
+    };
     const allValidScored: ScoredCandidate[] = [];
     for (const acc of candidates) {
       const evalResult = evaluateStandbyCandidate(acc, cfg.monitored_model, {
@@ -1374,15 +1400,30 @@ export class AccountsManager {
         minPercentage: cfg.candidate_min_percentage,
       });
       if (!evalResult) continue;
-      allValidScored.push({ acc, evalResult, tierRank: this.subscriptionTierRank(acc) });
+      const tierRank = this.subscriptionTierRank(acc);
+      const cooldown = computeStandbyCooldownEstimate(acc, { isActive: false, nowMs });
+      const scored = scoreStandbyCandidate({
+        accountId: acc.id,
+        tierRank,
+        evaluationTier: evalResult.tier,
+        remaining: evalResult.remaining,
+        earliestResetMs: evalResult.earliestResetMs,
+        cooldown,
+        nowMs,
+      });
+      allValidScored.push({ acc, evalResult, tierRank, scored });
     }
+
+    const soonestCoolingCandidate = findSoonestCoolingStandby(candidates, nowMs);
 
     if (allValidScored.length === 0) {
       return {
         currentAccount,
         bestCandidate: null,
         shouldSwitch: false,
-        reason: bt('accounts.recommend.no_candidates'),
+        reason: buildNoCandidatesReason(soonestCoolingCandidate),
+        bestCandidateScore: null,
+        soonestCoolingCandidate,
       };
     }
 
@@ -1416,47 +1457,33 @@ export class AccountsManager {
         bestItem = validScored[0]!;
       }
     } else {
-      // Priority: 先按套餐等级（ULTRA > PRO > 待确认 > FREE）降序，同等级按 fresh(rem desc) > snapshot(rem desc) > cooldown_elapsed(earliestResetMs asc)
-      const tierPriority = (tier: StandbyCandidateEvaluation['tier']): number =>
-        tier === 'fresh' ? 0 : tier === 'snapshot' ? 1 : 2;
-      validScored.sort((a, b) => {
-        const tierDiff = b.tierRank - a.tierRank;
-        if (tierDiff !== 0) return tierDiff;
-        const kindDiff = tierPriority(a.evalResult.tier) - tierPriority(b.evalResult.tier);
-        if (kindDiff !== 0) return kindDiff;
-        if (a.evalResult.tier === 'cooldown_elapsed') {
-          return (a.evalResult.earliestResetMs ?? Number.MAX_SAFE_INTEGER)
-            - (b.evalResult.earliestResetMs ?? Number.MAX_SAFE_INTEGER);
-        }
-        return (b.evalResult.remaining ?? 0) - (a.evalResult.remaining ?? 0);
-      });
+      // Priority: 融合套餐等级、采样新鲜度、历史余量与 resetTime 冷却恢复状态的统一评分排序
+      validScored.sort((a, b) => compareStandbyCandidateScores(a.scored, b.scored));
       bestItem = validScored[0]!;
     }
 
     const best = bestItem.acc;
-    const bestRem = bestItem.evalResult.remaining ?? 0;
     const bestDisplay = best.name ? `${best.name} (${best.email})` : best.email;
     // 当前为 PRO/ULTRA 而唯一候选为 FREE 时，除非当前账号已彻底耗尽（0%），否则不主动触发向免费账号的降级推荐
     const isDowngradeToFree = this.subscriptionTierRank(currentAccount) >= 2 && this.subscriptionTierRank(best) < 2;
     const effectiveShouldSwitch = isLow && (!isDowngradeToFree || (currentRem !== null && currentRem <= 0));
 
-    const switchReason = !effectiveShouldSwitch
-      ? isLow && isDowngradeToFree
-        ? bt('accounts.recommend.only_free')
-        : currentRem === null
-        ? bt('accounts.recommend.unknown')
-        : bt('accounts.recommend.sufficient', { currentRem })
-      : bestItem.evalResult.tier === 'cooldown_elapsed'
-      ? bt('accounts.recommend.should_switch_reset', { currentRem, bestDisplay })
-      : bestItem.evalResult.tier === 'snapshot'
-      ? bt('accounts.recommend.should_switch_snapshot', { currentRem, bestDisplay, bestRem })
-      : bt('accounts.recommend.should_switch', { currentRem, bestDisplay, bestRem });
+    const switchReason = buildStandbyRecommendationReason({
+      effectiveShouldSwitch,
+      isLow,
+      isDowngradeToFree,
+      currentRem,
+      bestDisplay,
+      bestScore: bestItem.scored,
+    });
 
     return {
       currentAccount,
       bestCandidate: best,
       shouldSwitch: effectiveShouldSwitch,
       reason: switchReason,
+      bestCandidateScore: bestItem.scored,
+      soonestCoolingCandidate,
     };
   }
 

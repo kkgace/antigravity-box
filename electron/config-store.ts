@@ -28,6 +28,7 @@ export interface RuntimePreferencesData {
   quotaResetNotifyEnabled?: boolean;
   dailyBudgetUsd?: number;
   hotkeyEnabled?: boolean;
+  syncAgyCliOnSwitch?: boolean;
 }
 
 export interface ConfigJsonPatch {
@@ -56,6 +57,7 @@ export const ALLOWED_RUNTIME_PREFERENCE_KEYS: ReadonlySet<string> = new Set([
   'quotaResetNotifyEnabled',
   'dailyBudgetUsd',
   'hotkeyEnabled',
+  'syncAgyCliOnSwitch',
 ]);
 
 export const ALLOWED_CONFIG_JSON_PATCH_KEYS: ReadonlySet<string> = new Set([
@@ -105,6 +107,7 @@ export function sanitizeRuntimePreferencesPatch(
   if (typeof raw.notificationsEnabled === 'boolean') out.notificationsEnabled = raw.notificationsEnabled;
   if (typeof raw.quotaResetNotifyEnabled === 'boolean') out.quotaResetNotifyEnabled = raw.quotaResetNotifyEnabled;
   if (typeof raw.hotkeyEnabled === 'boolean') out.hotkeyEnabled = raw.hotkeyEnabled;
+  if (typeof raw.syncAgyCliOnSwitch === 'boolean') out.syncAgyCliOnSwitch = raw.syncAgyCliOnSwitch;
 
   if (typeof raw.quotaRefreshIntervalMinutes === 'number' && Number.isFinite(raw.quotaRefreshIntervalMinutes)) {
     out.quotaRefreshIntervalMinutes = Math.max(0, Math.min(1440, raw.quotaRefreshIntervalMinutes));

@@ -16,6 +16,13 @@ import {
 } from '../core/application-target.js';
 import { AccountsManager, getGoogleClientId, getGoogleClientSecret, type Account } from '../core/accounts.js';
 import { AccountSwitchService } from '../core/account-switch.js';
+import {
+  AccountSwitchFlowOrchestrator,
+  type AccountSwitchFlowResult,
+  type AccountSwitchFlowStatus,
+} from '../core/account-switch-flow.js';
+import { probeAgyCliTargets } from '../core/agy-cli-sync.js';
+import { computeStandbyCooldownEstimate } from '../core/account-policy.js';
 import { UsageStatsManager } from '../core/usage.js';
 import { CacheMaintenance } from '../core/maintenance.js';
 import { GoogleAccountLogin } from '../core/account-oauth.js';
@@ -128,6 +135,7 @@ export class Backend {
   accountsManager: AccountsManager;
   usageManager: UsageStatsManager;
   switchService: AccountSwitchService;
+  switchFlow: AccountSwitchFlowOrchestrator;
   maintenance: CacheMaintenance;
   oauthLogin: GoogleAccountLogin;
   readonly conversationSearchIndex: ConversationSearchIndex;
@@ -142,6 +150,7 @@ export class Backend {
 
   /** 由 Electron 壳层注入的回调函数：实时更新统计或 HUD 刷新。 */
   onRuntimePreferencesChanged: (() => void) | null = null;
+  onSwitchFlowProgress: ((status: AccountSwitchFlowStatus) => void) | null = null;
   remoteSessionsProvider: (() => RemoteSessionState[]) | null = null;
 
   /** 探测到的 Antigravity 安装版本号（单次懒加载，未安装返回空字符串）。 */
@@ -186,7 +195,28 @@ export class Backend {
       stateDir: this.stateDir,
       profile: this.target.profile,
       target: this.target,
+      geminiDir: this.geminiDir,
     });
+    this.switchFlow = new AccountSwitchFlowOrchestrator(
+      {
+        appPath: this.target.appPath,
+        stateDir: this.stateDir,
+        geminiDir: this.geminiDir,
+        onProgress: (flowStatus) => {
+          this.onSwitchFlowProgress?.(flowStatus);
+        },
+      },
+      {
+        switchAccount: (id, target, opts) => this.switchService.switchAccount(id, target ?? 'all', opts),
+        getAccount: (id) => this.accountsManager.getAccount(id),
+        getRecoveryInfo: () => this.switchService.recoveryInfo(),
+        buildLaunchOptions: () => this.buildLaunchProxyOptions(),
+        invalidateCaches: () => {
+          this.invalidateProbeCache();
+          this.usageManager.invalidateCache();
+        },
+      },
+    );
     this.maintenance = new CacheMaintenance(
       this.target.profile,
       undefined,
@@ -361,15 +391,20 @@ export class Backend {
         .map(s => s.environmentId);
 
       const acc: Account = { ...saved, quota: mergedQuota };
+      const isCurrent = summary.id === effectiveActiveId;
       const projected = projectAccountForIpcNormalized(acc, this.accountsManager, {
         nowMs: listNowMs,
-        isActive: summary.id === effectiveActiveId,
+        isActive: isCurrent,
         activeRemoteEnvIds,
         includeOverviewFields: true,
         formatResetTime,
         revisionWithReadiness: true,
       });
-      return { id: acc.id, ...(projected ?? {}) };
+      const standbyCooldown = computeStandbyCooldownEstimate(acc, {
+        isActive: isCurrent,
+        nowMs: listNowMs,
+      });
+      return { id: acc.id, ...(projected ?? {}), standbyCooldown };
     }));
 
     accountsWithQuota.sort((a, b) => {
@@ -835,6 +870,7 @@ export class Backend {
         ? Math.round(Number(configured.dailyBudgetUsd) * 100) / 100
         : 0,
       hotkeyEnabled: configured.hotkeyEnabled !== false,
+      syncAgyCliOnSwitch: configured.syncAgyCliOnSwitch !== false,
       autoSwitch,
       autoRemotePricingSync: pricePrefs?.enabled === true,
       proxy,
@@ -896,6 +932,7 @@ export class Backend {
     });
     const cfg = await this.accountsManager.getAutoSwitchConfig().catch(() => null);
     const best = result.bestCandidate;
+    const bestScore = result.bestCandidateScore ?? null;
     return {
       enabled: cfg?.enabled ?? false,
       shouldSwitch: result.shouldSwitch,
@@ -907,8 +944,75 @@ export class Backend {
         email: best.email,
         name: best.name ?? null,
         remaining: this.accountsManager.getAccountRemaining(best, cfg?.monitored_model ?? 'all'),
+        evaluationTier: bestScore?.evaluationTier ?? null,
+        score: bestScore?.score ?? null,
+        cooldown: bestScore?.cooldown ?? computeStandbyCooldownEstimate(best, { isActive: false }),
       } : null,
+      soonestCoolingCandidate: result.soonestCoolingCandidate ?? null,
     };
+  }
+
+  /** 读取 agy CLI 联动同步开关与本机探测摘要（脱敏，不含任何凭据或本机绝对路径）。 */
+  async getAgyCliSyncConfig(): Promise<{
+    syncAgyCliOnSwitch: boolean;
+    detected: boolean;
+    safeTargetCount: number;
+  }> {
+    await this.ensurePreferencesReady();
+    const prefs = await this.configStore.readRuntimePreferences();
+    const probe = await probeAgyCliTargets({ geminiDir: this.geminiDir }).catch(() => ({
+      detected: false,
+      safeTargetCount: 0,
+      targets: [],
+    }));
+    return {
+      syncAgyCliOnSwitch: prefs.syncAgyCliOnSwitch !== false,
+      detected: probe.detected,
+      safeTargetCount: probe.safeTargetCount,
+    };
+  }
+
+  /** 更新切号时是否联动同步 agy CLI 凭据的偏好开关。 */
+  async setAgyCliSyncEnabled(enabled: boolean): Promise<{ syncAgyCliOnSwitch: boolean }> {
+    const cfg = await this.savePreferences({ syncAgyCliOnSwitch: enabled === true });
+    return { syncAgyCliOnSwitch: cfg.syncAgyCliOnSwitch !== false };
+  }
+
+  /** 读取当前一键切号重连编排状态快照。 */
+  getSwitchFlowStatus(): AccountSwitchFlowStatus {
+    return this.switchFlow.getStatus();
+  }
+
+  /** 执行一键「安全切换并重启」五阶段编排流（优雅退出 → 等待清退 → 事务切号 → 同步 agy CLI → 调试端口重启）。 */
+  async switchAccountAndRestart(
+    accountId: string,
+    options?: {
+      waitExitTimeoutMs?: number;
+      syncAgyCli?: boolean;
+      onBeforeLaunch?: () => Promise<void> | void;
+      onLaunchFailed?: () => Promise<void> | void;
+      onAfterRelaunch?: () => Promise<void> | void;
+    },
+  ): Promise<AccountSwitchFlowResult> {
+    await this.ensurePreferencesReady();
+    const prefs = await this.configStore.readRuntimePreferences();
+    const syncAgyCli = typeof options?.syncAgyCli === 'boolean'
+      ? options.syncAgyCli
+      : prefs.syncAgyCliOnSwitch !== false;
+    const result = await this.switchFlow.execute({
+      targetAccountId: accountId,
+      syncAgyCli,
+      waitExitTimeoutMs: options?.waitExitTimeoutMs,
+      onBeforeLaunch: options?.onBeforeLaunch,
+      onLaunchFailed: options?.onLaunchFailed,
+      onAfterRelaunch: options?.onAfterRelaunch,
+    });
+    if (result.switched) {
+      this.invalidateProbeCache();
+      await this.syncAccountContextToUsage({ forceProbe: false }).catch(() => {});
+      this.usageManager.invalidateCache();
+    }
+    return result;
   }
 
   /** AntigravityBox 扩展 — 把所有已保存账号的当前配额余量落入本地历史（JSONL），供总览页 24h/7d 曲线使用。 */

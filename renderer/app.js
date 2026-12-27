@@ -33,6 +33,8 @@ const state = {
   usagePeriodPopover: false,
   config: null,
   recommend: null,
+  switchFlow: null,
+  agyCliSync: null,
   quotaCollapsed: null,
   quotaHistoryRange: 24,
   convQuery: '',
@@ -1041,10 +1043,129 @@ function openManageAccountsModal() {
   }
 }
 
+function renderSwitchFlowBannerHtml(flow) {
+  if (!flow || !flow.stage || flow.stage === 'idle') return '';
+  const stageClass = flow.stage === 'aborted'
+    ? 'aborted'
+    : flow.stage === 'failed'
+      ? 'failed'
+      : flow.stage === 'completed'
+        ? 'completed'
+        : '';
+  const badgeText = flow.stage === 'aborted'
+    ? t('流程已中止（未强杀）')
+    : flow.stage === 'failed'
+      ? t('切换未完成')
+      : flow.stage === 'completed'
+        ? t('切换已完成')
+        : t('一键切换进度');
+  const badgeStyle = flow.stage === 'aborted'
+    ? 'warn'
+    : flow.stage === 'completed'
+      ? 'pro'
+      : '';
+  const steps = [
+    [1, t('优雅退出')],
+    [2, t('等待进程清退')],
+    [3, t('事务切号')],
+    [4, t('同步 agy CLI')],
+    [5, t('重启连接')],
+  ];
+  const curIdx = Number(flow.stageIndex ?? 0);
+  const pct = Math.max(0, Math.min(100, Math.round(Number(flow.progressPct ?? 0))));
+  const warns = Array.isArray(flow.warnings) ? flow.warnings : [];
+  return `
+    <div class="switch-flow-card ${stageClass}">
+      <div class="switch-flow-head">
+        <span class="badge ${badgeStyle}">${escapeHtml(badgeText)}</span>
+        ${flow.targetEmail ? `<span style="font-weight:600">${escapeHtml(maskEmail(flow.targetEmail))}</span>` : ''}
+        <span style="margin-left:auto;color:var(--fg-muted)">${pct}%</span>
+      </div>
+      <div class="switch-flow-steps">
+        ${steps.map(([idx, label]) => {
+          const cls = flow.stage === 'completed' || idx < curIdx
+            ? 'done'
+            : (idx === curIdx && flow.inFlight ? 'active' : '');
+          return `<span class="switch-flow-step ${cls}">${idx}. ${escapeHtml(label)}</span>`;
+        }).join('')}
+      </div>
+      <div class="bar"><div class="${flow.stage === 'aborted' ? 'warn' : flow.stage === 'failed' ? 'bad' : flow.stage === 'completed' ? 'good' : ''}" style="width:${pct}%"></div></div>
+      ${flow.message ? `<div class="switch-flow-msg">${escapeHtml(flow.message)}</div>` : ''}
+      ${warns.length ? `<ul class="switch-flow-warns">${warns.map(w => `<li>${t('非致命提示：')}${escapeHtml(w)}</li>`).join('')}</ul>` : ''}
+    </div>`;
+}
+
+function updateSwitchFlowBannerInPlace() {
+  const host = el('ac-switch-flow');
+  if (host) {
+    host.innerHTML = renderSwitchFlowBannerHtml(state.switchFlow);
+  }
+  const inFlight = state.switchFlow?.inFlight === true;
+  const page = el('page-accounts');
+  if (page) {
+    for (const btn of page.querySelectorAll('[data-switch-restart], [data-switch]')) {
+      btn.disabled = inFlight;
+    }
+  }
+}
+
+async function triggerSafeSwitchAndRestart(targetId, targetEmail) {
+  if (state.switchFlow?.inFlight) return;
+  const confirmBody = `${t('将安全切换账号并重启 Antigravity。\n\n请先保存 Antigravity 中未保存的工作；确认后将温和发送关闭请求（绝不强杀），等待进程完全退出后执行四阶段事务切号，并带调试端口重新启动。')}${targetEmail ? `\n\n${targetEmail}` : ''}`;
+  if (!window.confirm(confirmBody)) return;
+  state.switchFlow = {
+    inFlight: true,
+    targetAccountId: targetId,
+    targetEmail: targetEmail || null,
+    stage: 'graceful_quit',
+    stageIndex: 1,
+    totalStages: 5,
+    progressPct: 8,
+    message: t('安全切换进行中…'),
+    warnings: [],
+  };
+  updateSwitchFlowBannerInPlace();
+  try {
+    const res = await invoke('account_switch_and_restart', { id: targetId });
+    if (res?.status) {
+      state.switchFlow = res.status;
+    } else {
+      state.switchFlow = {
+        ...state.switchFlow,
+        inFlight: false,
+        stage: res?.aborted ? 'aborted' : (res?.flowOk ? 'completed' : 'failed'),
+        progressPct: res?.flowOk ? 100 : (state.switchFlow?.progressPct ?? 0),
+        message: res?.message || res?.flowError || '',
+        warnings: Array.isArray(res?.warnings) ? res.warnings : [],
+      };
+    }
+    await Promise.all([
+      refreshAccounts().catch(() => {}),
+      refreshRecommend().catch(() => {}),
+      refreshAgyCliSync().catch(() => {}),
+    ]);
+  } catch (error) {
+    state.switchFlow = {
+      ...(state.switchFlow ?? {}),
+      inFlight: false,
+      stage: 'failed',
+      message: `${t('切换失败:')}${error.message}`,
+      warnings: [],
+    };
+  }
+  await renderAccounts();
+}
+
+async function refreshAgyCliSync() {
+  state.agyCliSync = await invoke('agy_cli_sync_get').catch(() => state.agyCliSync);
+}
+
 async function renderAccounts() {
   const root = el('page-accounts');
   const data = state.accounts;
   const recovery = data?.recovery;
+  const syncAgyEnabled = state.agyCliSync?.syncAgyCliOnSwitch ?? (state.config?.syncAgyCliOnSwitch !== false);
+  const cliDetected = state.agyCliSync?.detected === true;
   if (state.quotaCollapsed === null) {
     try { state.quotaCollapsed = localStorage.getItem('agbox.quotaCollapsed') === '1'; } catch { state.quotaCollapsed = false; }
   }
@@ -1052,6 +1173,7 @@ async function renderAccounts() {
     <h1>${t('账号')}</h1>
     <p class="page-sub">${t('多账号保存与安全切换 · 绝不后台强杀 Antigravity')}</p>
     ${recovery?.pending ? `<div class="error-box">${t('上一次切换未正常完成（')}${escapeHtml(recovery.status)}${t('）— 请先在下方撤销恢复。')}</div>` : ''}
+    <div id="ac-switch-flow">${renderSwitchFlowBannerHtml(state.switchFlow)}</div>
     <div class="card">
       <div style="display:flex;gap:10px;margin-bottom:8px;flex-wrap:wrap;">
         <button class="btn primary" id="ac-save-current">${t('保存当前账号…')}</button>
@@ -1060,6 +1182,16 @@ async function renderAccounts() {
         <div style="flex:1"></div>
         <button class="btn" id="ac-collapse">${t(state.quotaCollapsed ? '展开配额' : '收起配额')}</button>
         <button class="btn" id="ac-reload">${t('重新加载')}</button>
+      </div>
+      <div class="setting-row" style="padding:8px 0 10px;margin-bottom:10px;border-bottom:1px solid var(--border);">
+        <div class="info">
+          <div class="title" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:13px;">
+            <span>${t('同步更新 agy CLI 凭据')}</span>
+            <span class="badge ${cliDetected ? 'pro' : 'free'}">${escapeHtml(cliDetected ? t('已检测到 agy CLI 凭据') : t('未检测到 agy CLI（将自动跳过）'))}</span>
+          </div>
+          <div class="desc">${t('切号时自动联动同步本机已存在的 agy CLI 凭据文件（未安装 CLI 时自动跳过，不影响桌面切号）')}</div>
+        </div>
+        <label class="switch"><input type="checkbox" id="ac-sync-agy-cli" ${syncAgyEnabled ? 'checked' : ''} /><span class="slider"></span></label>
       </div>
       <div id="ac-list">${accountCards(data)}</div>
       <div style="font-size:12px;color:var(--fg-faint);margin-top:10px;">${t('同步提示：可使用 agy accounts sync 命令同步 CLI 账号状态')}</div>
@@ -1090,8 +1222,7 @@ async function renderAccounts() {
     await renderAccounts();
   });
   el('ac-reload').onclick = () => runWithSpinner('ac-reload', async () => {
-    await refreshAccounts();
-    await refreshRecommend();
+    await Promise.all([refreshAccounts(), refreshRecommend(), refreshAgyCliSync()]);
     await renderAccounts();
   });
   el('ac-collapse').onclick = async () => {
@@ -1099,12 +1230,33 @@ async function renderAccounts() {
     try { localStorage.setItem('agbox.quotaCollapsed', state.quotaCollapsed ? '1' : '0'); } catch {}
     await renderAccounts();
   };
+  const agyToggle = el('ac-sync-agy-cli');
+  if (agyToggle) {
+    agyToggle.onchange = async () => {
+      agyToggle.disabled = true;
+      try {
+        const res = await invoke('agy_cli_sync_set', { enabled: agyToggle.checked });
+        state.agyCliSync = { ...(state.agyCliSync ?? {}), syncAgyCliOnSwitch: res.syncAgyCliOnSwitch === true };
+        if (state.config) state.config.syncAgyCliOnSwitch = res.syncAgyCliOnSwitch === true;
+      } catch (error) {
+        alert(`${t('操作失败:')}${error.message}`);
+        agyToggle.checked = !agyToggle.checked;
+      } finally {
+        agyToggle.disabled = false;
+      }
+    };
+  }
   const rollbackBtn = el('ac-rollback');
   if (rollbackBtn) rollbackBtn.onclick = () => runWithSpinner('ac-rollback', async () => {
     await invoke('account_switch_rollback');
     await refreshAccounts();
     await renderAccounts();
   });
+  for (const btn of root.querySelectorAll('[data-switch-restart]')) {
+    btn.onclick = () => {
+      void triggerSafeSwitchAndRestart(btn.dataset.switchRestart, btn.dataset.email || '');
+    };
+  }
   for (const btn of root.querySelectorAll('[data-switch]')) {
     btn.onclick = () => runWithSpinner(btn, async () => {
       await invoke('account_switch', { id: btn.dataset.switch });
@@ -1147,12 +1299,22 @@ function accountCompactSummary(a) {
 
 function accountCards(data) {
   const accounts = data?.accounts ?? [];
+  const flowInFlight = state.switchFlow?.inFlight === true;
   if (!accounts.length) return `<div class="empty">${t('还没有保存的账号 — 点击「保存当前账号」导入 Antigravity 正在使用的登录')}</div>`;
   return accounts.map(a => {
     const recommended = state.recommend?.bestCandidate?.id === a.id;
     const isCurrent = a.id === data.activeId;
     const groups = normalizeQuotaGroups(a);
-    const hasExpectedReset = !isCurrent && (Array.isArray(a.staleGroups) && a.staleGroups.length > 0 || a.standbyRefreshStatus?.mode === 'expected_reset');
+    const cooldown = a.standbyCooldown;
+    const hasExpectedReset = !isCurrent && (
+      cooldown?.expectedReset === true
+      || a.standbyRefreshStatus?.mode === 'snapshot_cooldown_elapsed'
+      || a.standbyRefreshStatus?.mode === 'expected_reset'
+      || (Array.isArray(a.staleGroups) && a.staleGroups.length > 0)
+    );
+    const cooldownText = !isCurrent && !hasExpectedReset && cooldown?.state === 'cooling' && cooldown?.cooldownCountdown
+      ? cooldown.cooldownCountdown
+      : '';
     return `
     <div class="card acct ${isCurrent ? 'active' : ''}">
       <div class="head">
@@ -1161,11 +1323,13 @@ function accountCards(data) {
         ${a.name ? `<span style="color:var(--fg-muted)">${escapeHtml(a.name)}</span>` : ''}
         ${tierBadge(a.subscription_tier)}
         ${isCurrent ? `<span class="badge">${t('当前')}</span>` : ''}
-        ${hasExpectedReset ? `<span class="badge warn">${t('预计已重置')}</span>` : ''}
+        ${hasExpectedReset ? `<span class="badge warn">${escapeHtml(t(cooldown?.recoveredFromDepletion ? '预计已重置（冷却已过）' : '预计已重置'))}</span>` : ''}
+        ${cooldownText ? `<span class="badge teal">${escapeHtml(t('冷却中 · 约'))} ${escapeHtml(cooldownText)}${escapeHtml(t('后重置'))}</span>` : ''}
         ${recommended ? `<span class="badge pro">${t('推荐备用')}${Number.isFinite(state.recommend?.bestCandidate?.remaining) ? ` ${state.recommend.bestCandidate.remaining}%` : ''}</span>` : ''}
         <div class="actions">
           <button class="btn small" data-qrefresh="${escapeHtml(a.id)}">${langIsEn() ? 'Refresh' : '刷新'}</button>
-          ${isCurrent ? '' : `<button class="btn small primary" data-switch="${escapeHtml(a.id)}">${t('切换')}</button>`}
+          ${isCurrent ? '' : `<button class="btn small" data-switch="${escapeHtml(a.id)}" ${flowInFlight ? 'disabled' : ''}>${t('仅切号')}</button>`}
+          ${isCurrent ? '' : `<button class="btn small primary" data-switch-restart="${escapeHtml(a.id)}" data-email="${escapeHtml(maskEmail(a.email))}" ${flowInFlight ? 'disabled' : ''}>${t('安全切换并重启')}</button>`}
         </div>
       </div>
       ${state.quotaCollapsed
@@ -1181,14 +1345,18 @@ function renderAutoSwitch(cfg, recommend) {
   const monitored = cfg?.monitored_model ?? 'all';
   const reserve = cfg?.reserve_percentage ?? 10;
   const candidateMin = cfg?.candidate_min_percentage ?? 30;
+  const flowInFlight = state.switchFlow?.inFlight === true;
   return `
     <div class="setting-row" style="border-bottom:none;">
       <div class="info">
         <div class="title">${t('智能切换')}</div>
         <div class="desc">${t('开启后额度偏低时标记推荐备用账号 — 所有切换均需手动确认,绝不自动强杀')}</div>
         ${recommend?.enabled && recommend.shouldSwitch && recommend.bestCandidate
-          ? `<div class="success-box" style="margin-top:8px;">${t('推荐候选')}: ${escapeHtml(maskEmail(recommend.bestCandidate.email))}${Number.isFinite(recommend.bestCandidate.remaining) ? ` (${recommend.bestCandidate.remaining}%)` : ''} — ${escapeHtml(recommend.reason)}</div>`
-          : recommend?.enabled ? `<div style="margin-top:8px;font-size:12px;color:var(--fg-muted)">${t('当前账号配额健康,暂无推荐')}</div>` : ''}
+          ? `<div class="success-box" style="margin-top:8px;display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+              <span style="flex:1;">${t('推荐候选')}: ${escapeHtml(maskEmail(recommend.bestCandidate.email))}${Number.isFinite(recommend.bestCandidate.remaining) ? ` (${recommend.bestCandidate.remaining}%)` : ''} — ${escapeHtml(recommend.reason)}</span>
+              <button class="btn small primary" data-switch-restart="${escapeHtml(recommend.bestCandidate.id)}" data-email="${escapeHtml(maskEmail(recommend.bestCandidate.email))}" ${flowInFlight ? 'disabled' : ''}>${t('安全切换并重启')}</button>
+            </div>`
+          : recommend?.enabled ? `<div style="margin-top:8px;font-size:12px;color:var(--fg-muted)">${escapeHtml(recommend.reason || t('当前账号配额健康,暂无推荐'))}</div>` : ''}
       </div>
       <label class="switch"><input type="checkbox" id="as-enabled" ${enabled ? 'checked' : ''} /><span class="slider"></span></label>
     </div>
@@ -1690,8 +1858,16 @@ async function boot() {
     };
   }
   try {
-    await Promise.all([refreshAccounts(), refreshUsage(), refreshRecommend()]);
+    await Promise.all([refreshAccounts(), refreshUsage(), refreshRecommend(), refreshAgyCliSync()]);
+    const flowRes = await invoke('account_switch_flow_status').catch(() => null);
+    if (flowRes?.flow) state.switchFlow = flowRes.flow;
   } catch {}
+  window.agbox.onSwitchFlowStatus?.(flow => {
+    state.switchFlow = flow;
+    if (document.body.dataset.currentPage === 'accounts') {
+      updateSwitchFlowBannerInPlace();
+    }
+  });
   try {
     state.hudStatus = await invoke('hud_status');
     renderConnBadge(state.hudStatus, state.accounts);

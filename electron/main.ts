@@ -17,6 +17,7 @@ import { cacheDir, defaultGeminiDir, stateDir } from '../windows/paths.js';
 import {
   assertTrustedSender,
   isTrustedRendererUrl,
+  redactWindowsPaths,
   sanitizeExportPayload,
   validateExternalHttpsUrl,
   validateRevealPath,
@@ -507,6 +508,24 @@ if (!gotLock) {
 
     backend.onRuntimePreferencesChanged = () => {
       void backend!.config().then(applyRuntimePreferences).catch(() => {});
+    };
+    backend.onSwitchFlowProgress = (flowStatus) => {
+      broadcastToWindows('agbox:switch-flow-status', {
+        ...flowStatus,
+        cliSync: flowStatus.cliSync
+          ? {
+              status: flowStatus.cliSync.status,
+              enabled: flowStatus.cliSync.enabled,
+              syncedCount: flowStatus.cliSync.syncedPaths.length,
+              skippedCount: flowStatus.cliSync.skippedPaths.length,
+              keychainSynced: flowStatus.cliSync.keychainSynced,
+              message: redactWindowsPaths(flowStatus.cliSync.message, '[路径]'),
+            }
+          : null,
+        warnings: flowStatus.warnings.map(w => redactWindowsPaths(w, '[路径]')),
+        message: redactWindowsPaths(flowStatus.message, '[路径]'),
+        error: flowStatus.error ? redactWindowsPaths(flowStatus.error, '[路径]') : null,
+      });
     };
     void backend.config().then(async (cfg) => {
       applyRuntimePreferences(cfg);
