@@ -173,7 +173,8 @@ export const HUD_STYLES_BAR_CSS = `
   opacity: 0.85;
 }
 
-.hud-action-btn.hud-export-btn {
+.hud-action-btn.hud-export-btn,
+.hud-action-btn.hud-snippets-btn {
   position: relative;
   display: inline-flex;
   align-items: center;
@@ -198,13 +199,19 @@ export const HUD_STYLES_BAR_CSS = `
   transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease, transform 90ms ease;
 }
 
-.hud-action-btn.hud-export-btn:hover {
+.hud-action-btn.hud-snippets-btn {
+  margin-right: 4px;
+}
+
+.hud-action-btn.hud-export-btn:hover,
+.hud-action-btn.hud-snippets-btn:hover {
   background-color: var(--hud-bg-hover);
   border-color: var(--hud-border-hover);
   color: var(--hud-text-primary);
 }
 
-.hud-action-btn.hud-export-btn:active {
+.hud-action-btn.hud-export-btn:active,
+.hud-action-btn.hud-snippets-btn:active {
   background-color: var(--hud-bg-active);
   transform: scale(0.97);
 }
@@ -224,7 +231,8 @@ export const HUD_STYLES_BAR_CSS = `
   border-color: var(--hud-accent-red, #ea4335);
 }
 
-.hud-export-icon {
+.hud-export-icon,
+.hud-snippets-icon {
   width: 11px;
   height: 11px;
   flex-shrink: 0;
@@ -232,10 +240,12 @@ export const HUD_STYLES_BAR_CSS = `
 }
 
 @container hud (max-width: 460px) {
-  .hud-export-text {
+  .hud-export-text,
+  .hud-snippets-text {
     display: none;
   }
-  .hud-action-btn.hud-export-btn {
+  .hud-action-btn.hud-export-btn,
+  .hud-action-btn.hud-snippets-btn {
     padding: 0 5px;
   }
 }

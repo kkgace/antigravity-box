@@ -8,7 +8,9 @@ import type {
   HudClientEvent,
   HudExportRequest,
   HudExportResult,
+  HudInsertPromptResult,
   HudPaneKind,
+  HudPromptPickerRequest,
   ICdpHudBridge,
   ParsedExecutorMetadata,
 } from './types.js';
@@ -143,6 +145,9 @@ export class CdpHudBridge implements ICdpHudBridge {
   private readonly basePollIntervalMs: number;
   private exportHandler: ((req: HudExportRequest) => Promise<HudExportResult>) | null = null;
   private agentActivityHandler: ((signal: HudAgentActivitySignal) => void) | null = null;
+  private openPromptPickerHandler: ((req: HudPromptPickerRequest) => void | Promise<void>) | null = null;
+  private lastPromptTargetId: string | null = null;
+  private lastPromptPaneSlotId: string | null = null;
   private disposed = false;
 
   constructor(options?: {
@@ -153,6 +158,7 @@ export class CdpHudBridge implements ICdpHudBridge {
     pollIntervalMs?: number;
     onExportConversation?: (req: HudExportRequest) => Promise<HudExportResult>;
     onAgentActivity?: (signal: HudAgentActivitySignal) => void;
+    onOpenPromptPicker?: (req: HudPromptPickerRequest) => void | Promise<void>;
   }) {
     this.engine =
       options?.engine ??
@@ -165,6 +171,7 @@ export class CdpHudBridge implements ICdpHudBridge {
     this.basePollIntervalMs = interval;
     this.exportHandler = options?.onExportConversation ?? null;
     this.agentActivityHandler = options?.onAgentActivity ?? null;
+    this.openPromptPickerHandler = options?.onOpenPromptPicker ?? null;
   }
 
   public setExportHandler(handler: ((req: HudExportRequest) => Promise<HudExportResult>) | null): void {
@@ -180,6 +187,10 @@ export class CdpHudBridge implements ICdpHudBridge {
     try {
       this.agentActivityHandler(signal);
     } catch {}
+  }
+
+  public setOpenPromptPickerHandler(handler: ((req: HudPromptPickerRequest) => void | Promise<void>) | null): void {
+    this.openPromptPickerHandler = handler;
   }
 
   private clearPollTimer(): void {
@@ -595,12 +606,29 @@ export class CdpHudBridge implements ICdpHudBridge {
     } catch {
       return;
     }
-    if (!parsed || typeof parsed !== 'object' || !['SESSION_ATTACHED', 'MODEL_CHANGED', 'STREAMING_CHANGED', 'REQUEST_REFRESH', 'SESSION_DETACHED', 'EXPORT_CONVERSATION'].includes(parsed.type)) return;
+    if (!parsed || typeof parsed !== 'object' || !['SESSION_ATTACHED', 'MODEL_CHANGED', 'STREAMING_CHANGED', 'REQUEST_REFRESH', 'SESSION_DETACHED', 'EXPORT_CONVERSATION', 'OPEN_PROMPT_PICKER'].includes(parsed.type)) return;
 
     for (const handler of this.clientEventHandlers) {
       try {
         handler(parsed);
       } catch {}
+    }
+
+    if (parsed.type === 'OPEN_PROMPT_PICKER') {
+      const conversationId = typeof parsed.conversationId === 'string' ? parsed.conversationId.trim() || undefined : undefined;
+      const paneSlotId = String(parsed.paneSlotId || parsed.cascadeId || '').trim() || undefined;
+      this.lastPromptTargetId = targetId;
+      this.lastPromptPaneSlotId = paneSlotId ?? null;
+      if (this.openPromptPickerHandler) {
+        Promise.resolve(
+          this.openPromptPickerHandler({
+            targetId,
+            conversationId,
+            paneSlotId,
+          }),
+        ).catch(() => {});
+      }
+      return;
     }
 
     if (parsed.type === 'EXPORT_CONVERSATION') {
@@ -1739,6 +1767,83 @@ export class CdpHudBridge implements ICdpHudBridge {
   public async refreshAllForPricingChange(): Promise<void> {
     this.engine.invalidatePricingCache();
     await this.refreshAllForLocaleChange();
+  }
+
+  /**
+   * 在已连接的 Antigravity 页面隔离世界中安全插入纯文本到聊天输入框（绝不自动触发发送）。
+   */
+  public async insertPromptText(
+    text: string,
+    opts?: { targetId?: string; paneSlotId?: string },
+  ): Promise<HudInsertPromptResult> {
+    if (this.disposed) {
+      return { ok: false, inserted: false, reason: 'bridge_disposed' };
+    }
+    if (typeof text !== 'string' || !text.length) {
+      return { ok: false, inserted: false, reason: 'empty_text' };
+    }
+    if (this.targets.size === 0) {
+      return { ok: false, inserted: false, reason: 'no_connected_window' };
+    }
+
+    const orderedTargetIds: string[] = [];
+    const pushTarget = (id?: string | null) => {
+      if (!id || !this.targets.has(id) || orderedTargetIds.includes(id)) return;
+      orderedTargetIds.push(id);
+    };
+
+    pushTarget(opts?.targetId);
+    pushTarget(this.lastPromptTargetId);
+    // 优先最近活跃分栏所在窗口
+    const sortedPanes = [...this.activePanes.values()].sort((a, b) => b.lastActivityAt - a.lastActivityAt);
+    for (const pane of sortedPanes) pushTarget(pane.targetId);
+    for (const [id, entry] of this.targets.entries()) {
+      if (entry.sourceKind === 'local') pushTarget(id);
+    }
+    for (const id of this.targets.keys()) pushTarget(id);
+
+    const preferredPaneSlotId = opts?.paneSlotId || this.lastPromptPaneSlotId || undefined;
+    let lastReason = 'no_editable_target';
+
+    for (const targetId of orderedTargetIds) {
+      const target = this.targets.get(targetId);
+      if (!target) continue;
+      const contextId = target.getContextId();
+      if (typeof contextId !== 'number' || !Number.isSafeInteger(contextId) || contextId <= 0) {
+        lastReason = 'context_unavailable';
+        continue;
+      }
+      const payload = JSON.stringify({
+        text,
+        paneSlotId: preferredPaneSlotId,
+      });
+      const expr = `(() => {
+        const api = globalThis.__GRAVITYBOX_HUD_V1__;
+        if (!api || typeof api.insertPromptText !== 'function') {
+          return { ok: false, inserted: false, reason: 'hud_not_mounted' };
+        }
+        const p = ${payload};
+        return api.insertPromptText(p.text, { paneSlotId: p.paneSlotId });
+      })()`;
+      try {
+        const res = await target.cdp.evaluate(expr, contextId);
+        if (res && typeof res === 'object' && (res as any).ok === true && (res as any).inserted === true) {
+          return {
+            ok: true,
+            inserted: true,
+            method: typeof (res as any).method === 'string' ? (res as any).method : undefined,
+            targetId,
+          };
+        }
+        if (res && typeof res === 'object' && typeof (res as any).reason === 'string') {
+          lastReason = (res as any).reason;
+        }
+      } catch {
+        lastReason = 'cdp_eval_failed';
+      }
+    }
+
+    return { ok: false, inserted: false, reason: lastReason };
   }
 
   public onClientEvent(handler: (event: HudClientEvent) => void): void {

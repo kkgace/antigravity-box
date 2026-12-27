@@ -35,6 +35,8 @@ function applyLang() {
   el('tab-accounts').textContent = t('账号');
   el('open-main').textContent = t('打开主界面 ↗');
   el('menu-open-main').textContent = t('打开主界面');
+  el('menu-open-prompts').textContent = t('快捷 Prompt 片段');
+  el('tray-prompts').title = t('快捷 Prompt 片段');
   el('menu-refresh-quota').textContent = t('刷新配额');
   el('menu-launch-ag').textContent = t('启动 Antigravity');
   el('menu-quit').textContent = t('退出');
@@ -483,6 +485,14 @@ document.addEventListener('click', e => {
 el('menu-open-main').onclick = async () => {
   toggleMenu(false);
   await window.agbox.openMainWindow();
+};
+el('menu-open-prompts').onclick = async () => {
+  toggleMenu(false);
+  await invoke('prompts_open_picker');
+};
+el('tray-prompts').onclick = async () => {
+  toggleMenu(false);
+  await invoke('prompts_open_picker');
 };
 el('menu-refresh-quota').onclick = async () => {
   toggleMenu(false);

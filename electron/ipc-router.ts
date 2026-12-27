@@ -41,6 +41,13 @@ import {
   validateInsightsPngPayload,
   type InsightsPngDialogHost,
 } from './ipc-insights-guards.js';
+import {
+  deliverPromptTextSafely,
+  exportPromptsViaDialog,
+  importPromptsViaDialog,
+  type PromptDialogHost,
+} from './ipc-prompt-guards.js';
+import { extractPromptVariables } from '../core/prompt-library.js';
 import { redactWindowsPaths, sanitizeExportPayload } from './security.js';
 
 type Handler = (payload: any) => Promise<Record<string, unknown>>;
@@ -51,12 +58,16 @@ export interface RouterHooks {
   customizationsDialogs?: CustomizationsDialogHost;
   customizationsShell?: CustomizationsShellHost;
   insightsPngDialogs?: InsightsPngDialogHost;
+  promptDialogs?: PromptDialogHost;
   onPrivacyMaskChanged?: (enabled: boolean) => void;
   onAntigravityLaunching?: () => Promise<number | undefined> | number | undefined;
   onAntigravityLaunchFailed?: (token?: number) => void;
   onPreviewBootSplash?: () => Promise<void> | void;
   launchAntigravity?: () => Promise<{ launched: boolean; alreadyRunning: boolean }>;
   getAgentNotifyLogs?: () => unknown[];
+  openPromptPicker?: (context?: { targetId?: string; paneSlotId?: string }) => void;
+  closePromptPicker?: () => void;
+  getPromptShortcutStatus?: () => { shortcut: string; enabled: boolean; registered: boolean; error: string | null };
 }
 
 function sanitize(error: unknown): string {
@@ -650,6 +661,103 @@ export function createRouter(backend: Backend, hud?: HudService, hooks: RouterHo
         await hud.reapply().catch(() => {});
       }
       return result;
+    },
+
+    prompts_list: async (p) => {
+      const res = await backend.promptLibrary.list({
+        query: typeof p?.query === 'string' ? p.query : undefined,
+        category: typeof p?.category === 'string' ? p.category : undefined,
+        tag: typeof p?.tag === 'string' ? p.tag : undefined,
+        pinnedOnly: p?.pinnedOnly === true,
+      });
+      return {
+        templates: res.templates.map((tpl) => ({
+          ...tpl,
+          variables: extractPromptVariables(tpl.content),
+        })),
+        categories: res.categories,
+        tags: res.tags,
+        totalCount: res.totalCount,
+      };
+    },
+    prompts_save: async (p) => {
+      const saved = await backend.promptLibrary.save({
+        ...(typeof p?.id === 'string' ? { id: p.id } : {}),
+        title: p?.title,
+        category: p?.category,
+        tags: p?.tags,
+        content: p?.content,
+        pinned: typeof p?.pinned === 'boolean' ? p.pinned : undefined,
+      });
+      return {
+        template: {
+          ...saved,
+          variables: extractPromptVariables(saved.content),
+        },
+      };
+    },
+    prompts_delete: async (p) => ({
+      deleted: await backend.promptLibrary.delete(String(p?.id ?? '')),
+    }),
+    prompts_restore_defaults: async () => {
+      const res = await backend.promptLibrary.restoreDefaults();
+      return {
+        restored: res.restored,
+        total: res.total,
+      };
+    },
+    prompts_insert: async (p) => {
+      const result = await deliverPromptTextSafely(
+        {
+          id: typeof p?.id === 'string' ? p.id : undefined,
+          text: typeof p?.text === 'string' ? p.text : undefined,
+          variables: p?.variables && typeof p.variables === 'object' ? p.variables : undefined,
+          mode: p?.mode === 'clipboard' ? 'clipboard' : 'auto',
+          targetId: typeof p?.targetId === 'string' ? p.targetId : undefined,
+          paneSlotId: typeof p?.paneSlotId === 'string' ? p.paneSlotId : undefined,
+        },
+        {
+          library: backend.promptLibrary,
+          insertIntoChat: async (text, opts) => {
+            if (!hud) return { ok: false, inserted: false, reason: 'hud_not_started' };
+            return hud.insertPromptText(text, opts);
+          },
+          writeClipboard: (text) => clipboard.writeText(text),
+        },
+      );
+      return result as unknown as Record<string, unknown>;
+    },
+    prompts_export: async (p) => {
+      const dialogs: PromptDialogHost = hooks.promptDialogs ?? resolveBackupDialogs();
+      return exportPromptsViaDialog(backend.promptLibrary, dialogs, p);
+    },
+    prompts_import: async (p) => {
+      const dialogs: PromptDialogHost = hooks.promptDialogs ?? resolveBackupDialogs();
+      return importPromptsViaDialog(backend.promptLibrary, dialogs, p);
+    },
+    prompts_open_picker: async (p) => {
+      hooks.openPromptPicker?.({
+        ...(typeof p?.targetId === 'string' ? { targetId: p.targetId } : {}),
+        ...(typeof p?.paneSlotId === 'string' ? { paneSlotId: p.paneSlotId } : {}),
+      });
+      return { opened: true };
+    },
+    prompts_close_picker: async () => {
+      hooks.closePromptPicker?.();
+      return { closed: true };
+    },
+    prompts_shortcut_status: async () => {
+      const status = hooks.getPromptShortcutStatus?.();
+      if (status) return { status };
+      const cfg = await backend.config();
+      return {
+        status: {
+          shortcut: cfg.promptPickerShortcut,
+          enabled: Boolean(cfg.promptPickerShortcut),
+          registered: false,
+          error: null,
+        },
+      };
     },
   };
 

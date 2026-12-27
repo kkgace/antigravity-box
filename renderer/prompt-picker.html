@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:" />
+  <title>AntigravityBox Prompt 片段浮窗</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body class="picker-body">
+  <div class="picker-shell">
+    <div class="picker-search-bar" id="picker-search-bar">
+      <span class="picker-search-icon" aria-hidden="true">⚡</span>
+      <input type="text" id="picker-search" autocomplete="off" spellcheck="false" placeholder="模糊搜索 Prompt 模板、标签或分类…" />
+      <button type="button" class="icon-btn" id="picker-close" title="关闭 (Esc)" aria-label="关闭">✕</button>
+    </div>
+
+    <div id="picker-list-view" class="picker-list-view">
+      <div id="picker-list" class="picker-list" role="listbox"></div>
+      <div class="picker-footer">
+        <span id="picker-hint">↑↓ 选择 · Enter 填入 · Shift+Enter 复制 · Esc 关闭</span>
+        <span class="picker-safe-tag" id="picker-safe-tag">绝不自动发送</span>
+      </div>
+    </div>
+
+    <div id="picker-var-view" class="picker-var-view" hidden>
+      <div class="picker-var-head">
+        <button type="button" class="btn small" id="picker-var-back">← 返回</button>
+        <div class="picker-var-title" id="picker-var-title"></div>
+      </div>
+      <div class="picker-var-body">
+        <div id="picker-var-fields" class="prompt-fill-fields"></div>
+        <div class="picker-var-preview-wrap">
+          <div class="picker-var-preview-label" id="picker-var-preview-label">实时预览</div>
+          <pre id="picker-var-preview" class="prompt-live-preview compact"></pre>
+        </div>
+      </div>
+      <div class="picker-footer">
+        <span class="picker-safe-tag" id="picker-var-safe-note">仅填充纯文本，绝不自动发送</span>
+        <div style="display:flex;gap:6px;">
+          <button type="button" class="btn small" id="picker-var-copy">复制</button>
+          <button type="button" class="btn small primary" id="picker-var-insert">填入 Antigravity</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="picker-toast" class="picker-toast" hidden></div>
+  </div>
+  <script type="module" src="./prompt-picker.js"></script>
+</body>
+</html>

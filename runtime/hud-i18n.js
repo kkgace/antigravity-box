@@ -103,6 +103,8 @@ export const HUD_I18N = {
     adviceCacheBustNewChat: '当前会话同模型连续缓存击穿，建议新开会话或精简上下文',
     adviceHighContextNewChat: '上下文接近上限，建议新开会话以避免压缩与缓存命中下降',
     adviceCompactedTrimContext: '会话已压缩 {count} 次，建议适时精简上下文或新开会话',
+    snippetsBtnLabel: '打开快捷 Prompt 片段浮窗',
+    snippetsBtnText: '片段',
   },
   en: {
     toolbarLabel: 'Antigravity Conversation Telemetry Bar',
@@ -206,6 +208,8 @@ export const HUD_I18N = {
     adviceCacheBustNewChat: 'Consecutive prompt cache busts detected — start a new chat or trim context',
     adviceHighContextNewChat: 'Context near capacity — start a new chat to avoid compaction and cache drops',
     adviceCompactedTrimContext: 'Compacted {count} times — consider trimming context or starting a new chat',
+    snippetsBtnLabel: 'Open Prompt Snippets Picker',
+    snippetsBtnText: 'Snippets',
   },
 };
 

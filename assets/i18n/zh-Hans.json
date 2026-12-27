@@ -2071,6 +2071,8 @@
     "cacheBustRowValueWithLoss": "{count} 轮 · 约损 {loss}",
     "adviceCacheBustNewChat": "当前会话同模型连续缓存击穿，建议新开会话或精简上下文",
     "adviceHighContextNewChat": "上下文接近上限，建议新开会话以避免压缩与缓存命中下降",
-    "adviceCompactedTrimContext": "会话已压缩 {count} 次，建议适时精简上下文或新开会话"
+    "adviceCompactedTrimContext": "会话已压缩 {count} 次，建议适时精简上下文或新开会话",
+    "snippetsBtnLabel": "打开快捷 Prompt 片段浮窗",
+    "snippetsBtnText": "片段"
   }
 }

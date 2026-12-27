@@ -13,6 +13,8 @@ import { OWN_REPO_SLUG } from '../core/repo-config.js';
 import { ensurePrivateDirAcl } from '../windows/dpapi.js';
 import { resolveAllowedUpdateRepo } from './update-core.js';
 
+export const DEFAULT_PROMPT_PICKER_SHORTCUT = 'CommandOrControl+Shift+P';
+
 export interface RuntimePreferencesData {
   language?: string;
   hudEnabled?: boolean;
@@ -44,6 +46,7 @@ export interface RuntimePreferencesData {
   webhookPreset?: 'custom' | 'feishu' | 'wecom' | 'dingtalk' | 'telegram' | 'bark';
   webhookUrl?: string;
   webhookTemplate?: string;
+  promptPickerShortcut?: string;
 }
 
 export interface ConfigJsonPatch {
@@ -87,6 +90,7 @@ export const ALLOWED_RUNTIME_PREFERENCE_KEYS: ReadonlySet<string> = new Set([
   'webhookPreset',
   'webhookUrl',
   'webhookTemplate',
+  'promptPickerShortcut',
 ]);
 
 export const ALLOWED_CONFIG_JSON_PATCH_KEYS: ReadonlySet<string> = new Set([
@@ -104,6 +108,38 @@ function normalizeLanguageValue(raw: unknown): string | undefined {
   const trimmed = raw.trim();
   if (!trimmed || trimmed.length > 32 || !/^[A-Za-z0-9_-]+$/.test(trimmed)) return undefined;
   return trimmed;
+}
+
+const SHORTCUT_MODIFIERS = new Set([
+  'command',
+  'cmd',
+  'control',
+  'ctrl',
+  'commandorcontrol',
+  'cmdorctrl',
+  'alt',
+  'option',
+  'altgr',
+  'shift',
+  'super',
+  'meta',
+]);
+
+/** 校验 Electron 全局快捷键字符串：空字符串表示关闭；非空须为 修饰键+主键 合法格式。 */
+export function sanitizePromptPickerShortcut(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (trimmed === '') return '';
+  if (trimmed.length > 64 || /[\r\n\0\s]/.test(trimmed)) return undefined;
+  const parts = trimmed.split('+').map((p) => p.trim()).filter(Boolean);
+  if (parts.length < 2 || parts.length > 5) return undefined;
+  const keyPart = parts[parts.length - 1] ?? '';
+  const modParts = parts.slice(0, -1);
+  if (!keyPart || !modParts.every((m) => SHORTCUT_MODIFIERS.has(m.toLowerCase()))) return undefined;
+  if (!/^(?:[A-Za-z0-9]|F(?:[1-9]|1[0-9]|2[0-4])|Space|Tab|Backquote|Minus|Equal|BracketLeft|BracketRight|Backslash|Semicolon|Quote|Comma|Period|Slash|Insert|Delete|Home|End|PageUp|PageDown|Up|Down|Left|Right)$/i.test(keyPart)) {
+    return undefined;
+  }
+  return parts.join('+');
 }
 
 /** 严格按白名单与类型清洗 runtime-preferences.json 载荷。 */
@@ -214,6 +250,10 @@ export function sanitizeRuntimePreferencesPatch(
     if (raw.webhookTemplate.length <= 4096 && !/\0/.test(raw.webhookTemplate)) {
       out.webhookTemplate = raw.webhookTemplate;
     }
+  }
+  if (raw.promptPickerShortcut !== undefined) {
+    const shortcut = sanitizePromptPickerShortcut(raw.promptPickerShortcut);
+    if (shortcut !== undefined) out.promptPickerShortcut = shortcut;
   }
 
   return out;

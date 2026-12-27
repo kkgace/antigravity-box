@@ -368,6 +368,18 @@ export function hudInstanceBindEvents(inst, targetComposer) {
       });
     });
 
+    const snippetsBtn = inst.shadow.querySelector?.('#hud-btn-snippets');
+    if (snippetsBtn && typeof snippetsBtn.addEventListener === 'function') {
+      snippetsBtn.addEventListener(
+        'mousedown',
+        (e) => {
+          e.preventDefault();
+        },
+        { signal }
+      );
+      snippetsBtn.addEventListener('click', (e) => inst.handleSnippetsClick(e), { signal });
+    }
+
     const exportBtn = inst.shadow.querySelector?.('#hud-btn-export');
     if (exportBtn && typeof exportBtn.addEventListener === 'function') {
       exportBtn.addEventListener(

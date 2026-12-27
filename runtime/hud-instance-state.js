@@ -279,11 +279,11 @@ export function hudInstanceNotifyModelOrStreamingChange(
 }
 
 export function hudInstanceEmitBridgeEvent(inst, type, extra = undefined) {
-  if (!inst.currentConvId) return;
+  if (!inst.currentConvId && type !== 'OPEN_PROMPT_PICKER') return;
   const payload = {
     type,
     ...(extra && typeof extra === 'object' ? extra : {}),
-    conversationId: inst.currentConvId,
+    conversationId: inst.currentConvId || '',
     cascadeId: inst.cascadeId,
     paneSlotId: inst.paneSlotId,
     paneKind: inst.paneKind,

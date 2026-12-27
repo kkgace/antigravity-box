@@ -3,7 +3,7 @@
  * 管理主控制台窗口、托盘快捷面板、单实例互斥锁、全局快捷键、后台轮询定时器
  * 与 core 后端接线。启用上下文隔离与沙箱，渲染进程零 Node 权限。
  */
-import { app, BrowserWindow, Tray, Menu, ipcMain, nativeTheme, shell, dialog, globalShortcut } from 'electron';
+import { app, BrowserWindow, Tray, Menu, ipcMain, nativeTheme, shell, dialog, globalShortcut, screen } from 'electron';
 import { join, dirname } from 'node:path';
 import { writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
@@ -50,10 +50,18 @@ if (!gotLock) {
   let route: ((command: string, payload: any) => Promise<Record<string, unknown>>) | null = null;
   let mainWindow: BrowserWindow | null = null;
   let trayWindow: BrowserWindow | null = null;
+  let promptPickerWindow: BrowserWindow | null = null;
   let tray: Tray | null = null;
   let splash: SplashLifecycleController | null = null;
   let isQuitting = false;
   let shutdownCompleted = false;
+  let registeredPromptPickerShortcut: string | null = null;
+  let promptPickerShortcutStatus: { shortcut: string; enabled: boolean; registered: boolean; error: string | null } = {
+    shortcut: 'CommandOrControl+Shift+P',
+    enabled: true,
+    registered: false,
+    error: null,
+  };
   const QUIT_SHUTDOWN_TIMEOUT_MS = 3000;
 
   function hardenWindowNavigation(win: BrowserWindow, allowExternalWindowOpen: boolean) {
@@ -82,6 +90,10 @@ if (!gotLock) {
 
   function getAliveTrayWindow(): BrowserWindow | null {
     return trayWindow && !trayWindow.isDestroyed() ? trayWindow : null;
+  }
+
+  function getAlivePromptPickerWindow(): BrowserWindow | null {
+    return promptPickerWindow && !promptPickerWindow.isDestroyed() ? promptPickerWindow : null;
   }
 
   let quotaTimer: ReturnType<typeof setInterval> | null = null;
@@ -238,6 +250,88 @@ if (!gotLock) {
     return win;
   }
 
+  function createPromptPickerWindow(): BrowserWindow {
+    const win = new BrowserWindow({
+      width: 540,
+      height: 460,
+      show: false,
+      frame: false,
+      resizable: false,
+      skipTaskbar: true,
+      alwaysOnTop: true,
+      title: 'AntigravityBox Prompt 片段浮窗',
+      backgroundColor: nativeTheme.shouldUseDarkColors ? '#1b1d23' : '#f7f8fb',
+      webPreferences: {
+        preload: join(here, '..', 'electron', 'preload.cjs'),
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+        spellcheck: false,
+      },
+    });
+    win.loadFile(join(rendererRoot, 'prompt-picker.html'));
+    hardenWindowNavigation(win, false);
+    win.on('blur', () => {
+      if (!win.isDestroyed() && win.isVisible()) win.hide();
+    });
+    win.on('close', (event) => {
+      if (!isQuitting) {
+        event.preventDefault();
+        if (!win.isDestroyed()) win.hide();
+      }
+    });
+    win.on('closed', () => {
+      if (promptPickerWindow === win) promptPickerWindow = null;
+    });
+    return win;
+  }
+
+  function positionPromptPickerWindow(win: BrowserWindow) {
+    try {
+      const point = screen.getCursorScreenPoint();
+      const display = screen.getDisplayNearestPoint(point);
+      const area = display.workArea;
+      const size = win.getSize();
+      const w = size[0] ?? 540;
+      const h = size[1] ?? 460;
+      const x = Math.round(area.x + (area.width - w) / 2);
+      const y = Math.round(area.y + Math.max(48, (area.height - h) * 0.24));
+      win.setPosition(x, y, false);
+    } catch { /* 多屏坐标探测失败时沿用默认位置 */ }
+  }
+
+  function openPromptPickerWindow(context?: { targetId?: string; paneSlotId?: string }) {
+    let win = getAlivePromptPickerWindow();
+    if (!win) {
+      win = createPromptPickerWindow();
+      promptPickerWindow = win;
+    }
+    const tw = getAliveTrayWindow();
+    if (tw && tw.isVisible()) tw.hide();
+    const payload = {
+      ...(context?.targetId ? { targetId: context.targetId } : {}),
+      ...(context?.paneSlotId ? { paneSlotId: context.paneSlotId } : {}),
+      openedAt: Date.now(),
+    };
+    const showAndNotify = () => {
+      if (!win || win.isDestroyed()) return;
+      positionPromptPickerWindow(win);
+      win.show();
+      win.focus();
+      try { win.webContents.send('agbox:prompt-picker-open', payload); } catch { /* 忽略通知失败 */ }
+    };
+    if (win.webContents.isLoadingMainFrame()) {
+      win.webContents.once('did-finish-load', showAndNotify);
+    } else {
+      showAndNotify();
+    }
+  }
+
+  function closePromptPickerWindow() {
+    const win = getAlivePromptPickerWindow();
+    if (win && win.isVisible()) win.hide();
+  }
+
   function toggleTrayPanel() {
     let win = getAliveTrayWindow();
     if (!win) {
@@ -273,6 +367,7 @@ if (!gotLock) {
     tray.setContextMenu(Menu.buildFromTemplate([
       { label: '打开主界面', click: () => showMainWindow() },
       { label: '快捷面板', click: () => toggleTrayPanel() },
+      { label: '快捷 Prompt 片段', click: () => openPromptPickerWindow() },
       { label: '启动 Antigravity', click: () => { void launchAntigravityFromBox().catch(() => {}); } },
       { label: '切换隐私保护', click: () => togglePrivacyMask() },
       { type: 'separator' },
@@ -367,10 +462,43 @@ if (!gotLock) {
 
     globalShortcut.unregister('Control+Shift+B');
     globalShortcut.unregister('Control+Shift+M');
+    if (registeredPromptPickerShortcut) {
+      try { globalShortcut.unregister(registeredPromptPickerShortcut); } catch { /* 忽略反注册失败 */ }
+      registeredPromptPickerShortcut = null;
+    }
     if (cfg.hotkeyEnabled !== false) {
       try { globalShortcut.register('Control+Shift+B', () => toggleTrayPanel()); } catch { /* 快捷键冲突时忽略 */ }
     }
     try { globalShortcut.register('Control+Shift+M', () => togglePrivacyMask()); } catch { /* 快捷键冲突时忽略 */ }
+
+    const desiredPromptShortcut = typeof cfg.promptPickerShortcut === 'string' ? cfg.promptPickerShortcut.trim() : '';
+    if (!desiredPromptShortcut) {
+      promptPickerShortcutStatus = { shortcut: '', enabled: false, registered: false, error: null };
+    } else {
+      try {
+        const ok = globalShortcut.register(desiredPromptShortcut, () => openPromptPickerWindow());
+        if (ok) {
+          registeredPromptPickerShortcut = desiredPromptShortcut;
+          promptPickerShortcutStatus = { shortcut: desiredPromptShortcut, enabled: true, registered: true, error: null };
+        } else {
+          console.warn(`[AntigravityBox] Prompt 片段快捷键注册冲突，已降级: ${desiredPromptShortcut}`);
+          promptPickerShortcutStatus = {
+            shortcut: desiredPromptShortcut,
+            enabled: true,
+            registered: false,
+            error: 'shortcut_conflict',
+          };
+        }
+      } catch {
+        console.warn(`[AntigravityBox] Prompt 片段快捷键注册失败，已降级: ${desiredPromptShortcut}`);
+        promptPickerShortcutStatus = {
+          shortcut: desiredPromptShortcut,
+          enabled: true,
+          registered: false,
+          error: 'shortcut_register_failed',
+        };
+      }
+    }
 
     notifyEnabled = cfg.notificationsEnabled !== false;
     notifySilentWhenFocused = cfg.notifySilentWhenFocused !== false;
@@ -519,6 +647,7 @@ if (!gotLock) {
     splash = createElectronSplashManager(rendererRoot);
     mainWindow = createMainWindow();
     trayWindow = createTrayWindow();
+    promptPickerWindow = createPromptPickerWindow();
     createTray();
 
     agentNotifier = new AgentTaskNotifier(undefined, {
@@ -572,10 +701,19 @@ if (!gotLock) {
       backend.configStore,
       handleHudAgentActivity,
     );
+    hud.setOpenPromptPickerHandler((req) => {
+      openPromptPickerWindow({
+        targetId: req.targetId,
+        paneSlotId: req.paneSlotId,
+      });
+    });
     backend.remoteSessionsProvider = () => hud?.getRemoteSessionsSnapshot() ?? [];
 
     route = createRouter(backend, hud, {
       getDialogTarget: () => getAliveMainWindow(),
+      openPromptPicker: (context) => openPromptPickerWindow(context),
+      closePromptPicker: () => closePromptPickerWindow(),
+      getPromptShortcutStatus: () => ({ ...promptPickerShortcutStatus }),
       backupDialogs: {
         showSaveDialog: async (opts) => {
           const aliveMain = getAliveMainWindow();

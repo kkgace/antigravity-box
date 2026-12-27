@@ -20,6 +20,7 @@ import { usageEventsCsv, projectMonthlyCost } from '../core/csv.js';
 import { t, setLanguage } from './i18n.js';
 import { renderConversationsPage } from './pages/conversations.js';
 import { renderCustomizationsPage } from './pages/customizations.js';
+import { renderPromptsPage } from './pages/prompts.js';
 import { renderStoragePage } from './pages/storage.js';
 import { renderAboutPage } from './pages/about.js';
 import { renderUsagePage } from './pages/usage.js';
@@ -776,6 +777,12 @@ function renderCustomizations() {
   return renderCustomizationsPage({ el, runWithSpinner });
 }
 
+/* ---------------- Prompts (提示词库, 模块化至 pages/prompts.js) ---------------- */
+
+function renderPrompts() {
+  return renderPromptsPage({ state, el, langIsEn, runWithSpinner });
+}
+
 /* ---------------- Accounts & 统一账号管理弹窗 ---------------- */
 
 function getMonitoredOptions() {
@@ -1425,6 +1432,18 @@ async function renderSettings() {
         <label class="switch"><input type="checkbox" id="cfg-hotkey" ${cfg.hotkeyEnabled !== false ? 'checked' : ''} /><span class="slider"></span></label>
       </div>
       <div class="setting-row">
+        <div class="info">
+          <div class="title">${t('Prompt 片段浮窗全局快捷键')}</div>
+          <div class="desc">${t('随时唤起迷你模糊搜索浮窗（默认 CommandOrControl+Shift+P，留空关闭；冲突时自动降级不报错）')}</div>
+          <div id="cfg-prompt-shortcut-status" style="font-size:11px;color:var(--fg-muted);margin-top:4px;"></div>
+        </div>
+        <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;justify-content:flex-end;">
+          <input type="text" id="cfg-prompt-shortcut" value="${escapeHtml(cfg.promptPickerShortcut ?? 'CommandOrControl+Shift+P')}" placeholder="CommandOrControl+Shift+P" style="width:190px" />
+          <button class="btn small" id="cfg-prompt-shortcut-save">${t('保存')}</button>
+          <button class="btn small" id="cfg-prompt-shortcut-clear">${t('关闭')}</button>
+        </div>
+      </div>
+      <div class="setting-row">
         <div class="info"><div class="title">${t('自动同步价格基准')}</div><div class="desc">${t('每 24 小时从远端同步一次公开模型单价(默认关)')}</div></div>
         <div style="display:flex;gap:8px;align-items:center;">
           <button class="btn small" id="cfg-pricing-now">${t('立即同步定价')}</button>
@@ -1757,6 +1776,37 @@ async function renderSettings() {
     await invoke('config_set', { patch: { hotkeyEnabled: el('cfg-hotkey').checked } });
     state.config = await invoke('config_get');
   };
+  const renderPromptShortcutStatus = async () => {
+    const box = el('cfg-prompt-shortcut-status');
+    if (!box) return;
+    try {
+      const res = await invoke('prompts_shortcut_status');
+      const st = res?.status;
+      if (!st || !st.enabled || !st.shortcut) {
+        box.textContent = t('状态：已关闭全局快捷键（仍可通过 HUD「片段」按钮或托盘唤起）');
+      } else if (st.registered) {
+        box.textContent = `${t('状态：已生效')} (${st.shortcut})`;
+      } else {
+        box.textContent = `${t('状态：快捷键被占用或注册失败，已优雅降级')} (${st.shortcut})`;
+      }
+    } catch {
+      box.textContent = '';
+    }
+  };
+  void renderPromptShortcutStatus();
+  el('cfg-prompt-shortcut-save').onclick = () => runWithSpinner('cfg-prompt-shortcut-save', async () => {
+    const raw = el('cfg-prompt-shortcut').value.trim();
+    await invoke('config_set', { patch: { promptPickerShortcut: raw } });
+    state.config = await invoke('config_get');
+    el('cfg-prompt-shortcut').value = state.config?.promptPickerShortcut ?? '';
+    await renderPromptShortcutStatus();
+  });
+  el('cfg-prompt-shortcut-clear').onclick = () => runWithSpinner('cfg-prompt-shortcut-clear', async () => {
+    await invoke('config_set', { patch: { promptPickerShortcut: '' } });
+    state.config = await invoke('config_get');
+    el('cfg-prompt-shortcut').value = '';
+    await renderPromptShortcutStatus();
+  });
   el('cfg-pricing').onchange = async () => {
     await invoke('config_set', { patch: { autoRemotePricingSync: el('cfg-pricing').checked } });
     state.config = await invoke('config_get');
@@ -1830,7 +1880,7 @@ async function refreshUsage() {
 
 function translateShell() {
   document.title = 'AntigravityBox';
-  const navMap = { overview: '总览', accounts: '账号', usage: '用量', insights: '洞察', conversations: '会话库', customizations: '规则与 MCP', storage: '存储', settings: '设置', about: '关于' };
+  const navMap = { overview: '总览', accounts: '账号', usage: '用量', insights: '洞察', conversations: '会话库', customizations: '规则与 MCP', prompts: '提示词库', storage: '存储', settings: '设置', about: '关于' };
   for (const btn of document.querySelectorAll('.nav-item')) {
     const span = btn.querySelector('span');
     if (span) span.textContent = t(navMap[btn.dataset.target] ?? btn.dataset.target);
@@ -1911,6 +1961,7 @@ async function renderActive() {
   else if (page === 'insights') await renderInsights();
   else if (page === 'conversations') await renderConversations();
   else if (page === 'customizations') await renderCustomizations();
+  else if (page === 'prompts') await renderPrompts();
   else if (page === 'storage') await renderStorage();
   else if (page === 'settings') await renderSettings();
   else if (page === 'about') await renderAbout();

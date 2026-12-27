@@ -2071,6 +2071,8 @@
     "cacheBustRowValueWithLoss": "{count} turns · ~{loss} lost",
     "adviceCacheBustNewChat": "Consecutive prompt cache busts detected — start a new chat or trim context",
     "adviceHighContextNewChat": "Context near capacity — start a new chat to avoid compaction and cache drops",
-    "adviceCompactedTrimContext": "Compacted {count} times — consider trimming context or starting a new chat"
+    "adviceCompactedTrimContext": "Compacted {count} times — consider trimming context or starting a new chat",
+    "snippetsBtnLabel": "Open Prompt Snippets Picker",
+    "snippetsBtnText": "Snippets"
   }
 }

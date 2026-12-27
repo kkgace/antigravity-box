@@ -1,6 +1,7 @@
 import { normalizeHudLocale, HUD_I18N } from './hud-i18n.js';
 import { HUD_STYLES_CSS } from './hud-styles.js';
 import { HudInstance } from './hud-instance.js';
+import { hudInsertPromptText } from './hud-prompt-insert.js';
 import { computeUpwardPopoverPosition } from './hud-popover.js';
 import { resolveHudBootContext, createHudStandaloneGuards } from './hud-bootstrap.js';
 import {
@@ -617,6 +618,11 @@ export class AntigravityHudManager {
     syncAllSessions: () => manager.syncAllSessions(),
     dispatchMetrics: (metrics) => manager.dispatchMetrics(metrics),
     dispatchExportResult: (result) => manager.dispatchExportResult(result),
+    insertPromptText: (text, opts) =>
+      hudInsertPromptText(text, {
+        ...(opts && typeof opts === 'object' ? opts : {}),
+        instances: manager.instances,
+      }),
     setLanguage: (mode) => manager.setLanguage(mode),
     setEnabled: (enabled) => manager.setEnabled(enabled),
     setRouteExcluded: (excluded) => manager.setRouteExcluded(excluded),

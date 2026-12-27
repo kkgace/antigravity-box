@@ -1,7 +1,13 @@
 import { readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { CdpHudBridge } from '../hud.js';
-import type { HudAgentActivitySignal, HudExportRequest, HudExportResult } from '../hud/types.js';
+import type {
+  HudAgentActivitySignal,
+  HudExportRequest,
+  HudExportResult,
+  HudInsertPromptResult,
+  HudPromptPickerRequest,
+} from '../hud/types.js';
 import { isValidExecutionContextId } from '../cdp.js';
 import type { Endpoint } from '../discovery.js';
 import {
@@ -26,6 +32,7 @@ export interface HudCoordinatorDeps {
   scheduleSync: (delayMs?: number) => void;
   onExportConversation?: (req: HudExportRequest) => Promise<HudExportResult>;
   onAgentActivity?: (signal: HudAgentActivitySignal) => void;
+  onOpenPromptPicker?: (req: HudPromptPickerRequest) => void | Promise<void>;
   t: TranslateFn;
 }
 
@@ -41,6 +48,7 @@ export class HudCoordinator {
       stateDir: deps.stateDir,
       onExportConversation: deps.onExportConversation,
       onAgentActivity: deps.onAgentActivity,
+      onOpenPromptPicker: deps.onOpenPromptPicker,
     });
   }
 
@@ -113,6 +121,16 @@ export class HudCoordinator {
   public async refreshAllForPricingChange(): Promise<void> {
     if (!this.deps.isHudEnabled() || this.deps.isStopped()) return;
     await this.hudBridge.refreshAllForPricingChange();
+  }
+
+  public async insertPromptText(
+    text: string,
+    opts?: { targetId?: string; paneSlotId?: string },
+  ): Promise<HudInsertPromptResult> {
+    if (this.deps.isStopped()) {
+      return { ok: false, inserted: false, reason: 'controller_stopped' };
+    }
+    return this.hudBridge.insertPromptText(text, opts);
   }
 
   public dispose(): void {

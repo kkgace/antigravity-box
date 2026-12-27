@@ -99,8 +99,9 @@ import type { CredentialProtector } from '../windows/dpapi.js';
 import { inspectProcessProxies } from '../windows/processes.js';
 import type { LaunchOptions } from '../windows/lifecycle.js';
 import type { RemoteSessionState } from '../core/controller.js';
-import { getConfigStore, type ConfigStore } from './config-store.js';
+import { DEFAULT_PROMPT_PICKER_SHORTCUT, getConfigStore, type ConfigStore } from './config-store.js';
 import { redactWindowsPaths } from './security.js';
+import { PromptLibrary } from '../core/prompt-library.js';
 import {
   exportConversationsFromDir,
   type ConversationExportOptions,
@@ -195,6 +196,7 @@ export class Backend {
   oauthLogin: GoogleAccountLogin;
   readonly conversationSearchIndex: ConversationSearchIndex;
   readonly insightsCache = new InsightsReportCache();
+  readonly promptLibrary: PromptLibrary;
   private readonly credentialProtector?: CredentialProtector;
   private probeCache: { at: number; value: Awaited<ReturnType<AccountsManager['probeLiveLanguageServer']>> } | null = null;
   private identityProbeCache: { at: number; value: Awaited<ReturnType<AccountsManager['probeLiveLanguageServer']>> } | null = null;
@@ -258,6 +260,7 @@ export class Backend {
     })();
 
     this.accountsManager = new AccountsManager(this.stateDir, { target: this.target });
+    this.promptLibrary = new PromptLibrary(this.stateDir);
     this.usageManager = new UsageStatsManager({
       stateDir: this.stateDir,
       geminiDir: this.geminiDir,
@@ -1048,6 +1051,10 @@ export class Backend {
         ? Math.max(0, Math.round(configured.insightsSubscriptionMonthlyUsd * 100) / 100)
         : DEFAULT_SUBSCRIPTION_MONTHLY_USD,
       hotkeyEnabled: configured.hotkeyEnabled !== false,
+      promptPickerShortcut:
+        typeof configured.promptPickerShortcut === 'string'
+          ? configured.promptPickerShortcut
+          : DEFAULT_PROMPT_PICKER_SHORTCUT,
       syncAgyCliOnSwitch: configured.syncAgyCliOnSwitch !== false,
       // P1-2: 焦点感知智能通知与可选 Webhook（Webhook 严格默认关闭，UI 仅返回脱敏 URL 与域名）
       agentNotifyEnabled: configured.agentNotifyEnabled !== false,
@@ -1100,6 +1107,7 @@ export class Backend {
     'webhookPreset',
     'webhookUrl',
     'webhookTemplate',
+    'promptPickerShortcut',
   ] as const;
 
   async savePreferences(patch: Record<string, unknown>) {

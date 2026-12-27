@@ -35,4 +35,10 @@ contextBridge.exposeInMainWorld('agbox', {
     ipcRenderer.on('agbox:agent-alert', listener);
     return () => ipcRenderer.removeListener('agbox:agent-alert', listener);
   },
+  // 快捷 Prompt 片段浮窗唤起事件（主进程 → 浮窗渲染层单向通知）。
+  onPromptPickerOpen: (callback) => {
+    const listener = (_event, ctx) => { try { callback(ctx || {}); } catch { /* 渲染层异常不回流主进程 */ } };
+    ipcRenderer.on('agbox:prompt-picker-open', listener);
+    return () => ipcRenderer.removeListener('agbox:prompt-picker-open', listener);
+  },
 });

@@ -8,7 +8,13 @@ import { join } from 'node:path';
 import { clipboard } from 'electron';
 import { Controller, type ConnectedRemoteRpcTarget, type RemoteSessionState } from '../core/controller.js';
 import { exportConversationsFromDir } from '../core/conversation-export.js';
-import type { HudAgentActivitySignal, HudExportRequest, HudExportResult } from '../core/hud/types.js';
+import type {
+  HudAgentActivitySignal,
+  HudExportRequest,
+  HudExportResult,
+  HudInsertPromptResult,
+  HudPromptPickerRequest,
+} from '../core/hud/types.js';
 import { resolveInitialRuntimeLanguage, resolveLocale, setActiveLocale } from '../core/i18n.js';
 import { getConfigStore, type ConfigStore } from './config-store.js';
 
@@ -23,6 +29,7 @@ export class HudService {
   private started = false;
   private lastStatus?: Record<string, unknown>;
   private readonly configStore: ConfigStore;
+  private openPromptPickerHandler: ((req: HudPromptPickerRequest) => void | Promise<void>) | null = null;
 
   constructor(
     private appPath: string,
@@ -34,6 +41,10 @@ export class HudService {
     private onAgentActivity?: (signal: HudAgentActivitySignal) => void,
   ) {
     this.configStore = configStore ?? getConfigStore(dirs);
+  }
+
+  public setOpenPromptPickerHandler(handler: ((req: HudPromptPickerRequest) => void | Promise<void>) | null): void {
+    this.openPromptPickerHandler = handler;
   }
 
   /** 状态快照广播给主窗口/托盘；渲染层据此展示连接模式。 */
@@ -87,6 +98,7 @@ export class HudService {
       onAgentActivity: (signal) => {
         try { this.onAgentActivity?.(signal); } catch { /* 通知观测失败不阻断 HUD */ }
       },
+      onHudOpenPromptPicker: (req) => this.openPromptPickerHandler?.(req),
       onStatus: this.handleStatus,
     });
     this.controller = controller;
@@ -139,6 +151,17 @@ export class HudService {
   /** 计费配置变化后通知所有 HUD 页面刷新显示。 */
   async refreshHudForPricingChange(): Promise<void> {
     await this.controller?.refreshHudForPricingChange().catch(() => {});
+  }
+
+  /** 在当前已连接的 Antigravity 聊天输入框安全插入纯文本（绝不自动发送）。 */
+  async insertPromptText(
+    text: string,
+    opts?: { targetId?: string; paneSlotId?: string },
+  ): Promise<HudInsertPromptResult> {
+    if (!this.controller || !this.started) {
+      return { ok: false, inserted: false, reason: 'hud_not_started' };
+    }
+    return this.controller.insertPromptText(text, opts);
   }
 
   /** HUD 快捷导出回调：在主进程只读提取当前会话并写入系统剪贴板，不阻塞聊天页。 */

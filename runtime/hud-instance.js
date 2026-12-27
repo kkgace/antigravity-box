@@ -267,6 +267,7 @@ export class HudInstance {
       this.applyMetricsToDom(this.lastMetrics);
     }
     this.syncExportButtonDom();
+    this.syncSnippetsButtonDom();
   }
 
   readRootCssVar(name) {
@@ -689,6 +690,26 @@ export class HudInstance {
         txt.textContent = nextText;
       }
     }
+  }
+
+  syncSnippetsButtonDom() {
+    const btn = this.getShadowEl('#hud-btn-snippets');
+    const txt = this.getShadowEl('#hud-txt-snippets');
+    if (!btn) return;
+    const label = this.t('snippetsBtnLabel');
+    btn.setAttribute?.('aria-label', label);
+    btn.setAttribute?.('title', label);
+    if (txt) {
+      const nextText = this.t('snippetsBtnText');
+      if (txt.textContent !== nextText) {
+        txt.textContent = nextText;
+      }
+    }
+  }
+
+  handleSnippetsClick(event) {
+    event?.stopPropagation?.();
+    this.emitBridgeEvent('OPEN_PROMPT_PICKER');
   }
 
   handleExportClick(event) {

@@ -25,6 +25,7 @@ const HUD_RUNTIME_FILES = [
   'hud-instance.js',
   'hud-dom-probe.js',
   'hud-dom-activity-probe.js',
+  'hud-prompt-insert.js',
   'hud-manager-observers.js',
   'hud-manager.js',
 ];

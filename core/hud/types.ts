@@ -524,6 +524,14 @@ export type HudClientEvent =
       format?: 'markdown' | 'json';
       requestId?: string;
       timestamp: number;
+    }
+  | {
+      type: 'OPEN_PROMPT_PICKER';
+      conversationId?: string;
+      cascadeId?: string;
+      paneSlotId?: string;
+      paneKind?: HudPaneKind;
+      timestamp: number;
     };
 
 export interface HudAgentActivitySignal {
@@ -539,6 +547,20 @@ export interface HudAgentActivitySignal {
   turnDurationSec?: number;
   tokensTotal?: number;
   timestamp: number;
+}
+
+export interface HudPromptPickerRequest {
+  targetId: string;
+  conversationId?: string;
+  paneSlotId?: string;
+}
+
+export interface HudInsertPromptResult {
+  ok: boolean;
+  inserted: boolean;
+  method?: string;
+  reason?: string;
+  targetId?: string;
 }
 
 export interface HudExportRequest {

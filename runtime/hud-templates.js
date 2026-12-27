@@ -54,6 +54,14 @@ export function buildHudShellHtml({ locale, t }) {
 
           <span class="hud-seg-sep hud-export-sep" aria-hidden="true"></span>
 
+          <!-- 快捷动作: 打开 Prompt 模板片段浮窗 -->
+          <button type="button" class="hud-action-btn hud-snippets-btn" id="hud-btn-snippets" aria-label="${t('snippetsBtnLabel')}" title="${t('snippetsBtnLabel')}">
+            <svg class="hud-snippets-icon" viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M9.2 1.8L3.8 8.8h4l-1 5.4 5.4-7h-4l1-5.4Z" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span class="hud-snippets-text" id="hud-txt-snippets">${t('snippetsBtnText')}</span>
+          </button>
+
           <!-- 快捷动作: 导出当前会话 Markdown 到剪贴板 -->
           <button type="button" class="hud-action-btn hud-export-btn" id="hud-btn-export" aria-label="${t('exportBtnLabel')}" title="${t('exportBtnLabel')}">
             <svg class="hud-export-icon" viewBox="0 0 16 16" aria-hidden="true">

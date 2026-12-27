@@ -22,7 +22,13 @@ import {
 } from './controller/types.js';
 import { PreflightProbe } from './controller/preflight-probe.js';
 import { HudCoordinator } from './controller/hud-coordinator.js';
-import type { HudAgentActivitySignal, HudExportRequest, HudExportResult } from './hud/types.js';
+import type {
+  HudAgentActivitySignal,
+  HudExportRequest,
+  HudExportResult,
+  HudInsertPromptResult,
+  HudPromptPickerRequest,
+} from './hud/types.js';
 import { CdpSessionManager } from './controller/cdp-session-manager.js';
 
 export type AssistantStatus = BaseAssistantStatus & {
@@ -152,6 +158,7 @@ export class Controller {
     }) => Promise<RemoteWindowVerification>;
     onHudExportConversation?: (req: HudExportRequest) => Promise<HudExportResult>;
     onAgentActivity?: (signal: HudAgentActivitySignal) => void;
+    onHudOpenPromptPicker?: (req: HudPromptPickerRequest) => void | Promise<void>;
     onStatus: (status: AssistantStatus) => void;
   }) {
     const initialLocale = normalizeLocale(options.locale ?? '') ?? 'zh-Hans';
@@ -236,6 +243,7 @@ export class Controller {
       scheduleSync: delayMs => this.sessions.scheduleSync(delayMs),
       onExportConversation: options.onHudExportConversation,
       onAgentActivity: options.onAgentActivity,
+      onOpenPromptPicker: options.onHudOpenPromptPicker,
       t: (key, params) => this.t(key, params),
     });
 
@@ -746,6 +754,12 @@ export class Controller {
   }
   public refreshHudForPricingChange(): Promise<void> {
     return this.hud.refreshAllForPricingChange();
+  }
+  public insertPromptText(
+    text: string,
+    opts?: { targetId?: string; paneSlotId?: string },
+  ): Promise<HudInsertPromptResult> {
+    return this.hud.insertPromptText(text, opts);
   }
 
   public snapshot(): AssistantStatus {
