@@ -32,6 +32,15 @@ import {
 import { projectInsightsReport } from './ipc-projections.js';
 import type { QuotaBurnRateEstimate } from './quota-history.js';
 import { parseJsonWithLocation } from './customizations.js';
+import {
+  CONTEXT_SAVER_TOOL_NAMES,
+  callContextSaverTool,
+  getContextSaverToolDefinitions,
+  isContextSaverToolName,
+  type ContextSaverMcpConfig,
+  type ContextSaverToolName,
+} from './mcp-context-saver-tools.js';
+import { isSensitiveFilePath } from './secret-shield.js';
 import { isWindows } from './platform/index.js';
 import {
   ensurePrivateDirAcl,
@@ -48,7 +57,7 @@ import {
 } from '../windows/paths.js';
 
 export const LOCAL_MCP_SERVER_NAME = 'antigravity-box-readonly';
-export const LOCAL_MCP_SERVER_VERSION = '0.3.0';
+export const LOCAL_MCP_SERVER_VERSION = '0.4.0';
 export const LOCAL_MCP_PROTOCOL_VERSION = '2025-03-26';
 export const SUPPORTED_MCP_PROTOCOL_VERSIONS: ReadonlySet<string> = new Set([
   '2025-06-18',
@@ -250,6 +259,12 @@ export interface QuotaAndUsageSnapshotInput {
   insights: InsightsReport;
 }
 
+export interface LocalMcpAllowedWorkspaceSummary {
+  id: string;
+  label: string;
+  exists: boolean;
+}
+
 export interface LocalMcpToolDeps {
   conversationsDir: string | (() => string);
   searchIndex: ConversationSearchIndex;
@@ -258,6 +273,10 @@ export interface LocalMcpToolDeps {
     insightsPeriod: InsightsPeriod;
   }) => Promise<QuotaAndUsageSnapshotInput>;
   serverVersion?: string;
+  /** P2-1 省额只读 MCP 工具集静态配置（默认严格关闭）。 */
+  contextSaver?: Partial<ContextSaverMcpConfig> | null;
+  /** P2-1 省额只读 MCP 工具集动态配置读取器（优先于 contextSaver，便于设置变更即时生效）。 */
+  getContextSaverConfig?: () => Partial<ContextSaverMcpConfig> | null | undefined;
 }
 
 export interface LocalMcpServerStatus {
@@ -270,9 +289,44 @@ export interface LocalMcpServerStatus {
   tokenMasked: string;
   globalInstalled: boolean;
   globalConfigDisplayPath: string;
-  tools: readonly LocalMcpToolName[];
+  tools: readonly (LocalMcpToolName | ContextSaverToolName)[];
+  contextSaverEnabled?: boolean;
+  contextSaverAllowedWorkspaces?: LocalMcpAllowedWorkspaceSummary[];
+  contextSaverTools?: readonly ContextSaverToolName[];
   lastError: string | null;
 }
+
+/**
+ * 构造 P2-1 省额只读 MCP 工具集的生效配置：
+ * - 默认严格关闭（enabled: false）且白名单为空；
+ * - 强制将 `core/secret-shield.ts#isSensitiveFilePath` 与可选自定义守卫取并集且 fail-closed。
+ */
+export function buildEffectiveContextSaverConfig(
+  raw?: Partial<ContextSaverMcpConfig> | null,
+): ContextSaverMcpConfig {
+  const customCheck = typeof raw?.isSensitivePath === 'function' ? raw.isSensitivePath : null;
+  return {
+    enabled: raw?.enabled === true,
+    allowedWorkspaces: Array.isArray(raw?.allowedWorkspaces) ? [...raw.allowedWorkspaces] : [],
+    ...(raw?.maxResponseChars !== undefined ? { maxResponseChars: raw.maxResponseChars } : {}),
+    isSensitivePath: (relPath: string): boolean => {
+      try {
+        if (isSensitiveFilePath(relPath)) return true;
+      } catch {
+        return true;
+      }
+      if (customCheck) {
+        try {
+          if (customCheck(relPath)) return true;
+        } catch {
+          return true;
+        }
+      }
+      return false;
+    },
+  };
+}
+void CONTEXT_SAVER_TOOL_NAMES;
 
 const AGBOX_MCP_TOKEN_RE = /\bagbox_mcp_[A-Za-z0-9_-]{8,}\b/g;
 const SHORT_SK_TOKEN_RE = /\bsk-(?:ant-)?[A-Za-z0-9_-]{10,}\b/g;
@@ -1081,11 +1135,15 @@ export async function handleMcpJsonRpcRequest(
   }
 
   if (method === 'tools/list') {
+    const csConfig = buildEffectiveContextSaverConfig(
+      deps.getContextSaverConfig ? deps.getContextSaverConfig() : deps.contextSaver,
+    );
+    const extraTools = getContextSaverToolDefinitions(csConfig);
     return {
       jsonrpc: '2.0',
       id,
       result: {
-        tools: LOCAL_MCP_TOOL_DEFINITIONS,
+        tools: extraTools.length > 0 ? [...LOCAL_MCP_TOOL_DEFINITIONS, ...extraTools] : LOCAL_MCP_TOOL_DEFINITIONS,
       },
     };
   }
@@ -1093,11 +1151,33 @@ export async function handleMcpJsonRpcRequest(
   if (method === 'tools/call') {
     const toolName = typeof params.name === 'string' ? params.name.trim() : '';
     const toolArgs = params.arguments === undefined ? {} : params.arguments;
-    if (!toolName || !LOCAL_MCP_READONLY_TOOL_NAMES.includes(toolName as LocalMcpToolName)) {
+    const isBuiltInTool = LOCAL_MCP_READONLY_TOOL_NAMES.includes(toolName as LocalMcpToolName);
+    const isContextSaver = isContextSaverToolName(toolName);
+
+    if (!toolName || (!isBuiltInTool && !isContextSaver)) {
       return makeRpcError(id, -32602, `Unknown or disallowed tool: "${toolName || '(empty)'}"`);
     }
     if (!toolArgs || typeof toolArgs !== 'object' || Array.isArray(toolArgs)) {
       return makeRpcError(id, -32602, 'Invalid params: tool "arguments" must be an object');
+    }
+
+    if (isContextSaver) {
+      const csConfig = buildEffectiveContextSaverConfig(
+        deps.getContextSaverConfig ? deps.getContextSaverConfig() : deps.contextSaver,
+      );
+      if (csConfig.enabled !== true) {
+        return makeRpcError(
+          id,
+          -32602,
+          `Context-saver read-only MCP tool "${toolName}" is disabled (default off).`,
+        );
+      }
+      const csResult = await callContextSaverTool(toolName, toolArgs, csConfig);
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: csResult,
+      };
     }
 
     try {

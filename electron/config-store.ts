@@ -55,6 +55,8 @@ export interface RuntimePreferencesData {
   localMcpEnabled?: boolean;
   localMcpPort?: number;
   localMcpToken?: string;
+  localMcpContextSaverEnabled?: boolean;
+  localMcpAllowedWorkspaces?: string[];
 }
 
 export interface ConfigJsonPatch {
@@ -104,6 +106,8 @@ export const ALLOWED_RUNTIME_PREFERENCE_KEYS: ReadonlySet<string> = new Set([
   'localMcpEnabled',
   'localMcpPort',
   'localMcpToken',
+  'localMcpContextSaverEnabled',
+  'localMcpAllowedWorkspaces',
 ]);
 
 export const ALLOWED_CONFIG_JSON_PATCH_KEYS: ReadonlySet<string> = new Set([
@@ -163,6 +167,35 @@ export function sanitizeLocalMcpPort(raw: unknown): number | undefined {
   return num;
 }
 
+function sanitizeAbsoluteDirectoryList(rawList: unknown[]): string[] {
+  const cleaned: string[] = [];
+  const seen = new Set<string>();
+  for (const item of rawList) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (
+      !trimmed ||
+      trimmed.length > 512 ||
+      /[\x00-\x1f\x7f]/.test(trimmed) ||
+      trimmed.startsWith('\\\\') ||
+      trimmed.startsWith('//') ||
+      trimmed.startsWith('\\??\\') ||
+      /^\/\/[?.]\//.test(trimmed) ||
+      !isAbsolute(trimmed)
+    ) {
+      continue;
+    }
+    const resolved = resolve(trimmed);
+    const key = normalizePathForCompare(resolved);
+    if (!seen.has(key)) {
+      seen.add(key);
+      cleaned.push(resolved);
+      if (cleaned.length >= 50) break;
+    }
+  }
+  return cleaned;
+}
+
 /** 严格按白名单与类型清洗 runtime-preferences.json 载荷。 */
 export function sanitizeRuntimePreferencesPatch(
   raw: Record<string, unknown>,
@@ -220,32 +253,7 @@ export function sanitizeRuntimePreferencesPatch(
       : 0;
   }
   if (Array.isArray(raw.customWorkspaces)) {
-    const cleaned: string[] = [];
-    const seen = new Set<string>();
-    for (const item of raw.customWorkspaces) {
-      if (typeof item !== 'string') continue;
-      const trimmed = item.trim();
-      if (
-        !trimmed ||
-        trimmed.length > 512 ||
-        /[\x00-\x1f\x7f]/.test(trimmed) ||
-        trimmed.startsWith('\\\\') ||
-        trimmed.startsWith('//') ||
-        trimmed.startsWith('\\??\\') ||
-        /^\/\/[?.]\//.test(trimmed) ||
-        !isAbsolute(trimmed)
-      ) {
-        continue;
-      }
-      const resolved = resolve(trimmed);
-      const key = normalizePathForCompare(resolved);
-      if (!seen.has(key)) {
-        seen.add(key);
-        cleaned.push(resolved);
-        if (cleaned.length >= 50) break;
-      }
-    }
-    out.customWorkspaces = cleaned;
+    out.customWorkspaces = sanitizeAbsoluteDirectoryList(raw.customWorkspaces);
   }
 
   if (typeof raw.agentNotifyEnabled === 'boolean') out.agentNotifyEnabled = raw.agentNotifyEnabled;
@@ -298,6 +306,12 @@ export function sanitizeRuntimePreferencesPatch(
     if (trimmed.length <= 4096 && !/[\r\n\0]/.test(trimmed)) {
       out.localMcpToken = trimmed;
     }
+  }
+  if (typeof raw.localMcpContextSaverEnabled === 'boolean') {
+    out.localMcpContextSaverEnabled = raw.localMcpContextSaverEnabled;
+  }
+  if (Array.isArray(raw.localMcpAllowedWorkspaces)) {
+    out.localMcpAllowedWorkspaces = sanitizeAbsoluteDirectoryList(raw.localMcpAllowedWorkspaces);
   }
 
   return out;

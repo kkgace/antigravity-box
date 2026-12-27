@@ -814,7 +814,7 @@ function renderConversations() {
 /* ---------------- Customizations (规则与 MCP, 模块化至 pages/customizations.js) ---------------- */
 
 function renderCustomizations() {
-  return renderCustomizationsPage({ el, runWithSpinner });
+  return renderCustomizationsPage({ el, langIsEn, runWithSpinner });
 }
 
 /* ---------------- Prompts (提示词库, 模块化至 pages/prompts.js) ---------------- */
@@ -1663,6 +1663,23 @@ async function renderSettings() {
         </div>
         <button class="btn small" id="cfg-local-mcp-rotate">${t('轮换 Token')}</button>
       </div>
+      <div class="setting-row">
+        <div class="info">
+          <div class="title">${t('省额只读 MCP 工具集（默认关闭）')}</div>
+          <div class="desc">${t('向本地 MCP Server 额外暴露 3 个纯只读省额工具（batch_search_workspace / read_file_slices / sieve_log_fts5）：仅限下方白名单目录、强制拦截 .env 与密钥敏感文件、单次响应严格 <=8KB 脱敏截断')}</div>
+        </div>
+        <label class="switch"><input type="checkbox" id="cfg-local-mcp-cs-enabled" ${mcpInfo.contextSaverEnabled === true ? 'checked' : ''} /><span class="slider"></span></label>
+      </div>
+      <div class="setting-row setting-row-stack">
+        <div class="info">
+          <div class="title">${t('受控工作区白名单')}</div>
+          <div class="desc">${t('仅允许通过系统目录选择器添加本地绝对目录（拒绝手填 UNC、相对路径、符号链接或不存在目录）；未配置白名单时 3 个省额工具会自动拒绝执行')}</div>
+        </div>
+        <div id="cfg-local-mcp-ws-list" class="cust-scope-strip" style="margin:4px 0 6px;"></div>
+        <div class="webhook-actions-row">
+          <button class="btn small" id="cfg-local-mcp-ws-add">${t('添加白名单目录…')}</button>
+        </div>
+      </div>
       <div class="setting-row setting-row-stack">
         <div class="info">
           <div class="title">${t('客户端接入与全局 mcp_config.json')} · <span class="local-mcp-global-badge" id="cfg-local-mcp-global-badge">${mcpInfo.globalInstalled ? t('已写入全局配置') : t('未写入全局配置')}</span></div>
@@ -1984,6 +2001,36 @@ async function renderSettings() {
     await refreshUsage();
   });
 
+  const renderLocalMcpWorkspaces = (list) => {
+    const box = el('cfg-local-mcp-ws-list');
+    if (!box) return;
+    const items = Array.isArray(list) ? list : [];
+    if (items.length === 0) {
+      box.innerHTML = `<span class="muted" style="font-size:12px;">${t('尚未添加受控工作区白名单目录')}</span>`;
+      return;
+    }
+    box.innerHTML = items.map(ws => `
+      <span class="cust-ws-chip">
+        <span style="padding:3px 8px;font-size:12px;">
+          ${escapeHtml(ws.label || ws.id)}
+          ${ws.exists === false ? `<span class="badge warn" style="margin-left:4px;">${t('缺失')}</span>` : ''}
+        </span>
+        <button type="button" class="cust-ws-remove" data-mcp-ws-remove="${escapeHtml(ws.id)}" title="${t('移除白名单目录')}" aria-label="${t('移除白名单目录')}">×</button>
+      </span>`).join('');
+    for (const btn of box.querySelectorAll('[data-mcp-ws-remove]')) {
+      btn.onclick = () => runWithSpinner(btn, async () => {
+        try {
+          const res = await invoke('local_mcp_workspace_remove', { workspaceId: btn.dataset.mcpWsRemove });
+          if (res?.mcp) applyLocalMcpView(res.mcp);
+          state.config = await invoke('config_get');
+          setLocalMcpStatusMsg(t('已移除受控工作区白名单目录'), 'muted');
+        } catch (e) {
+          setLocalMcpStatusMsg(e.message || t('操作失败:'), 'bad');
+        }
+      });
+    }
+  };
+
   const applyLocalMcpView = (nextMcp) => {
     if (!nextMcp) return;
     mcpInfo = nextMcp;
@@ -1996,7 +2043,45 @@ async function renderSettings() {
     el('cfg-local-mcp-token').textContent = nextMcp.tokenMasked || t('首次启用或复制配置时自动生成');
     el('cfg-local-mcp-global-badge').textContent = nextMcp.globalInstalled ? t('已写入全局配置') : t('未写入全局配置');
     el('cfg-local-mcp-remove').disabled = !nextMcp.globalInstalled;
+    const csSwitch = el('cfg-local-mcp-cs-enabled');
+    if (csSwitch) csSwitch.checked = nextMcp.contextSaverEnabled === true;
+    renderLocalMcpWorkspaces(nextMcp.contextSaverAllowedWorkspaces);
   };
+  renderLocalMcpWorkspaces(mcpInfo.contextSaverAllowedWorkspaces);
+
+  el('cfg-local-mcp-cs-enabled').onchange = async () => {
+    const sw = el('cfg-local-mcp-cs-enabled');
+    sw.disabled = true;
+    try {
+      const res = await invoke('local_mcp_context_saver_set', { enabled: sw.checked });
+      if (res?.mcp) applyLocalMcpView(res.mcp);
+      state.config = await invoke('config_get');
+      setLocalMcpStatusMsg(
+        sw.checked ? t('已开启省额只读 MCP 工具集（需配合下方工作区白名单生效）') : t('已关闭省额只读 MCP 工具集'),
+        sw.checked ? 'ok' : 'muted',
+      );
+    } catch (e) {
+      sw.checked = Boolean(mcpInfo.contextSaverEnabled);
+      setLocalMcpStatusMsg(e.message || t('操作失败:'), 'bad');
+    } finally {
+      sw.disabled = false;
+    }
+  };
+
+  el('cfg-local-mcp-ws-add').onclick = () => runWithSpinner('cfg-local-mcp-ws-add', async () => {
+    try {
+      const res = await invoke('local_mcp_workspace_add');
+      if (res?.canceled) return;
+      if (res?.mcp) applyLocalMcpView(res.mcp);
+      state.config = await invoke('config_get');
+      setLocalMcpStatusMsg(
+        res?.added ? t('已添加受控工作区白名单目录') : t('该目录已在受控工作区白名单中'),
+        'ok',
+      );
+    } catch (e) {
+      setLocalMcpStatusMsg(e.message || t('操作失败:'), 'bad');
+    }
+  });
 
   const setLocalMcpStatusMsg = (text, kind = 'muted') => {
     const box = el('cfg-local-mcp-status');

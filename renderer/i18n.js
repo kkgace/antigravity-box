@@ -987,6 +987,33 @@ const en = {
   '已安装 agy CLI 状态栏': 'Installed agy CLI statusline',
   '已卸载 agy CLI 状态栏': 'Uninstalled agy CLI statusline',
   '已从备份快照恢复': 'Restored from backup snapshot',
+
+  // v0.4.0 Wave 2: Safety Guardrails / Plugin Governance / Work Summary & Rescue / Context-Saver MCP
+  '省额只读 MCP 工具集（默认关闭）': 'Context-Saver Read-Only MCP Tools (Default Off)',
+  '向本地 MCP Server 额外暴露 3 个纯只读省额工具（batch_search_workspace / read_file_slices / sieve_log_fts5）：仅限下方白名单目录、强制拦截 .env 与密钥敏感文件、单次响应严格 <=8KB 脱敏截断': 'Expose 3 additional read-only context-saver tools (batch_search_workspace / read_file_slices / sieve_log_fts5) on the local MCP server: restricted to whitelisted workspaces below, blocks .env and secret files, and enforces <=8KB redacted responses.',
+  '受控工作区白名单': 'Allowed Workspace Whitelist',
+  '仅允许通过系统目录选择器添加本地绝对目录（拒绝手填 UNC、相对路径、符号链接或不存在目录）；未配置白名单时 3 个省额工具会自动拒绝执行': 'Only local absolute directories chosen via the native folder picker are accepted (rejects UNC, relative paths, symlinks, or missing folders); all 3 tools are denied when the whitelist is empty.',
+  '添加白名单目录…': 'Add Allowed Folder…',
+  '尚未添加受控工作区白名单目录': 'No whitelisted workspace folders configured yet',
+  '移除白名单目录': 'Remove whitelisted folder',
+  '已移除受控工作区白名单目录': 'Removed whitelisted workspace folder',
+  '已开启省额只读 MCP 工具集（需配合下方工作区白名单生效）': 'Enabled context-saver read-only MCP tools (requires at least one whitelisted workspace below)',
+  '已关闭省额只读 MCP 工具集': 'Disabled context-saver read-only MCP tools',
+  '已添加受控工作区白名单目录': 'Added whitelisted workspace folder',
+  '该目录已在受控工作区白名单中': 'That folder is already in the workspace whitelist',
+  '异常会话体检': 'Session Health Check',
+  '检测到异常会话，建议只读抢救': 'Anomalous session detected — read-only rescue recommended',
+  '损坏待抢救': 'Corrupted · Rescue',
+  '异常告警': 'Health Warning',
+  '只读抢救': 'Rescue',
+  '发现异常会话': 'Anomalous Sessions',
+  '统一静态体检 Rules / Skills / Agents / Hooks 与 MCP 配置、社区插件治理与安全护栏': 'Unified static audit for Rules / Skills / Agents / Hooks & MCP configs, community plugin governance, and safety guardrails',
+  '静态体检': 'Static Audit',
+  '插件与场景': 'Plugins & Presets',
+  '安全护栏': 'Safety Guardrails',
+  '个人使用深度洞察、Zero-PII 周期复盘与纯本地零 LLM 工作日报': 'Personal usage insights, Zero-PII periodic review, and local 0-LLM work summary',
+  '使用洞察': 'Usage Insights',
+  '工作日报': 'Work Summary',
 };
 
 export function t(key, vars) {

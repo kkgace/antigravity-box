@@ -848,6 +848,8 @@ export async function createBackupArchive(options: BackupCreateOptions): Promise
         'quota-history.jsonl',
         'usage-rate-locks.json',
         'prompts.json',
+        'scene-presets.json',
+        'work-summary-notes.json',
       ];
       for (const fileName of boxPrefFiles) {
         if (isForbiddenCredentialPath(fileName)) continue;
@@ -896,7 +898,7 @@ export async function createBackupArchive(options: BackupCreateOptions): Promise
     const manifest: BackupManifest = {
       schema: 1,
       format: BACKUP_FORMAT_ID,
-      appVersion: options.appVersion ?? '0.3.0',
+      appVersion: options.appVersion ?? '0.4.0',
       createdAt: new Date().toISOString(),
       platform: process.platform,
       scopes,

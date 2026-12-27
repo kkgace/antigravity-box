@@ -4,7 +4,8 @@
  * 向 IPC 路由暴露账号、配额、用量、配额等效估算、代理与维护能力。
  * 凭证绝不跨 IPC 边界传向渲染进程。
  */
-import { join } from 'node:path';
+import { lstat } from 'node:fs/promises';
+import { basename, join, parse } from 'node:path';
 import { homedir } from 'node:os';
 import { sanitizeError } from '../core/files.js';
 import { appendQuotaSnapshot, readQuotaHistory, type QuotaBurnRateEstimate } from '../core/quota-history.js';
@@ -131,9 +132,11 @@ import {
   removeFromGlobalMcpConfig,
   unprotectLocalMcpTokenFromStorage,
   validateLocalMcpPort,
+  type LocalMcpAllowedWorkspaceSummary,
   type LocalMcpServerStatus,
   type QuotaAndUsageSnapshotInput,
 } from '../core/local-mcp-server.js';
+import { CONTEXT_SAVER_TOOL_NAMES } from '../core/mcp-context-saver-tools.js';
 import { redactWindowsPaths } from './security.js';
 import { PromptLibrary } from '../core/prompt-library.js';
 import {
@@ -155,6 +158,7 @@ import {
   type ConversationSearchResponse,
 } from '../core/conversation-search.js';
 import {
+  makeOpaqueId,
   resolveAuthorizedCustomizationOpenTarget,
   rollbackLastMcpConfigChange,
   scanCustomizations as runCustomizationsScan,
@@ -250,6 +254,10 @@ export class Backend {
   private cachedLocalMcpTokenPlain = '';
   private cachedLocalMcpEnabled = false;
   private cachedLocalMcpPort = DEFAULT_LOCAL_MCP_PORT;
+  private cachedLocalMcpContextSaverEnabled = false;
+  private cachedLocalMcpAllowedWorkspaces: string[] = [];
+  private cachedPrivacyMaskEnabled = false;
+  private localMcpWorkspaceRegistry = new Map<string, string>();
   private preferencesInitPromise: Promise<void>;
   private proxyInitPromise: Promise<void>;
   private customizationsWhitelist = new Map<string, InternalWhitelistEntry>();
@@ -313,6 +321,11 @@ export class Backend {
     this.cachedLocalMcpPort = typeof initialPrefs.localMcpPort === 'number'
       ? initialPrefs.localMcpPort
       : DEFAULT_LOCAL_MCP_PORT;
+    this.cachedLocalMcpContextSaverEnabled = initialPrefs.localMcpContextSaverEnabled === true;
+    this.cachedLocalMcpAllowedWorkspaces = Array.isArray(initialPrefs.localMcpAllowedWorkspaces)
+      ? [...initialPrefs.localMcpAllowedWorkspaces]
+      : [];
+    this.cachedPrivacyMaskEnabled = initialPrefs.privacyMaskEnabled === true;
     this.localMcpInitPromise = (async () => {
       try {
         const stored = typeof initialPrefs.localMcpToken === 'string' ? initialPrefs.localMcpToken.trim() : '';
@@ -389,6 +402,10 @@ export class Backend {
       searchIndex: this.conversationSearchIndex,
       getQuotaAndUsageSnapshot: ({ range, insightsPeriod }) =>
         this.buildZeroPiiQuotaAndUsageSnapshot({ range, insightsPeriod }),
+      getContextSaverConfig: () => ({
+        enabled: this.cachedLocalMcpContextSaverEnabled,
+        allowedWorkspaces: [...this.cachedLocalMcpAllowedWorkspaces],
+      }),
     });
 
     // 将实测配额观察回写进配额周期快照库（供等效估算与周期基准参考）
@@ -420,10 +437,19 @@ export class Backend {
     this.cachedRefreshIntervalMinutes = Number.isFinite(prefs.quotaRefreshIntervalMinutes)
       ? Math.max(0, Number(prefs.quotaRefreshIntervalMinutes))
       : 0;
+    this.cachedPrivacyMaskEnabled = prefs.privacyMaskEnabled === true;
+    this.cachedLocalMcpContextSaverEnabled = prefs.localMcpContextSaverEnabled === true;
+    this.cachedLocalMcpAllowedWorkspaces = Array.isArray(prefs.localMcpAllowedWorkspaces)
+      ? [...prefs.localMcpAllowedWorkspaces]
+      : [];
     const pricePrefs = await this.configStore.readPricingPreferences();
     if (pricePrefs) {
       this.usageManager.setAutoRemotePricingSync(pricePrefs.enabled === true);
     }
+  }
+
+  getPrivacyMaskEnabledSync(): boolean {
+    return this.cachedPrivacyMaskEnabled;
   }
 
   private async ensurePreferencesReady(): Promise<void> {
@@ -1366,6 +1392,10 @@ export class Backend {
       webhookTemplate: typeof configured.webhookTemplate === 'string' ? configured.webhookTemplate : '',
       localMcpEnabled: configured.localMcpEnabled === true,
       localMcpPort: typeof configured.localMcpPort === 'number' ? configured.localMcpPort : DEFAULT_LOCAL_MCP_PORT,
+      localMcpContextSaverEnabled: configured.localMcpContextSaverEnabled === true,
+      localMcpAllowedWorkspacesCount: Array.isArray(configured.localMcpAllowedWorkspaces)
+        ? configured.localMcpAllowedWorkspaces.length
+        : 0,
       autoSwitch,
       autoRemotePricingSync: pricePrefs?.enabled === true,
       proxy,
@@ -1408,8 +1438,12 @@ export class Backend {
     await this.webhookInitPromise;
     await this.localMcpInitPromise;
     const normalizedPatch: Record<string, unknown> = { ...patch };
-    // 安全边界：禁止通过通用偏好接口写入或覆写本地 MCP Bearer Token
+    // 安全边界：禁止通过通用偏好接口写入或覆写本地 MCP Bearer Token 或省额工具工作区白名单路径
     delete normalizedPatch.localMcpToken;
+    delete normalizedPatch.localMcpAllowedWorkspaces;
+    if (typeof normalizedPatch.privacyMaskEnabled === 'boolean') {
+      this.cachedPrivacyMaskEnabled = normalizedPatch.privacyMaskEnabled;
+    }
 
     if ('webhookTemplate' in normalizedPatch) {
       const tpl = typeof normalizedPatch.webhookTemplate === 'string' ? normalizedPatch.webhookTemplate : '';
@@ -1725,7 +1759,7 @@ export class Backend {
       targetZipPath,
       geminiDir: this.geminiDir,
       stateDir: this.stateDir,
-      appVersion: options.appVersion ?? (this.appVersion || '0.3.0'),
+      appVersion: options.appVersion ?? (this.appVersion || '0.4.0'),
     });
   }
 
@@ -1807,6 +1841,26 @@ export class Backend {
       }
     }
     return [...paths];
+  }
+
+  /** Wave 2 (P1-1 / P1-2): 返回主进程维护的受信任工作区列表（不透明 ID -> 路径，供安全护栏与插件治理域共用）。 */
+  async listTrustedWorkspaces(): Promise<Array<{ id: string; label: string; path: string; source: 'ledger' | 'custom'; exists: boolean }>> {
+    await this.ensurePreferencesReady();
+    if (this.customizationsWorkspaces.size === 0) {
+      await this.scanCustomizations().catch(() => null);
+    }
+    const items: Array<{ id: string; label: string; path: string; source: 'ledger' | 'custom'; exists: boolean }> = [];
+    for (const rec of this.customizationsWorkspaces.values()) {
+      const st = await lstat(rec.path).catch(() => null);
+      items.push({
+        id: rec.id,
+        label: rec.label,
+        path: rec.path,
+        source: rec.source,
+        exists: Boolean(st && !st.isSymbolicLink() && st.isDirectory()),
+      });
+    }
+    return items;
   }
 
   /** P0-3: 从配额概览提取纯数值、零 PII 的状态栏快照片段。 */
@@ -2255,7 +2309,27 @@ export class Backend {
     return this.getLocalMcpStatus();
   }
 
-  /** P2-2: 读取本地只读 MCP 服务状态（仅返回脱敏 Token 掩码，绝不暴露明文 Token）。 */
+  private async buildLocalMcpWorkspaceSummaries(
+    rawPaths: readonly string[],
+  ): Promise<LocalMcpAllowedWorkspaceSummary[]> {
+    const nextRegistry = new Map<string, string>();
+    const summaries: LocalMcpAllowedWorkspaceSummary[] = [];
+    for (const dirPath of rawPaths) {
+      const id = makeOpaqueId('mcpws', normalizePathForCompare(dirPath));
+      if (nextRegistry.has(id)) continue;
+      nextRegistry.set(id, dirPath);
+      const st = await lstat(dirPath).catch(() => null);
+      summaries.push({
+        id,
+        label: basename(dirPath) || dirPath,
+        exists: Boolean(st && !st.isSymbolicLink() && st.isDirectory()),
+      });
+    }
+    this.localMcpWorkspaceRegistry = nextRegistry;
+    return summaries;
+  }
+
+  /** P2-2 + P2-1: 读取本地只读 MCP 服务状态（仅返回脱敏 Token 掩码与不透明工作区摘要，绝不暴露明文 Token 或本机绝对路径）。 */
   async getLocalMcpStatus(): Promise<LocalMcpServerStatus> {
     await this.ensurePreferencesReady();
     await this.localMcpInitPromise;
@@ -2264,13 +2338,20 @@ export class Backend {
     this.cachedLocalMcpPort = typeof prefs.localMcpPort === 'number'
       ? prefs.localMcpPort
       : DEFAULT_LOCAL_MCP_PORT;
+    this.cachedLocalMcpContextSaverEnabled = prefs.localMcpContextSaverEnabled === true;
+    this.cachedLocalMcpAllowedWorkspaces = Array.isArray(prefs.localMcpAllowedWorkspaces)
+      ? [...prefs.localMcpAllowedWorkspaces]
+      : [];
 
     const activePort = this.localMcpServer.isRunning ? this.localMcpServer.port : this.cachedLocalMcpPort;
-    const globalCheck = await inspectGlobalMcpConfigInstallation({ geminiDir: this.geminiDir }).catch(() => ({
-      installed: false,
-      displayPath: '~/.gemini/config/mcp_config.json',
-      configuredUrl: null,
-    }));
+    const [globalCheck, workspaceSummaries] = await Promise.all([
+      inspectGlobalMcpConfigInstallation({ geminiDir: this.geminiDir }).catch(() => ({
+        installed: false,
+        displayPath: '~/.gemini/config/mcp_config.json',
+        configuredUrl: null,
+      })),
+      this.buildLocalMcpWorkspaceSummaries(this.cachedLocalMcpAllowedWorkspaces),
+    ]);
 
     return {
       enabled: this.cachedLocalMcpEnabled,
@@ -2282,9 +2363,87 @@ export class Backend {
       tokenMasked: maskLocalMcpToken(this.cachedLocalMcpTokenPlain),
       globalInstalled: globalCheck.installed,
       globalConfigDisplayPath: globalCheck.displayPath,
-      tools: LOCAL_MCP_READONLY_TOOL_NAMES,
+      tools: this.cachedLocalMcpContextSaverEnabled
+        ? [...LOCAL_MCP_READONLY_TOOL_NAMES, ...CONTEXT_SAVER_TOOL_NAMES]
+        : LOCAL_MCP_READONLY_TOOL_NAMES,
+      contextSaverEnabled: this.cachedLocalMcpContextSaverEnabled,
+      contextSaverAllowedWorkspaces: workspaceSummaries,
+      contextSaverTools: CONTEXT_SAVER_TOOL_NAMES,
       lastError: this.localMcpServer.error,
     };
+  }
+
+  /** P2-1: 启停省额只读 MCP 工具集（严格默认关闭；变更对运行中的本地 MCP Server 即时生效）。 */
+  async setLocalMcpContextSaverEnabled(enabled: boolean): Promise<LocalMcpServerStatus> {
+    await this.ensurePreferencesReady();
+    await this.localMcpInitPromise;
+    const nextEnabled = enabled === true;
+    this.cachedLocalMcpContextSaverEnabled = nextEnabled;
+    await this.configStore.updateRuntimePreferences({
+      localMcpContextSaverEnabled: nextEnabled,
+    });
+    return this.getLocalMcpStatus();
+  }
+
+  /** P2-1: 通过主进程系统目录选择器添加省额只读 MCP 受控工作区白名单（拒绝 UNC、相对路径、磁盘根与不存在目录）。 */
+  async addLocalMcpAllowedWorkspace(
+    directoryPath: string,
+  ): Promise<{ added: boolean; workspace: LocalMcpAllowedWorkspaceSummary | null; status: LocalMcpServerStatus }> {
+    await this.ensurePreferencesReady();
+    await this.localMcpInitPromise;
+    const checked = await validateWorkspaceDirectory(directoryPath);
+    if (!checked.ok) {
+      throw new Error(checked.error);
+    }
+    if (parse(checked.realPath).root === checked.realPath) {
+      throw new Error('拒绝将磁盘根目录加入省额只读 MCP 白名单，请选择具体项目目录');
+    }
+    const prefs = await this.configStore.readRuntimePreferences();
+    const existing = Array.isArray(prefs.localMcpAllowedWorkspaces) ? prefs.localMcpAllowedWorkspaces : [];
+    const targetKey = normalizePathForCompare(checked.realPath);
+    const alreadyExists = existing.some((p) => normalizePathForCompare(p) === targetKey);
+    const next = alreadyExists ? existing : [...existing, checked.realPath];
+    if (!alreadyExists) {
+      await this.configStore.updateRuntimePreferences({
+        localMcpAllowedWorkspaces: next,
+      });
+    }
+    this.cachedLocalMcpAllowedWorkspaces = [...next];
+    const status = await this.getLocalMcpStatus();
+    const targetId = makeOpaqueId('mcpws', targetKey);
+    const workspace = status.contextSaverAllowedWorkspaces?.find((w) => w.id === targetId) ?? null;
+    return { added: !alreadyExists, workspace, status };
+  }
+
+  /** P2-1: 按不透明工作区 ID 移除省额只读 MCP 受控工作区白名单条目。 */
+  async removeLocalMcpAllowedWorkspace(
+    workspaceId: string,
+  ): Promise<{ removed: boolean; status: LocalMcpServerStatus }> {
+    await this.ensurePreferencesReady();
+    await this.localMcpInitPromise;
+    const cleanId = String(workspaceId ?? '').trim();
+    if (!cleanId) {
+      throw new Error('缺少工作区标识');
+    }
+    const prefs = await this.configStore.readRuntimePreferences();
+    const existing = Array.isArray(prefs.localMcpAllowedWorkspaces) ? prefs.localMcpAllowedWorkspaces : [];
+    if (this.localMcpWorkspaceRegistry.size === 0 && existing.length > 0) {
+      await this.buildLocalMcpWorkspaceSummaries(existing);
+    }
+    const targetPath = this.localMcpWorkspaceRegistry.get(cleanId);
+    if (!targetPath) {
+      return { removed: false, status: await this.getLocalMcpStatus() };
+    }
+    const targetKey = normalizePathForCompare(targetPath);
+    const next = existing.filter((p) => normalizePathForCompare(p) !== targetKey);
+    const removed = next.length !== existing.length;
+    if (removed) {
+      await this.configStore.updateRuntimePreferences({
+        localMcpAllowedWorkspaces: next,
+      });
+    }
+    this.cachedLocalMcpAllowedWorkspaces = [...next];
+    return { removed, status: await this.getLocalMcpStatus() };
   }
 
   /** P2-2: 启停本地只读 MCP Server 或更新监听端口（严格仅绑定 127.0.0.1）。 */

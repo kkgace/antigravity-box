@@ -8,6 +8,8 @@ import {
   escapeHtml,
 } from '../common.js';
 import { t } from '../i18n.js';
+import { mountSubtabs } from '../subtabs.js';
+import { mountWorkSummarySubtab } from './work-summary.js';
 
 const PERIOD_OPTIONS = [
   { key: 'week', zh: '本周', en: '7D' },
@@ -664,7 +666,20 @@ export async function renderInsightsPage({ state, el, langIsEn }) {
     }, 5000);
   };
 
+  root.innerHTML = `
+    <div class="page-head-row" style="margin-bottom:10px;">
+      <div>
+        <h1>${t('洞察')}</h1>
+        <p class="page-sub">${t('个人使用深度洞察、Zero-PII 周期复盘与纯本地零 LLM 工作日报')}</p>
+      </div>
+    </div>
+    <div id="insights-subtabs-host"></div>`;
+
+  const subtabsHost = el('insights-subtabs-host');
+  let overviewPanel = null;
+
   const renderContent = () => {
+    if (!overviewPanel) return;
     const r = insightsView.report;
     const v = r?.value;
     const eff = r?.efficiency;
@@ -677,17 +692,11 @@ export async function renderInsightsPage({ state, el, langIsEn }) {
 
     const isPresetSub = SUBSCRIPTION_PRESETS.some(p => p.value === subUsd);
 
-    root.innerHTML = `
-      <div class="page-head-row">
-        <div>
-          <h1>${t('洞察')}</h1>
-          <p class="page-sub">${t('个人使用深度洞察与 Zero-PII 周期复盘 · 纯本地聚合')}</p>
-        </div>
-        <div class="insights-head-actions">
-          <button class="btn small" id="insights-reload" ${insightsView.loading ? 'disabled' : ''}>${t('刷新')}</button>
-          <button class="btn small" id="insights-copy-png" ${!r || insightsView.loading ? 'disabled' : ''}>${t('复制复盘战报 PNG')}</button>
-          <button class="btn small primary" id="insights-save-png" ${!r || insightsView.loading ? 'disabled' : ''}>${t('保存复盘战报 PNG')}</button>
-        </div>
+    overviewPanel.innerHTML = `
+      <div class="insights-head-actions" style="justify-content:flex-end;margin-bottom:10px;">
+        <button class="btn small" id="insights-reload" ${insightsView.loading ? 'disabled' : ''}>${t('刷新')}</button>
+        <button class="btn small" id="insights-copy-png" ${!r || insightsView.loading ? 'disabled' : ''}>${t('复制复盘战报 PNG')}</button>
+        <button class="btn small primary" id="insights-save-png" ${!r || insightsView.loading ? 'disabled' : ''}>${t('保存复盘战报 PNG')}</button>
       </div>
 
       <div class="insights-toolbar">
@@ -1015,5 +1024,31 @@ export async function renderInsightsPage({ state, el, langIsEn }) {
     }
   };
 
-  await loadReport(false);
+  mountSubtabs({
+    container: subtabsHost,
+    storageKey: 'agbox.subtab.insights',
+    defaultTab: 'overview',
+    ariaLabel: t('洞察'),
+    tabs: [
+      {
+        id: 'overview',
+        label: t('使用洞察'),
+        render: async (panel) => {
+          overviewPanel = panel;
+          await loadReport(false);
+          return () => {
+            if (overviewPanel === panel) overviewPanel = null;
+          };
+        },
+        onShow: () => {
+          if (overviewPanel && insightsView.report) renderContent();
+        },
+      },
+      {
+        id: 'work-summary',
+        label: t('工作日报'),
+        render: (panel) => mountWorkSummarySubtab(panel, { state, invokeFn: invoke }),
+      },
+    ],
+  });
 }

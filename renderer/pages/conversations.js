@@ -2,6 +2,7 @@
 import { invoke, fmtTokens, fmtUsd, fmtTime, fmtBytes, escapeHtml } from '../common.js';
 import { t } from '../i18n.js';
 import { openHandoffDrawer } from './handoff-drawer.js';
+import { openSessionRescueModal } from './work-summary.js';
 
 const convDetail = { open: false, file: '', rows: [], loading: false };
 
@@ -110,6 +111,8 @@ export async function renderConversationsPage({ state, el, langIsEn, runWithSpin
     state.convSelected = new Set();
   }
   const opts = state.convExportOpts;
+  let healthReportCache = null;
+  let anomalousByFile = new Map();
 
   root.innerHTML = `
     <h1>${t('会话库')}</h1>
@@ -141,6 +144,8 @@ export async function renderConversationsPage({ state, el, langIsEn, runWithSpin
         </select>
         <button class="btn small" id="conv-search">${t('搜索')}</button>
         <div style="flex:1"></div>
+        <button class="btn small" id="conv-health-scan">${t('异常会话体检')}</button>
+        <span id="conv-health-badge" style="display:none;"></span>
         <button class="btn small" id="conv-reload">${t('重新加载')}</button>
       </div>
       <div class="conv-export-bar">
@@ -413,13 +418,17 @@ export async function renderConversationsPage({ state, el, langIsEn, runWithSpin
         const checked = state.convSelected.has(c.file) ? 'checked' : '';
         const shortId = String(c.convId || c.file.replace(/\.db$/i, '')).slice(0, 13);
         const titleDisplay = c.title && c.title !== c.convId ? c.title : `${shortId}…`;
+        const healthItem = anomalousByFile.get(c.file) || anomalousByFile.get(`${c.convId}.db`) || null;
+        const healthBadgeHtml = healthItem
+          ? ` <span class="badge ${healthItem.status === 'corrupted' ? 'culprit-bust' : 'warn'}" title="${escapeHtml(healthItem.issues?.[0]?.messageZh || t('检测到异常会话，建议只读抢救'))}">${healthItem.status === 'corrupted' ? t('损坏待抢救') : t('异常告警')}</span>`
+          : '';
         const snippetBlock = (queryText || c.snippetText)
           ? `<div class="conv-snippet">${renderSafeHighlightHtml(c.snippetHtml, c.snippetText)}</div>`
           : '';
         return `<tr>
           <td><input type="checkbox" class="conv-row-check" data-file="${escapeHtml(c.file)}" ${checked} /></td>
           <td class="conv-title-cell">
-            <div class="conv-title-line" title="${escapeHtml(c.file)}">${escapeHtml(titleDisplay)}${conversationBadges(c, langIsEn)}</div>
+            <div class="conv-title-line" title="${escapeHtml(c.file)}">${escapeHtml(titleDisplay)}${conversationBadges(c, langIsEn)}${healthBadgeHtml}</div>
             <div class="conv-meta-line">
               <span class="mono">${escapeHtml(shortId)}…</span>
               ${c.primaryModel ? `<span class="mono">${escapeHtml(c.primaryModel)}</span>` : ''}
@@ -435,6 +444,7 @@ export async function renderConversationsPage({ state, el, langIsEn, runWithSpin
             <div class="conv-actions">
               <button class="btn small conv-xray" data-file="${escapeHtml(c.file)}" data-conv-id="${escapeHtml(c.convId)}" data-title="${escapeHtml(titleDisplay)}">${t('上下文透视')}</button>
               <button class="btn small conv-handoff" data-file="${escapeHtml(c.file)}" data-conv-id="${escapeHtml(c.convId)}" data-title="${escapeHtml(titleDisplay)}">${t('智能交接')}</button>
+              <button class="btn small conv-rescue" data-file="${escapeHtml(c.file)}" data-conv-id="${escapeHtml(c.convId)}" data-title="${escapeHtml(titleDisplay)}">${t('只读抢救')}</button>
               <button class="btn small conv-copy-md" data-file="${escapeHtml(c.file)}">${t('复制 MD')}</button>
               <button class="btn small conv-export-md" data-file="${escapeHtml(c.file)}">MD</button>
               <button class="btn small conv-export-json" data-file="${escapeHtml(c.file)}">JSON</button>
@@ -485,6 +495,14 @@ export async function renderConversationsPage({ state, el, langIsEn, runWithSpin
         tab: 'handoff',
       });
     }
+    for (const btn of box.querySelectorAll('.conv-rescue')) {
+      btn.onclick = () => openSessionRescueModal({
+        convId: btn.dataset.convId,
+        file: btn.dataset.file,
+        title: btn.dataset.title,
+        invokeFn: invoke,
+      });
+    }
     for (const btn of box.querySelectorAll('.conv-copy-md')) {
       btn.onclick = () => runWithSpinner(null, () => runExport([btn.dataset.file], 'markdown', 'clipboard'));
     }
@@ -532,7 +550,66 @@ export async function renderConversationsPage({ state, el, langIsEn, runWithSpin
     await renderConversationList();
   });
   el('conv-query').addEventListener('keydown', e => { if (e.key === 'Enter') el('conv-search').click(); });
-  el('conv-reload').onclick = () => runWithSpinner('conv-reload', renderConversationList);
+
+  const renderHealthBadge = (report) => {
+    const badgeEl = el('conv-health-badge');
+    if (!badgeEl) return;
+    if (!report) {
+      badgeEl.style.display = 'none';
+      badgeEl.innerHTML = '';
+      return;
+    }
+    const anomalyCount = Number(report.corruptedCount ?? 0) + Number(report.warningCount ?? 0);
+    if (anomalyCount > 0) {
+      const cls = Number(report.corruptedCount ?? 0) > 0 ? 'badge culprit-bust' : 'badge warn';
+      badgeEl.style.display = 'inline-flex';
+      badgeEl.innerHTML = `<button type="button" class="${cls}" id="conv-health-alert-btn" style="cursor:pointer;border:none;">${escapeHtml(`${t('发现异常会话')} ${anomalyCount}`)}</button>`;
+      const alertBtn = el('conv-health-alert-btn');
+      if (alertBtn) {
+        alertBtn.onclick = () => openSessionRescueModal({
+          mode: 'scan',
+          initialHealthReport: healthReportCache,
+          invokeFn: invoke,
+        });
+      }
+    } else {
+      badgeEl.style.display = 'none';
+      badgeEl.innerHTML = '';
+    }
+  };
+
+  const refreshHealthScan = async ({ rerenderList = false } = {}) => {
+    try {
+      const res = await invoke('session_rescue_scan_health', {});
+      const report = res?.health ?? null;
+      healthReportCache = report;
+      anomalousByFile = new Map();
+      for (const item of report?.items ?? []) {
+        if (item && item.status && item.status !== 'healthy') {
+          if (item.dbFile) anomalousByFile.set(item.dbFile, item);
+          if (item.convId) anomalousByFile.set(`${item.convId}.db`, item);
+        }
+      }
+      renderHealthBadge(report);
+      if (rerenderList && anomalousByFile.size > 0) {
+        await renderConversationList();
+      }
+    } catch {
+      // 健康体检失败不阻断会话库主列表展示
+    }
+  };
+
+  el('conv-health-scan').onclick = () => openSessionRescueModal({
+    mode: 'scan',
+    initialHealthReport: healthReportCache,
+    invokeFn: invoke,
+  });
+
+  el('conv-reload').onclick = () => runWithSpinner('conv-reload', async () => {
+    await renderConversationList();
+    void refreshHealthScan({ rerenderList: false });
+  });
 
   await renderConversationList();
+  void refreshHealthScan({ rerenderList: true });
 }

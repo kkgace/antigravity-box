@@ -27,6 +27,7 @@ import {
   type BackupDialogHost,
 } from './ipc-backup-guards.js';
 import {
+  assertNoCustomizationsPathPayload,
   handleCustomizationsMcpRollback,
   handleCustomizationsMcpUpdate,
   handleCustomizationsOpenItem,
@@ -55,6 +56,9 @@ import {
   STATUSLINE_IPC_DOMAIN,
   createStatuslineIpcDomain,
 } from './ipc-statusline-domain.js';
+import { createSafetyIpcDomain } from './ipc-safety-guards.js';
+import { createGovernanceIpcDomain } from './ipc-governance-guards.js';
+import { createWorkSummaryIpcDomain } from './ipc-work-summary-domain.js';
 import { resolveDefaultCliStatuslineScriptPath } from '../core/agy-statusline-installer.js';
 import { extractPromptVariables } from '../core/prompt-library.js';
 import {
@@ -97,7 +101,7 @@ export interface RouterHooks {
   domains?: readonly (IpcDomainModule | IpcDomainModuleFactory)[];
 }
 
-/** 内置扩展功能域挂载点：Wave 1 已注册 P0-1 Handoff 与 P0-3 CLI Statusline 域，Wave 2 轨道仅需追加独立域工厂。 */
+/** 内置扩展功能域挂载点：Wave 1 注册 P0-1 Handoff 与 P0-3 CLI Statusline，Wave 2 注册 P1-1 Safety / P1-2 Governance / P1-3 Work Summary。 */
 const BUILTIN_EXTENSION_DOMAINS: readonly IpcDomainModuleFactory[] = [
   ({ backend, hud }) => ({
     domain: HANDOFF_IPC_DOMAIN.domain,
@@ -120,6 +124,42 @@ const BUILTIN_EXTENSION_DOMAINS: readonly IpcDomainModuleFactory[] = [
       getStateDir: () => backend.stateDir,
       getGeminiDir: () => backend.geminiDir,
       getCliScriptPath: () => resolveDefaultCliStatuslineScriptPath(),
+    }),
+  ({ backend }) =>
+    createSafetyIpcDomain({
+      getStateDir: () => backend.stateDir,
+      getGeminiDir: () => backend.geminiDir,
+      getWorkspaces: () => backend.listTrustedWorkspaces(),
+    }),
+  ({ backend }) =>
+    createGovernanceIpcDomain({
+      getStateDir: () => backend.stateDir,
+      getGeminiDir: () => backend.geminiDir,
+      listWorkspaces: () => backend.listTrustedWorkspaces(),
+    }),
+  ({ backend, getDialogTarget }) =>
+    createWorkSummaryIpcDomain({
+      getStateDir: () => backend.stateDir,
+      getConversationsDir: () => backend.getConversationsDir(),
+      getPrivacyMasked: () => backend.getPrivacyMaskEnabledSync(),
+      writeClipboard: (text) => clipboard.writeText(text),
+      saveMarkdownFile: async (content, suggestedFileName) => {
+        const checked = sanitizeExportPayload(suggestedFileName, content);
+        if (!checked.ok) throw new Error(checked.error);
+        const target = getDialogTarget();
+        const dlgOpts = {
+          defaultPath: checked.fileName,
+          filters: [{ name: 'Markdown', extensions: ['md'] }],
+        };
+        const dlgRes = target
+          ? await dialog.showSaveDialog(target, dlgOpts)
+          : await dialog.showSaveDialog(dlgOpts);
+        if (dlgRes.canceled || !dlgRes.filePath) {
+          return { saved: false, cancelled: true };
+        }
+        await writeFile(dlgRes.filePath, checked.content, 'utf8');
+        return { saved: true, cancelled: false };
+      },
     }),
 ];
 void STATUSLINE_IPC_DOMAIN;
@@ -669,8 +709,13 @@ export function createRouterRegistry(
     config_get: async () => backend.config(),
     config_set: async (p) => {
       const rawPatch = (p?.patch ?? {}) as Record<string, unknown>;
-      // P1-1 / P2-2 安全边界：严禁通过通用偏好接口从渲染层直接写入 customWorkspaces 路径或本地 MCP Token
-      const { customWorkspaces: _ignoredWorkspaces, localMcpToken: _ignoredMcpToken, ...patch } = rawPatch;
+      // P1-1 / P2-2 / P2-1 安全边界：严禁通过通用偏好接口从渲染层直接写入工作区路径或本地 MCP Token
+      const {
+        customWorkspaces: _ignoredWorkspaces,
+        localMcpToken: _ignoredMcpToken,
+        localMcpAllowedWorkspaces: _ignoredMcpWorkspaces,
+        ...patch
+      } = rawPatch;
       const cfg = await backend.savePreferences(patch);
       if (typeof patch.language === 'string' && hud) {
         await hud.setLanguage(patch.language).catch(() => {});
@@ -743,6 +788,36 @@ export function createRouterRegistry(
         existed: res.existed,
         displayPath: res.displayPath,
         snapshotId: res.snapshotId,
+        mcp: res.status,
+      };
+    },
+    local_mcp_context_saver_set: async (p) => ({
+      mcp: await backend.setLocalMcpContextSaverEnabled(p?.enabled === true),
+    }),
+    local_mcp_workspace_add: async (p) => {
+      assertNoCustomizationsPathPayload(p);
+      const dialogs = resolveCustomizationsDialogs();
+      const pick = await dialogs.showOpenDirectoryDialog({
+        title: '选择允许省额只读 MCP 访问的工作区目录',
+      });
+      if (pick.canceled || !Array.isArray(pick.filePaths) || pick.filePaths.length === 0 || !pick.filePaths[0]) {
+        return { canceled: true };
+      }
+      const res = await backend.addLocalMcpAllowedWorkspace(pick.filePaths[0]);
+      return {
+        canceled: false,
+        added: res.added,
+        workspace: res.workspace,
+        mcp: res.status,
+      };
+    },
+    local_mcp_workspace_remove: async (p) => {
+      assertNoCustomizationsPathPayload(p);
+      const workspaceId = typeof p?.workspaceId === 'string' ? p.workspaceId.trim() : '';
+      if (!workspaceId) throw new Error('缺少工作区标识');
+      const res = await backend.removeLocalMcpAllowedWorkspace(workspaceId);
+      return {
+        removed: res.removed,
         mcp: res.status,
       };
     },

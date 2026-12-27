@@ -1,6 +1,9 @@
 // AntigravityBox — P1-1 Rules / Skills / Agents / Hooks / MCP 统一静态体检与可视化配置中心页面。
 import { invoke, fmtTokens, fmtBytes, escapeHtml } from '../common.js';
 import { t } from '../i18n.js';
+import { mountSubtabs } from '../subtabs.js';
+import { mountPluginGovernanceSubtab } from './plugins-governance.js';
+import { mountSafetySubtab } from './safety.js';
 
 const viewState = {
   report: null,
@@ -394,9 +397,21 @@ function renderAssetsTab(items, category) {
     </table>`;
 }
 
-export async function renderCustomizationsPage({ el, runWithSpinner }) {
+export async function renderCustomizationsPage({ el, langIsEn, runWithSpinner }) {
   const root = el('page-customizations');
   if (!root) return;
+
+  root.innerHTML = `
+    <div class="page-head-row" style="margin-bottom:10px;">
+      <div>
+        <h1>${t('规则与 MCP')}</h1>
+        <p class="page-sub">${t('统一静态体检 Rules / Skills / Agents / Hooks 与 MCP 配置、社区插件治理与安全护栏')}</p>
+      </div>
+    </div>
+    <div id="cust-subtabs-host"></div>`;
+
+  const subtabsHost = el('cust-subtabs-host');
+  let auditPanel = null;
 
   async function refreshReport(selectedWorkspaceId = viewState.selectedScope) {
     const res = await invoke('customizations_scan', {
@@ -429,9 +444,10 @@ export async function renderCustomizationsPage({ el, runWithSpinner }) {
   }
 
   function render() {
+    if (!auditPanel) return;
     const report = viewState.report;
     if (!report) {
-      root.innerHTML = `<div class="loading">${t('正在扫描规则与 MCP 配置…')}</div>`;
+      auditPanel.innerHTML = `<div class="loading">${t('正在扫描规则与 MCP 配置…')}</div>`;
       return;
     }
 
@@ -469,17 +485,11 @@ export async function renderCustomizationsPage({ el, runWithSpinner }) {
     else if (viewState.activeTab === 'agents') tabBody = renderAssetsTab(filteredAgents, 'agent');
     else tabBody = renderAssetsTab(filteredHooks, 'hook');
 
-    root.innerHTML = `
-      <div class="page-head-row">
-        <div>
-          <h1>${t('规则与 MCP')}</h1>
-          <p class="page-sub">${t('统一静态体检 Rules / Skills / Agents / Hooks 与 MCP 配置 · 零执行安全边界')}</p>
-        </div>
-        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
-          <button class="btn primary" id="cust-refresh">${t('刷新体检')}</button>
-          <button class="btn" id="cust-add-ws">${t('添加工作区…')}</button>
-          ${rollbackAvail ? `<button class="btn" id="cust-rollback" title="${escapeHtml(rollbackLatest ? `${rollbackLatest.displayPath} (${rollbackLatest.serverName})` : '')}">${t('撤回上次 MCP 修改')}</button>` : ''}
-        </div>
+    auditPanel.innerHTML = `
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;justify-content:flex-end;margin-bottom:10px;">
+        <button class="btn primary" id="cust-refresh">${t('刷新体检')}</button>
+        <button class="btn" id="cust-add-ws">${t('添加工作区…')}</button>
+        ${rollbackAvail ? `<button class="btn" id="cust-rollback" title="${escapeHtml(rollbackLatest ? `${rollbackLatest.displayPath} (${rollbackLatest.serverName})` : '')}">${t('撤回上次 MCP 修改')}</button>` : ''}
       </div>
 
       ${viewState.flashMessage
@@ -705,14 +715,74 @@ export async function renderCustomizationsPage({ el, runWithSpinner }) {
     }
   }
 
-  if (!viewState.report) {
-    render();
-    try {
-      await refreshReport();
-    } catch (error) {
-      root.innerHTML = `<div class="error-box">${escapeHtml(error.message)}</div>`;
-      return;
-    }
-  }
-  render();
+  let subtabsCtrl = null;
+  subtabsCtrl = mountSubtabs({
+    container: subtabsHost,
+    storageKey: 'agbox.subtab.customizations',
+    defaultTab: 'audit',
+    ariaLabel: t('规则与 MCP'),
+    tabs: [
+      {
+        id: 'audit',
+        label: t('静态体检'),
+        render: async (panel) => {
+          auditPanel = panel;
+          if (!viewState.report) {
+            render();
+            try {
+              await refreshReport();
+            } catch (error) {
+              panel.innerHTML = `<div class="error-box">${escapeHtml(error.message)}</div>`;
+              return;
+            }
+          }
+          render();
+          return () => {
+            if (auditPanel === panel) auditPanel = null;
+          };
+        },
+        onShow: () => {
+          if (auditPanel && viewState.report) render();
+        },
+      },
+      {
+        id: 'governance',
+        label: t('插件与场景'),
+        render: (panel) => {
+          const wsId = viewState.selectedScope !== 'all' && viewState.selectedScope !== 'global'
+            ? viewState.selectedScope
+            : '';
+          const ctrl = mountPluginGovernanceSubtab(panel, {
+            invoke,
+            selectedWorkspaceId: wsId,
+            onMutated: () => {
+              viewState.report = null;
+            },
+          });
+          return () => ctrl.destroy();
+        },
+      },
+      {
+        id: 'safety',
+        label: t('安全护栏'),
+        render: (panel) => {
+          const wsId = viewState.selectedScope !== 'all' && viewState.selectedScope !== 'global'
+            ? viewState.selectedScope
+            : 'all';
+          const ctrl = mountSafetySubtab(panel, {
+            invoke,
+            runWithSpinner,
+            workspaceId: wsId,
+            lang: langIsEn?.() ? 'en' : 'zh-Hans',
+            onStatusChange: (st) => {
+              if (subtabsCtrl) {
+                subtabsCtrl.setBadge('safety', st?.exposedCount > 0 ? st.exposedCount : '');
+              }
+            },
+          });
+          return () => ctrl.destroy();
+        },
+      },
+    ],
+  });
 }

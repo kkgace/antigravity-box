@@ -12,10 +12,12 @@ import { fileURLToPath } from 'node:url';
 import type { Readable, Writable } from 'node:stream';
 import {
   MAX_MCP_REQUEST_BODY_BYTES,
+  buildEffectiveContextSaverConfig,
   handleMcpJsonRpcRequest,
   type LocalMcpToolDeps,
   type QuotaAndUsageSnapshotInput,
 } from './local-mcp-server.js';
+import { readOptionalJson } from './files.js';
 import { ConversationSearchIndex } from './conversation-search.js';
 import { AccountsManager } from './accounts.js';
 import { applicationTarget } from './application-target.js';
@@ -111,9 +113,21 @@ async function createStandaloneReadonlyDeps(): Promise<{
     dataDirectoryName: target.dataDirectoryName,
   });
 
+  const runtimePrefs = await readOptionalJson<Record<string, unknown>>(
+    join(stateDirPath, 'runtime-preferences.json'),
+    'runtime-preferences.json',
+  ).catch(() => null);
+  const contextSaverConfig = buildEffectiveContextSaverConfig({
+    enabled: runtimePrefs?.localMcpContextSaverEnabled === true,
+    allowedWorkspaces: Array.isArray(runtimePrefs?.localMcpAllowedWorkspaces)
+      ? runtimePrefs.localMcpAllowedWorkspaces.filter((p): p is string => typeof p === 'string')
+      : [],
+  });
+
   const deps: LocalMcpToolDeps = {
     conversationsDir,
     searchIndex,
+    getContextSaverConfig: () => contextSaverConfig,
     getQuotaAndUsageSnapshot: async ({ insightsPeriod }): Promise<QuotaAndUsageSnapshotInput> => {
       const index = await accountsManager.loadIndex().catch(() => ({
         current_account_id: null,
