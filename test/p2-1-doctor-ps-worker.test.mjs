@@ -1,6 +1,6 @@
 import { describe, it, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, realpathSync, writeFileSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createServer } from 'node:net';
@@ -582,7 +582,7 @@ describe('P2-1: core/doctor.ts 6-check orchestrator & Zero-PII report', () => {
   });
 
   it('enforces whitelist target, Google signature verification, and reparse-point safety in createDebugShortcut', async () => {
-    const tempHome = mkdtempSync(join(tmpdir(), 'agb-shortcut-home-'));
+    const tempHome = realpathSync.native(mkdtempSync(join(tmpdir(), 'agb-shortcut-home-')));
     const fakeInstall = join(tempHome, 'Install');
     const desktopDir = join(tempHome, 'Desktop');
     const tempAppData = join(tempHome, 'AppData', 'Roaming');

@@ -21,6 +21,7 @@ import {
   assertNoReparsePointChain,
   defaultGeminiDir,
   isRegularUserFile,
+  pathsEqualCanonical,
   stateDir as platformStateDir,
   type ReparsePointChecker,
 } from '../windows/paths.js';
@@ -718,7 +719,7 @@ export async function rollbackCliStatuslineBackup(
     };
   }
 
-  if (!pathsEqual(resolve(targetRecord.targetPath), resolve(loc.fullPath))) {
+  if (!(await pathsEqualCanonical(targetRecord.targetPath, loc.fullPath))) {
     throw new Error('备份快照目标路径与当前 settings.json 不一致，已拒绝回滚');
   }
 

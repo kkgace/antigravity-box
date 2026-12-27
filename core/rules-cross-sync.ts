@@ -32,6 +32,8 @@ import {
   assertNoReparsePointChain,
   defaultGeminiDir,
   isRegularUserFile,
+  pathsEqualCanonical,
+  resolveCanonicalPath,
   stateDir as platformStateDir,
   type ReparsePointChecker,
 } from '../windows/paths.js';
@@ -525,12 +527,13 @@ export async function getRuleImportRollbackSummary(
   options: { stateDir?: string; workspacePath?: string } = {},
 ): Promise<RuleImportRollbackSummary> {
   const history = await loadRollbackHistory(resolveStateDir(options.stateDir));
-  const targetWs = options.workspacePath ? resolve(options.workspacePath) : null;
-  const active = history.snapshots.filter((s) => {
-    if (s.rolledBackAt) return false;
-    if (targetWs && !pathsEqual(resolve(s.workspacePath), targetWs)) return false;
-    return true;
-  });
+  const targetWs = options.workspacePath ? await resolveCanonicalPath(options.workspacePath) : null;
+  const active = [];
+  for (const s of history.snapshots) {
+    if (s.rolledBackAt) continue;
+    if (targetWs && !(await pathsEqualCanonical(s.workspacePath, targetWs))) continue;
+    active.push(s);
+  }
   const latest = active[active.length - 1] ?? null;
   return {
     available: active.length > 0,

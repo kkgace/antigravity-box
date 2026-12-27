@@ -1600,7 +1600,7 @@ export async function rescueConversationFromDir(
   options: RescueConversationOptions & { checkFileOwner?: ReparsePointChecker } = {},
 ): Promise<SessionRescueResult> {
   const resolved = await resolveSafeConversationDbPath(conversationsDir, fileOrId);
-  await assertNoReparsePointChain(conversationsDir, resolved.dbPath, {
+  await assertNoReparsePointChain(conversationsDir, join(conversationsDir, resolved.dbFile), {
     requireRegularFile: true,
     checkFileOwner: options.checkFileOwner,
   });

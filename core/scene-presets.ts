@@ -21,6 +21,7 @@ import {
   assertNoReparsePointChain,
   defaultGeminiDir,
   isRegularUserFile,
+  pathsEqualCanonical,
   stateDir as platformStateDir,
   type ReparsePointChecker,
 } from '../windows/paths.js';
@@ -965,7 +966,7 @@ export async function rollbackLastScenePreset(
   for (const entry of snap.files) {
     const expectedTarget =
       entry.kind === 'plugins' ? targets.pluginsConfigPath : targets.mcpConfigPath;
-    if (!pathsEqual(resolve(entry.targetPath), resolve(expectedTarget))) {
+    if (!(await pathsEqualCanonical(entry.targetPath, expectedTarget))) {
       throw new Error(`回滚目标路径与当前受信任配置不一致（${entry.displayPath}），已拒绝恢复`);
     }
 

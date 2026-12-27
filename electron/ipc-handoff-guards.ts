@@ -7,6 +7,7 @@
  * 3. 全程严格只读访问官方会话 `.db`，绝不触发任何写盘或原库修改；
  * 4. 交接包填入聊天框严格遵循“仅填充纯文本、失败自动回退剪贴板、绝不自动发送”。
  */
+import { join } from 'node:path';
 import {
   normalizeConversationFileName,
   resolveSafeConversationDbPath,
@@ -171,7 +172,7 @@ export async function resolveReadOnlyConversationTarget(
   }
   const { dbFile } = validateConversationRef(rawRef);
   const resolved = await resolveSafeConversationDbPath(conversationsDir, dbFile);
-  await assertNoReparsePointChain(conversationsDir, resolved.dbPath, {
+  await assertNoReparsePointChain(conversationsDir, join(conversationsDir, resolved.dbFile), {
     requireRegularFile: true,
     checkFileOwner: options?.checkFileOwner,
   });

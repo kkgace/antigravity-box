@@ -34,6 +34,8 @@ import {
   assertNoReparsePointChain,
   defaultGeminiDir,
   isRegularUserFile,
+  pathsEqualCanonical,
+  resolveCanonicalPath,
   stateDir as platformStateDir,
   type ReparsePointChecker,
 } from '../windows/paths.js';
@@ -561,9 +563,17 @@ export async function getSafetyNetStatus(
     }
   }
 
-  const matchingSnapshots = history.snapshots.filter((s) =>
-    pathsEqual(resolve(s.targetPath), resolve(loc.fullPath)),
-  );
+  const canonicalFullPath = await resolveCanonicalPath(loc.fullPath);
+  const matchingSnapshots = [];
+  for (const s of history.snapshots) {
+    if (
+      pathsEqual(resolve(s.targetPath), resolve(loc.fullPath))
+      || pathsEqual(resolve(s.targetPath), canonicalFullPath)
+      || (await pathsEqualCanonical(s.targetPath, canonicalFullPath))
+    ) {
+      matchingSnapshots.push(s);
+    }
+  }
   const latestBackup = matchingSnapshots.length > 0
     ? matchingSnapshots[matchingSnapshots.length - 1]!
     : null;
@@ -843,9 +853,17 @@ export async function rollbackSafetyNetHooksBackup(
   const loc = resolveSafetyHooksLocation(options);
   const stateDirPath = resolveStateDir(options);
   const history = await loadBackupHistory(stateDirPath);
-  const matching = history.snapshots.filter((s) =>
-    pathsEqual(resolve(s.targetPath), resolve(loc.fullPath)),
-  );
+  const canonicalFullPath = await resolveCanonicalPath(loc.fullPath);
+  const matching = [];
+  for (const s of history.snapshots) {
+    if (
+      pathsEqual(resolve(s.targetPath), resolve(loc.fullPath))
+      || pathsEqual(resolve(s.targetPath), canonicalFullPath)
+      || (await pathsEqualCanonical(s.targetPath, canonicalFullPath))
+    ) {
+      matching.push(s);
+    }
+  }
   const targetRecord = options.snapshotId
     ? matching.find((s) => s.snapshotId === options.snapshotId)
     : matching[matching.length - 1];
@@ -861,7 +879,7 @@ export async function rollbackSafetyNetHooksBackup(
     };
   }
 
-  if (!pathsEqual(resolve(targetRecord.targetPath), resolve(loc.fullPath))) {
+  if (!(await pathsEqualCanonical(targetRecord.targetPath, canonicalFullPath))) {
     throw new Error('备份快照目标路径与当前 hooks.json 不一致，已拒绝回滚');
   }
 

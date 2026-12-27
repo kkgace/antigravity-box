@@ -22,6 +22,7 @@ import {
   assertNoReparsePointChain,
   defaultGeminiDir,
   isRegularUserFile,
+  pathsEqualCanonical,
   type ReparsePointChecker,
 } from '../windows/paths.js';
 
@@ -2446,7 +2447,7 @@ export async function rollbackLastMcpConfigChange(
 
   const snap = history.snapshots[targetIdx]!;
   const wlEntry = options.whitelist.get(snap.configId);
-  if (!wlEntry || wlEntry.category !== 'mcp' || !pathsEqual(wlEntry.fullPath, snap.targetPath)) {
+  if (!wlEntry || wlEntry.category !== 'mcp' || !(await pathsEqualCanonical(wlEntry.fullPath, snap.targetPath))) {
     throw new Error('待回滚的 MCP 配置文件已不在受信任白名单内，已拒绝恢复');
   }
 

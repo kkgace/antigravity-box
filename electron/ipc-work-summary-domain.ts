@@ -8,6 +8,7 @@
  * 4. 所有只读抢救与账本查询均不写原库，本地人工备注仅原子写入受信任 `stateDir/work-summary-notes.json`；
  * 5. 返回给渲染层的文本与提示均经路径/密钥脱敏，绝不泄露本机绝对路径或凭据。
  */
+import { join } from 'node:path';
 import type { ApiPricingEntry } from '../core/pricing.js';
 import {
   DEFAULT_HANDOFF_MAX_CHARS,
@@ -151,7 +152,7 @@ export async function resolveSafeRescueConversationTarget(
   }
   const { dbFile } = validateRescueConversationRef(rawRef);
   const resolved = await resolveSafeConversationDbPath(conversationsDir, dbFile);
-  await assertNoReparsePointChain(conversationsDir, resolved.dbPath, {
+  await assertNoReparsePointChain(conversationsDir, join(conversationsDir, resolved.dbFile), {
     requireRegularFile: true,
     checkFileOwner: options?.checkFileOwner,
   });

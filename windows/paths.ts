@@ -3,7 +3,7 @@
  * Single source of truth for our own data locations and the target app layout.
  */
 import { homedir, tmpdir } from 'node:os';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { Stats } from 'node:fs';
 import { lstat, realpath } from 'node:fs/promises';
 import { isPathUnder, pathsEqual } from '../core/platform/paths.js';
@@ -164,6 +164,38 @@ export async function assertNoReparsePointChain(
   }
 
   return { resolvedRoot, resolvedTarget, realTarget };
+}
+
+/**
+ * 将本地路径尽可能规范化为真实路径（在 Windows 上展开 `RUNNER~1` 等 8.3 短文件名）；
+ * 若叶节点尚未创建或已删除，则向上回退至最近已存在祖先目录再拼接剩余路径段。
+ */
+export async function resolveCanonicalPath(targetPath: string): Promise<string> {
+  const resolved = resolve(targetPath);
+  let cursor = resolved;
+  const tail: string[] = [];
+  while (true) {
+    try {
+      const real = await realpath(cursor);
+      return tail.length > 0 ? join(real, ...tail.reverse()) : real;
+    } catch {
+      const parent = dirname(cursor);
+      if (parent === cursor) return resolved;
+      tail.push(basename(cursor));
+      cursor = parent;
+    }
+  }
+}
+
+/** 比较两个本地路径是否指向同一目标（兼容 Windows 8.3 短路径与 realpath 长路径混用）。 */
+export async function pathsEqualCanonical(a: string, b: string): Promise<boolean> {
+  if (!a || !b) return false;
+  if (pathsEqual(resolve(a), resolve(b))) return true;
+  const [canonA, canonB] = await Promise.all([
+    resolveCanonicalPath(a),
+    resolveCanonicalPath(b),
+  ]);
+  return pathsEqual(canonA, canonB);
 }
 
 /** Best-effort language tag for the active user culture on Windows. */
