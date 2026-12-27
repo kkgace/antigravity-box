@@ -24,7 +24,7 @@ export async function renderAboutPage({ state, el, langIsEn, runWithSpinner }) {
   const up = updateState.lastCheck;
   root.innerHTML = `
     <h1>${t('关于')}</h1>
-    <p class="page-sub">AntigravityBox v${escapeHtml(boxVersion || up?.currentVersion || '0.3.0')}</p>
+    <p class="page-sub">AntigravityBox v${escapeHtml(boxVersion || up?.currentVersion || '0.4.0')}</p>
     <div class="card">
       <table>
         <tr><td>${t('检测到的 Antigravity 版本')}</td><td>${escapeHtml(state.status?.appVersion ?? t('未知'))}</td></tr>

@@ -2,6 +2,25 @@
 
 All notable changes to **AntigravityBox** are documented in this file.
 
+## [0.4.0] - 2026-12-27
+
+### 架构底座（Wave 0）
+- **IPC 功能域注册表（`electron/ipc-domain-registry.ts`）**：引入模块化 IPC 域注册、重复通道冲突检测与统一脱敏分发器，将新增生态功能解耦为独立功能域。
+- **渲染层通用子标签框架（`renderer/subtabs.js`）**：提供 WAI-ARIA 键盘无障碍子标签组件与延迟渲染能力；保持原有主导航精简，所有 v0.4.0 新能力均收敛至现有页面子标签、抽屉与设置卡片。
+
+### 7 大生态新能力（Wave 1 + Wave 2）
+- **P0-1 上下文 10 维透视（Context X-Ray）与零 LLM 脱敏智能交接（Smart Handoff）**：在会话库提供上下文构成 10 维拆解、系统提示/规则/MCP 静态开销估算，以及纯本地零 LLM 脱敏交接卡（支持一键复制或安全插入对话）。
+- **P0-2 对话 HUD v0.4.0 遥测升级与 DOM 探针自检**：HUD 新增 KV-Cache TTL 倒计时、TTFT/失败率遥测、配额重置倒计时、7 天消耗节奏提示，并在环境体检中心接入 DOM 选择器探针自检。
+- **P0-3 `agy` CLI 零依赖终端状态栏**：新增纯 Node 零依赖 CLI 状态栏脚本、脱敏快照写入器与一键稀疏安装/卸载/撤回能力，支持 Minimal / Compact / Powerline / Plain 主题。
+- **P1-1 安全护栏中心（Secret Shield + PreToolUse 安全网 Hook）**：新增工作区 `.aiexclude` 敏感文件扫描与一键补全/回滚、默认关闭的零依赖 PreToolUse 高危命令拦截 Hook（strict / balanced / audit 档位与脱敏审计日志），挂载至「规则与 MCP → 安全护栏」。
+- **P1-2 社区插件治理中心、场景预设与跨 IDE 规则同步**：新增插件权限与 NTFS Junction/符号链接 Skill 审计、可撤回场景预设（一键切换启用的插件与 MCP 服务）及跨 IDE 规则预览/确认导入/回滚，挂载至「规则与 MCP → 插件与场景」。
+- **P1-3 本地零 LLM 工作日报/周报与异常会话只读抢救**：新增基于本地用量账本与会话库聚合的工作日报/周报时间线与本地备注（挂载至「洞察 → 工作日报」），并在会话库新增异常会话健康检查与只读 SQLite 抢救提取弹窗（不写原库）。
+- **P2-1 省额只读 MCP 工具集（Context-Saver Read-Only Tools）**：在内置本地只读 MCP Server 与 stdio 入口薄接入 `batch_search_workspace`、`read_file_slices`、`sieve_log_fts5` 三个纯只读工具；默认严格关闭（`localMcpContextSaverEnabled: false`），开启后仅在系统目录选择器添加的白名单工作区内生效，联动 `secret-shield` 敏感路径屏蔽并强制 `<=8KB` 脱敏截断。
+
+### 备份清单与安全基线
+- **备份/恢复清单同步**：将非敏感本地状态文件 `scene-presets.json` 与 `work-summary-notes.json` 纳入一致性快照备份清单，继续 100% 排除任何登录凭据、密钥与 OAuth 令牌。
+- **硬安全边界**：全链路禁止渲染进程直传磁盘路径；工作区白名单严格走原生目录选择弹窗（拒绝 UNC、相对路径、磁盘根与符号链接/重解析点）；所有 Hook、插件配置与全局配置写入前均自动生成可撤回快照。
+
 ## [v0.3.0] - 2026-12-27
 
 ### Antigravity 2.43.1 适配与体验增强

@@ -1,6 +1,6 @@
 {
   "name": "antigravitybox",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
   "description": "AntigravityBox: Windows companion workbench for Google Antigravity · Antigravity Windows 工作台 (port of Enzoo404/gravitybox, MIT)",
