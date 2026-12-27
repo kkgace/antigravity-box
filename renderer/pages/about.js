@@ -5,7 +5,7 @@ import { t } from '../i18n.js';
 const updateState = { lastCheck: null, downloaded: null };
 
 function describeUpdateStatus(up, langIsEn) {
-  if (up.status === 'available') return `${t('发现新版本')}: v${up.latestVersion ?? ''}`;
+  if (up.status === 'available') return `${t('发现新版本')}: v${escapeHtml(up.latestVersion ?? '')}`;
   if (up.status === 'up-to-date') return t('当前已是最新版本');
   if (up.status === 'no-repo') return langIsEn() ? 'Update source not configured' : '未配置更新源';
   if (up.status === 'no-asset') return langIsEn() ? 'No Windows installer in latest release' : '最新 Release 无 Windows 安装包';
@@ -20,7 +20,7 @@ export async function renderAboutPage({ state, el, langIsEn, runWithSpinner }) {
   const up = updateState.lastCheck;
   root.innerHTML = `
     <h1>${t('关于')}</h1>
-    <p class="page-sub">AntigravityBox v${escapeHtml(boxVersion || '0.2.0')}</p>
+    <p class="page-sub">AntigravityBox v${escapeHtml(boxVersion || '0.2.4')}</p>
     <div class="card">
       <table>
         <tr><td>${t('检测到的 Antigravity 版本')}</td><td>${escapeHtml(state.status?.appVersion ?? t('未知'))}</td></tr>
@@ -50,8 +50,8 @@ export async function renderAboutPage({ state, el, langIsEn, runWithSpinner }) {
         <label class="switch"><input type="checkbox" id="cfg-upd-auto" ${cfg.updateAutoCheck ? 'checked' : ''} /><span class="slider"></span></label>
       </div>
       <div class="setting-row">
-        <div class="info"><div class="title">${t('更新源(GitHub 仓库)')}</div><div class="desc">${t('例如 owner/repo;发布 AntigravityBox-Setup-*-x64.exe 与 .sha256 的仓库')}</div></div>
-        <input type="text" id="cfg-upd-repo" value="${escapeHtml(cfg.updateRepo ?? '')}" placeholder="owner/repo" style="width:220px" />
+        <div class="info"><div class="title">${t('更新源(GitHub 仓库)')}</div><div class="desc">${t('已锁定官方发布仓库（严格校验 SHA-256 与签名完整性）')}</div></div>
+        <input type="text" id="cfg-upd-repo" value="${escapeHtml(cfg.updateRepo ?? 'kkgace/antigravity-box')}" readonly style="width:220px;opacity:0.85;" />
       </div>
     </div>
     <div class="card">
@@ -84,13 +84,5 @@ export async function renderAboutPage({ state, el, langIsEn, runWithSpinner }) {
   el('cfg-upd-auto').onchange = async () => {
     await invoke('config_set', { patch: { updateAutoCheck: el('cfg-upd-auto').checked } });
     state.config = await invoke('config_get');
-  };
-  let repoTimer = null;
-  el('cfg-upd-repo').oninput = () => {
-    clearTimeout(repoTimer);
-    repoTimer = setTimeout(async () => {
-      await invoke('config_set', { patch: { updateRepo: el('cfg-upd-repo').value.trim() } });
-      state.config = await invoke('config_get');
-    }, 600);
   };
 }

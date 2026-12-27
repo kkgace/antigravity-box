@@ -1,12 +1,18 @@
 /**
- * AntigravityBox — Windows PEB 进程环境与 Win32 原语探测（PowerShell + C# P/Invoke，零外部编译依赖）。
- * 用于在无 Rust 原生二进制的前提下，实现与上游 gravitybox-win-helper 对等的能力：
- * 1. 读取同用户 64 位进程的 PEB CommandLine 与 Environment（UTF-16LE 块）；
+ * AntigravityBox — Windows PEB 进程环境与 Win32 原语探测（PowerShell + 缓存编译 C# P/Invoke，零外部运行时依赖）。
+ * 实现能力：
+ * 1. 读取同用户 64 位进程的 PEB CommandLine 与 Environment（Fail-Closed SID 校验 + WoW64 32 位过滤）；
  * 2. 沿 language_server.exe 子孙进程树（最多 4 层 BFS）恢复 ANTIGRAVITY_SERVER_CSRF_TOKEN / ANTIGRAVITY_CSRF_TOKEN；
  * 3. 提取并脱敏进程代理环境变量（HTTP_PROXY / HTTPS_PROXY / ALL_PROXY / NO_PROXY / NODE_USE_ENV_PROXY）；
- * 4. 校验文件属主与重解析点（FILE_FLAG_OPEN_REPARSE_POINT）、读取 PE 版本信息。
+ * 4. 校验文件属主、祖先与目标重解析点（FILE_FLAG_OPEN_REPARSE_POINT + GetFinalPathNameByHandleW 反查防 TOCTOU）；
+ * 5. Win32 WinVerifyTrust Authenticode 数字签名校验、DPAPI 静态凭据加密、当前用户 NTFS ACL、同步回收站投递及单 PID 身份复核。
  */
-import { spawn } from 'node:child_process';
+import {
+  buildVerifiedAssemblyLoadSnippet,
+  ensureCompiledCSharpAssembly,
+  runPowerShellScriptViaStdin,
+} from './shell.js';
+import { Win32HelperError } from './errors.js';
 
 export interface PebProcessInspectItem {
   pid: number;
@@ -38,12 +44,31 @@ export interface SafeFileReadResult {
   contentBase64?: string;
 }
 
+export interface AuthenticodeVerifyResult {
+  valid: boolean;
+  status: 'Valid' | 'NotSigned' | 'HashMismatch' | 'UntrustedRoot' | 'Revoked' | 'Expired' | 'UnknownError';
+  winVerifyTrustStatus: number;
+  subject: string;
+  issuer: string;
+  thumbprint: string;
+  error?: string;
+}
+
+export interface Win32ProcessIdentity {
+  alive: boolean;
+  sameUser: boolean;
+  exePath: string;
+  creationTime: number | null;
+}
+
 const CSHARP_WIN32_SOURCE = String.raw`
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Cryptography.X509Certificates;
 using System.Security.Principal;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -51,7 +76,6 @@ using System.Text.RegularExpressions;
 public static class AgbWin32 {
   private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
   private const uint PROCESS_VM_READ = 0x0010;
-  private const uint PROCESS_TERMINATE = 0x0001;
   private const uint TH32CS_SNAPPROCESS = 0x00000002;
   private const uint MEM_COMMIT = 0x1000;
   private const uint PAGE_NOACCESS = 0x01;
@@ -66,6 +90,20 @@ public static class AgbWin32 {
   private const uint GENERIC_READ = 0x80000000;
   private const int OWNER_SECURITY_INFORMATION = 1;
   private const int SE_FILE_OBJECT = 1;
+  private const uint CRYPTPROTECT_UI_FORBIDDEN = 0x1;
+
+  private const uint FO_DELETE = 0x0003;
+  private const ushort FOF_SILENT = 0x0004;
+  private const ushort FOF_NOCONFIRMATION = 0x0010;
+  private const ushort FOF_ALLOWUNDO = 0x0040;
+  private const ushort FOF_NOERRORUI = 0x0400;
+
+  private const uint WTD_UI_NONE = 2;
+  private const uint WTD_REVOKE_NONE = 0;
+  private const uint WTD_CHOICE_FILE = 1;
+  private const uint WTD_STATEACTION_VERIFY = 1;
+  private const uint WTD_STATEACTION_CLOSE = 2;
+  private const uint WTD_CACHE_ONLY_URL_RETRIEVAL = 0x00000004;
 
   [StructLayout(LayoutKind.Sequential)]
   private struct PROCESS_BASIC_INFORMATION {
@@ -124,11 +162,70 @@ public static class AgbWin32 {
     public uint FileIndexLow;
   }
 
+  [StructLayout(LayoutKind.Sequential)]
+  private struct DATA_BLOB {
+    public int cbData;
+    public IntPtr pbData;
+  }
+
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+  private struct SHFILEOPSTRUCTW_X64 {
+    public IntPtr hwnd;
+    public uint wFunc;
+    public IntPtr pFrom;
+    public IntPtr pTo;
+    public ushort fFlags;
+    [MarshalAs(UnmanagedType.Bool)]
+    public bool fAnyOperationsAborted;
+    public IntPtr hNameMappings;
+    public IntPtr lpszProgressTitle;
+  }
+
+  [StructLayout(LayoutKind.Sequential, Pack = 1, CharSet = CharSet.Unicode)]
+  private struct SHFILEOPSTRUCTW_X86 {
+    public IntPtr hwnd;
+    public uint wFunc;
+    public IntPtr pFrom;
+    public IntPtr pTo;
+    public ushort fFlags;
+    [MarshalAs(UnmanagedType.Bool)]
+    public bool fAnyOperationsAborted;
+    public IntPtr hNameMappings;
+    public IntPtr lpszProgressTitle;
+  }
+
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+  private struct WINTRUST_FILE_INFO {
+    public uint cbStruct;
+    public IntPtr pcwszFilePath;
+    public IntPtr hFile;
+    public IntPtr pgKnownSubject;
+  }
+
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+  private struct WINTRUST_DATA {
+    public uint cbStruct;
+    public IntPtr pPolicyCallbackData;
+    public IntPtr pSIPClientData;
+    public uint dwUIChoice;
+    public uint fdwRevocationChecks;
+    public uint dwUnionChoice;
+    public IntPtr pFile;
+    public uint dwStateAction;
+    public IntPtr hWVTStateData;
+    public IntPtr pwszURLReference;
+    public uint dwProvFlags;
+    public uint dwUIContext;
+  }
+
   [DllImport("kernel32.dll", SetLastError = true)]
   private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
 
   [DllImport("kernel32.dll", SetLastError = true)]
   private static extern bool CloseHandle(IntPtr hObject);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  private static extern bool IsWow64Process(IntPtr hProcess, [MarshalAs(UnmanagedType.Bool)] out bool wow64Process);
 
   [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
   private static extern bool QueryFullProcessImageNameW(IntPtr hProcess, uint dwFlags, StringBuilder lpExeName, ref uint lpdwSize);
@@ -160,9 +257,6 @@ public static class AgbWin32 {
   [DllImport("advapi32.dll", SetLastError = true)]
   private static extern bool GetTokenInformation(IntPtr TokenHandle, int TokenInformationClass, IntPtr TokenInformation, int TokenInformationLength, out int ReturnLength);
 
-  [DllImport("advapi32.dll", SetLastError = true)]
-  private static extern bool EqualSid(IntPtr pSid1, IntPtr pSid2);
-
   [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
   private static extern IntPtr CreateFileW(string lpFileName, uint dwDesiredAccess, uint dwShareMode, IntPtr lpSecurityAttributes, uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);
 
@@ -172,27 +266,46 @@ public static class AgbWin32 {
   [DllImport("kernel32.dll", SetLastError = true)]
   private static extern bool GetFileSizeEx(IntPtr hFile, out long lpFileSize);
 
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+  private static extern uint GetFinalPathNameByHandleW(IntPtr hFile, StringBuilder lpszFilePath, uint cchFilePath, uint dwFlags);
+
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+  private static extern uint GetLongPathNameW(string lpszShortPath, StringBuilder lpszLongPath, uint cchBuffer);
+
   [DllImport("advapi32.dll", SetLastError = true)]
   private static extern uint GetSecurityInfo(IntPtr handle, int objectType, int securityInfo, out IntPtr ppsidOwner, out IntPtr ppsidGroup, out IntPtr ppDacl, out IntPtr ppSacl, out IntPtr ppSecurityDescriptor);
 
   [DllImport("kernel32.dll")]
   private static extern IntPtr LocalFree(IntPtr hMem);
 
-  [DllImport("user32.dll")]
-  private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
-  private delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr lParam);
+  [DllImport("crypt32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+  private static extern bool CryptProtectData(
+    ref DATA_BLOB pDataIn,
+    string szDataDescr,
+    IntPtr pOptionalEntropy,
+    IntPtr pvReserved,
+    IntPtr pPromptStruct,
+    uint dwFlags,
+    out DATA_BLOB pDataOut);
 
-  [DllImport("user32.dll")]
-  private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+  [DllImport("crypt32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+  private static extern bool CryptUnprotectData(
+    ref DATA_BLOB pDataIn,
+    IntPtr ppszDataDescr,
+    IntPtr pOptionalEntropy,
+    IntPtr pvReserved,
+    IntPtr pPromptStruct,
+    uint dwFlags,
+    out DATA_BLOB pDataOut);
 
-  [DllImport("user32.dll")]
-  private static extern bool IsWindowVisible(IntPtr hWnd);
+  [DllImport("shell32.dll", EntryPoint = "SHFileOperationW", CharSet = CharSet.Unicode)]
+  private static extern int SHFileOperationX64(ref SHFILEOPSTRUCTW_X64 lpFileOp);
 
-  [DllImport("user32.dll")]
-  private static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
+  [DllImport("shell32.dll", EntryPoint = "SHFileOperationW", CharSet = CharSet.Unicode)]
+  private static extern int SHFileOperationX86(ref SHFILEOPSTRUCTW_X86 lpFileOp);
 
-  [DllImport("user32.dll", SetLastError = true)]
-  private static extern bool PostMessageW(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+  [DllImport("wintrust.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+  private static extern int WinVerifyTrust(IntPtr hwnd, [MarshalAs(UnmanagedType.LPStruct)] Guid pgActionID, ref WINTRUST_DATA pWVTData);
 
   private static byte[] GetProcessSidBytes(IntPtr hProcess) {
     IntPtr hToken;
@@ -219,8 +332,18 @@ public static class AgbWin32 {
     }
   }
 
+  private static byte[] RequireSelfSidBytes() {
+    IntPtr selfHandle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, (uint)System.Diagnostics.Process.GetCurrentProcess().Id);
+    byte[] selfSid = selfHandle != IntPtr.Zero ? GetProcessSidBytes(selfHandle) : null;
+    if (selfHandle != IntPtr.Zero) CloseHandle(selfHandle);
+    if (selfSid == null || selfSid.Length == 0) {
+      throw new InvalidOperationException("SELF_SID_UNAVAILABLE");
+    }
+    return selfSid;
+  }
+
   private static bool IsSameUserSid(IntPtr hProcess, byte[] selfSid) {
-    if (selfSid == null) return false;
+    if (selfSid == null || selfSid.Length == 0) return false;
     byte[] other = GetProcessSidBytes(hProcess);
     if (other == null || other.Length != selfSid.Length) return false;
     for (int i = 0; i < selfSid.Length; i++) {
@@ -260,6 +383,11 @@ public static class AgbWin32 {
     envAddr = 0;
     envSizeHint = 0;
     if (IntPtr.Size != 8) return false;
+
+    // H-03: Guard against 32-bit WoW64 processes whose PEB/RTL_USER_PROCESS_PARAMETERS offsets differ from x64.
+    bool isWow64 = false;
+    if (!IsWow64Process(hProcess, out isWow64) || isWow64) return false;
+
     PROCESS_BASIC_INFORMATION pbi = new PROCESS_BASIC_INFORMATION();
     int retLen;
     int status = NtQueryInformationProcess(hProcess, 0, ref pbi, Marshal.SizeOf(typeof(PROCESS_BASIC_INFORMATION)), out retLen);
@@ -388,6 +516,42 @@ public static class AgbWin32 {
     return Convert.ToBase64String(Encoding.UTF8.GetBytes(s ?? ""));
   }
 
+  private static string ResolveLongPath(string fullPath) {
+    StringBuilder sb = new StringBuilder(1024);
+    uint len = GetLongPathNameW(fullPath, sb, (uint)sb.Capacity);
+    if (len > sb.Capacity) {
+      sb = new StringBuilder((int)len + 1);
+      len = GetLongPathNameW(fullPath, sb, (uint)sb.Capacity);
+    }
+    return len > 0 ? sb.ToString(0, (int)len) : fullPath;
+  }
+
+  private static string QueryFinalPath(IntPtr hFile) {
+    StringBuilder sb = new StringBuilder(1024);
+    uint len = GetFinalPathNameByHandleW(hFile, sb, (uint)sb.Capacity, 0);
+    if (len == 0) return null;
+    if (len > sb.Capacity) {
+      sb = new StringBuilder((int)len + 1);
+      len = GetFinalPathNameByHandleW(hFile, sb, (uint)sb.Capacity, 0);
+      if (len == 0) return null;
+    }
+    return sb.ToString(0, (int)len);
+  }
+
+  private static bool IsBrowserExe(string exeLower) {
+    return exeLower == "chrome.exe"
+      || exeLower == "chromium.exe"
+      || exeLower == "msedge.exe"
+      || exeLower == "brave.exe"
+      || exeLower == "helium.exe"
+      || exeLower == "vivaldi.exe"
+      || exeLower == "opera.exe"
+      || exeLower == "arc.exe"
+      || exeLower == "firefox.exe"
+      || exeLower == "headless_shell.exe"
+      || exeLower == "chrome-headless-shell.exe";
+  }
+
   private struct SnapProc {
     public uint Pid;
     public uint Ppid;
@@ -411,10 +575,9 @@ public static class AgbWin32 {
     return list;
   }
 
-  public static string InspectAntigravityProcesses(bool includeEnv) {
-    IntPtr selfHandle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, (uint)System.Diagnostics.Process.GetCurrentProcess().Id);
-    byte[] selfSid = selfHandle != IntPtr.Zero ? GetProcessSidBytes(selfHandle) : null;
-    if (selfHandle != IntPtr.Zero) CloseHandle(selfHandle);
+  public static string InspectAntigravityProcesses(bool includeEnv, bool includeBrowsers) {
+    // H-03: Fail-Closed when current process SID cannot be resolved.
+    byte[] selfSid = RequireSelfSidBytes();
 
     List<SnapProc> snaps = SnapshotProcs();
     Dictionary<uint, List<uint>> children = new Dictionary<uint, List<uint>>();
@@ -440,8 +603,9 @@ public static class AgbWin32 {
     foreach (SnapProc sp in snaps) {
       if (sp.Pid == 0) continue;
       string exeLower = sp.ExeName.ToLowerInvariant();
-      bool interesting = exeLower.StartsWith("antigravity") || exeLower.StartsWith("language_server") || exeLower == "agy.exe" || exeLower == "agy-tunnel.exe" || exeLower.Contains("chrome_crashpad");
-      if (!interesting) continue;
+      bool isAg = exeLower.StartsWith("antigravity") || exeLower.StartsWith("language_server") || exeLower == "agy.exe" || exeLower == "agy-tunnel.exe" || exeLower.Contains("chrome_crashpad");
+      bool isBrowser = includeBrowsers && IsBrowserExe(exeLower);
+      if (!isAg && !isBrowser) continue;
 
       bool hasVmRead = true;
       IntPtr h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, false, sp.Pid);
@@ -451,7 +615,8 @@ public static class AgbWin32 {
       }
       if (h == IntPtr.Zero) continue;
       try {
-        if (selfSid != null && !IsSameUserSid(h, selfSid)) continue;
+        // H-03: Strict same-user SID enforcement (never fail-open).
+        if (!IsSameUserSid(h, selfSid)) continue;
         string exePath = QueryExePath(h);
         long ct = 0, ex = 0, kr = 0, us = 0;
         bool hasCt = GetProcessTimes(h, out ct, out ex, out kr, out us);
@@ -461,12 +626,12 @@ public static class AgbWin32 {
         int envHint = 0;
         if (hasVmRead) ReadPebInfo(h, out rawCmd, out envAddr, out envHint);
 
-        string csrf = ExtractCmdlineCsrf(rawCmd);
+        string csrf = isAg ? ExtractCmdlineCsrf(rawCmd) : null;
         int? lsPort = null;
         bool envReadable = false;
         string httpProxy = "", httpsProxy = "", allProxy = "", noProxy = "", nodeUseEnvProxy = "";
 
-        if (includeEnv && hasVmRead && envAddr != 0) {
+        if (includeEnv && isAg && hasVmRead && envAddr != 0) {
           Dictionary<string, string> envMap = ReadEnvMap(h, envAddr, envHint, wantEnv);
           if (envMap != null) {
             envReadable = true;
@@ -484,9 +649,6 @@ public static class AgbWin32 {
           }
         }
 
-        // Antigravity >= 2.34: language_server.exe clears ANTIGRAVITY_SERVER_CSRF_TOKEN from its own PEB
-        // after startup and passes ANTIGRAVITY_CSRF_TOKEN + ANTIGRAVITY_LS_ADDRESS to descendant sidecars.
-        // Walk up to 4 hops of descendants rooted at language_server to recover the token.
         if (includeEnv && exeLower.StartsWith("language_server") && string.IsNullOrEmpty(csrf)) {
           HashSet<uint> visited = new HashSet<uint>();
           visited.Add(sp.Pid);
@@ -504,7 +666,8 @@ public static class AgbWin32 {
             IntPtr ch = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, false, cur.Key);
             if (ch != IntPtr.Zero) {
               try {
-                if (selfSid == null || IsSameUserSid(ch, selfSid)) {
+                // H-03: Strict same-user SID check for descendant sidecars.
+                if (IsSameUserSid(ch, selfSid)) {
                   bool ctOk = true;
                   if (hasCt) {
                     long cct = 0, cex = 0, ckr = 0, cus = 0;
@@ -563,6 +726,23 @@ public static class AgbWin32 {
     return sb.ToString();
   }
 
+  public static string QueryProcessIdentity(uint pid) {
+    if (pid == 0) return "0|0||";
+    byte[] selfSid = RequireSelfSidBytes();
+    IntPtr h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+    if (h == IntPtr.Zero) return "0|0||";
+    try {
+      bool same = IsSameUserSid(h, selfSid);
+      if (!same) return "1|0||";
+      string exePath = QueryExePath(h);
+      long ct = 0, ex = 0, kr = 0, us = 0;
+      bool hasCt = GetProcessTimes(h, out ct, out ex, out kr, out us);
+      return "1|1|" + B64(exePath) + "|" + (hasCt ? ct.ToString() : "");
+    } finally {
+      CloseHandle(h);
+    }
+  }
+
   public static string CheckFileOwner(string path) {
     if (string.IsNullOrWhiteSpace(path)) return "0|0|empty_path";
     IntPtr h = CreateFileW(path, GENERIC_READ, FILE_SHARE_ALL, IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, IntPtr.Zero);
@@ -591,23 +771,36 @@ public static class AgbWin32 {
     }
   }
 
-  public static string ReadSafeFileB64(string path, int maxBytes) {
-    string full = Path.GetFullPath(path);
-    string root = Path.GetPathRoot(full);
-    if (!string.IsNullOrEmpty(root)) {
-      string rel = full.Substring(root.Length);
-      string[] segs = rel.Split(new char[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries);
-      string cur = root;
-      for (int i = 0; i < segs.Length - 1; i++) {
-        cur = Path.Combine(cur, segs[i]);
-        try {
-          FileAttributes attrs = File.GetAttributes(cur);
-          if ((attrs & FileAttributes.ReparsePoint) != 0) return "ERR|REPARSE_POINT|ancestor reparse point";
-        } catch {
-          return "ERR|OPEN_FAILED|ancestor inaccessible";
-        }
+  private static string CheckAncestorReparsePoints(string fullPath) {
+    string root = Path.GetPathRoot(fullPath);
+    if (string.IsNullOrEmpty(root)) return "invalid_root";
+    if (root.StartsWith(@"\\") || root.StartsWith("//")) return "unc_path";
+    string rel = fullPath.Substring(root.Length);
+    string[] segs = rel.Split(new char[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries);
+    string cur = root;
+    for (int i = 0; i < segs.Length - 1; i++) {
+      cur = Path.Combine(cur, segs[i]);
+      try {
+        FileAttributes attrs = File.GetAttributes(cur);
+        if ((attrs & FileAttributes.ReparsePoint) != 0) return "ancestor_reparse";
+      } catch {
+        return "ancestor_inaccessible";
       }
     }
+    return null;
+  }
+
+  public static string ReadSafeFileB64(string path, int maxBytes) {
+    if (string.IsNullOrWhiteSpace(path)) return "ERR|INVALID_PATH|empty path";
+    string trimmed = path.Trim();
+    if (trimmed.StartsWith(@"\\") || trimmed.StartsWith("//")) {
+      return "ERR|REPARSE_POINT|unc or device path rejected";
+    }
+    string full = ResolveLongPath(Path.GetFullPath(trimmed));
+    string ancErr = CheckAncestorReparsePoints(full);
+    if (ancErr == "unc_path" || ancErr == "ancestor_reparse") return "ERR|REPARSE_POINT|" + ancErr;
+    if (ancErr != null) return "ERR|OPEN_FAILED|" + ancErr;
+
     IntPtr h = CreateFileW(full, GENERIC_READ, FILE_SHARE_ALL, IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, IntPtr.Zero);
     if (h == IntPtr.Zero || h == new IntPtr(-1)) {
       int err = Marshal.GetLastWin32Error();
@@ -618,6 +811,22 @@ public static class AgbWin32 {
       if (!GetFileInformationByHandle(h, out info)) return "ERR|STAT_FAILED|stat failed";
       if ((info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return "ERR|REPARSE_POINT|target is reparse point";
       if ((info.FileAttributes & 0x10) != 0) return "ERR|NOT_REGULAR_FILE|target is directory";
+
+      // H-05: Mitigate ancestor reparse-point TOCTOU by verifying the opened handle's canonical final path.
+      string finalPath = QueryFinalPath(h);
+      if (string.IsNullOrEmpty(finalPath)) return "ERR|STAT_FAILED|final path unavailable";
+      if (finalPath.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase)) {
+        return "ERR|REPARSE_POINT|final path is UNC";
+      }
+      string normalizedFinal = finalPath.StartsWith(@"\\?\") ? finalPath.Substring(4) : finalPath;
+      if (!string.Equals(normalizedFinal, full, StringComparison.OrdinalIgnoreCase)) {
+        return "ERR|REPARSE_POINT|final path mismatch (ancestor reparse or TOCTOU)";
+      }
+      string postAncErr = CheckAncestorReparsePoints(normalizedFinal);
+      if (postAncErr != null) {
+        return "ERR|REPARSE_POINT|post-open " + postAncErr;
+      }
+
       long exactSize;
       if (!GetFileSizeEx(h, out exactSize) || exactSize < 0) return "ERR|STAT_FAILED|size failed";
       ulong size = (ulong)exactSize;
@@ -650,86 +859,248 @@ public static class AgbWin32 {
       CloseHandle(h);
     }
   }
+
+  public static string MoveToRecycleBin(string path) {
+    if (string.IsNullOrWhiteSpace(path)) return "ERR|EMPTY_PATH";
+    string trimmed = path.Trim();
+    if (trimmed.StartsWith(@"\\") || trimmed.StartsWith("//")) return "ERR|UNC_REJECTED";
+    string full = Path.GetFullPath(trimmed).TrimEnd('\\', '/');
+    bool exists = File.Exists(full) || Directory.Exists(full);
+    if (!exists) return "MISSING";
+
+    string ancErr = CheckAncestorReparsePoints(full);
+    if (ancErr != null) return "ERR|REPARSE_POINT|" + ancErr;
+    try {
+      FileAttributes targetAttr = File.GetAttributes(full);
+      if ((targetAttr & FileAttributes.ReparsePoint) != 0) return "ERR|REPARSE_POINT|target_reparse";
+    } catch {
+      return "ERR|STAT_FAILED";
+    }
+
+    byte[] fromBytes = Encoding.Unicode.GetBytes(full + "\0\0");
+    IntPtr pFrom = Marshal.AllocHGlobal(fromBytes.Length);
+    try {
+      Marshal.Copy(fromBytes, 0, pFrom, fromBytes.Length);
+      ushort flags = (ushort)(FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT);
+      int rc;
+      bool aborted;
+      if (IntPtr.Size == 8) {
+        SHFILEOPSTRUCTW_X64 op = new SHFILEOPSTRUCTW_X64();
+        op.hwnd = IntPtr.Zero;
+        op.wFunc = FO_DELETE;
+        op.pFrom = pFrom;
+        op.pTo = IntPtr.Zero;
+        op.fFlags = flags;
+        rc = SHFileOperationX64(ref op);
+        aborted = op.fAnyOperationsAborted;
+      } else {
+        SHFILEOPSTRUCTW_X86 op = new SHFILEOPSTRUCTW_X86();
+        op.hwnd = IntPtr.Zero;
+        op.wFunc = FO_DELETE;
+        op.pFrom = pFrom;
+        op.pTo = IntPtr.Zero;
+        op.fFlags = flags;
+        rc = SHFileOperationX86(ref op);
+        aborted = op.fAnyOperationsAborted;
+      }
+      if (rc != 0) return "ERR|SHFILEOP_" + rc;
+      if (aborted) return "ERR|ABORTED";
+      if (File.Exists(full) || Directory.Exists(full)) return "ERR|STILL_EXISTS";
+      return "OK";
+    } finally {
+      Marshal.FreeHGlobal(pFrom);
+    }
+  }
+
+  public static string ProtectDpapiB64(string plainB64) {
+    byte[] input = Convert.FromBase64String(plainB64 ?? "");
+    DATA_BLOB inBlob = new DATA_BLOB();
+    DATA_BLOB outBlob = new DATA_BLOB();
+    inBlob.cbData = input.Length;
+    inBlob.pbData = Marshal.AllocHGlobal(Math.Max(1, input.Length));
+    try {
+      if (input.Length > 0) Marshal.Copy(input, 0, inBlob.pbData, input.Length);
+      if (!CryptProtectData(ref inBlob, "AntigravityBox", IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, CRYPTPROTECT_UI_FORBIDDEN, out outBlob)) {
+        return "ERR|" + Marshal.GetLastWin32Error();
+      }
+      try {
+        byte[] output = new byte[outBlob.cbData];
+        if (outBlob.cbData > 0) Marshal.Copy(outBlob.pbData, output, 0, outBlob.cbData);
+        return "OK|" + Convert.ToBase64String(output);
+      } finally {
+        if (outBlob.pbData != IntPtr.Zero) LocalFree(outBlob.pbData);
+      }
+    } finally {
+      Array.Clear(input, 0, input.Length);
+      Marshal.FreeHGlobal(inBlob.pbData);
+    }
+  }
+
+  public static string UnprotectDpapiB64(string cipherB64) {
+    byte[] input = Convert.FromBase64String(cipherB64 ?? "");
+    DATA_BLOB inBlob = new DATA_BLOB();
+    DATA_BLOB outBlob = new DATA_BLOB();
+    inBlob.cbData = input.Length;
+    inBlob.pbData = Marshal.AllocHGlobal(Math.Max(1, input.Length));
+    try {
+      if (input.Length > 0) Marshal.Copy(input, 0, inBlob.pbData, input.Length);
+      if (!CryptUnprotectData(ref inBlob, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, CRYPTPROTECT_UI_FORBIDDEN, out outBlob)) {
+        return "ERR|" + Marshal.GetLastWin32Error();
+      }
+      try {
+        byte[] output = new byte[outBlob.cbData];
+        if (outBlob.cbData > 0) Marshal.Copy(outBlob.pbData, output, 0, outBlob.cbData);
+        string b64 = Convert.ToBase64String(output);
+        Array.Clear(output, 0, output.Length);
+        return "OK|" + b64;
+      } finally {
+        if (outBlob.pbData != IntPtr.Zero) LocalFree(outBlob.pbData);
+      }
+    } finally {
+      Marshal.FreeHGlobal(inBlob.pbData);
+    }
+  }
+
+  public static string ApplyCurrentUserOnlyAcl(string targetPath) {
+    if (string.IsNullOrWhiteSpace(targetPath)) return "ERR|EMPTY_PATH";
+    string full = Path.GetFullPath(targetPath.Trim());
+    bool isDir = Directory.Exists(full);
+    bool isFile = !isDir && File.Exists(full);
+    if (!isDir && !isFile) return "ERR|NOT_FOUND";
+    FileAttributes attrs = File.GetAttributes(full);
+    if ((attrs & FileAttributes.ReparsePoint) != 0) return "ERR|REPARSE_POINT";
+
+    SecurityIdentifier me = WindowsIdentity.GetCurrent().User;
+    if (me == null) return "ERR|NO_USER_SID";
+
+    if (isDir) {
+      DirectorySecurity sec = new DirectorySecurity();
+      sec.SetAccessRuleProtection(true, false);
+      FileSystemAccessRule rule = new FileSystemAccessRule(
+        me,
+        FileSystemRights.FullControl,
+        InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+        PropagationFlags.None,
+        AccessControlType.Allow
+      );
+      sec.SetAccessRule(rule);
+      Directory.SetAccessControl(full, sec);
+      return "OK";
+    } else {
+      FileSecurity sec = new FileSecurity();
+      sec.SetAccessRuleProtection(true, false);
+      FileSystemAccessRule rule = new FileSystemAccessRule(
+        me,
+        FileSystemRights.FullControl,
+        AccessControlType.Allow
+      );
+      sec.SetAccessRule(rule);
+      File.SetAccessControl(full, sec);
+      return "OK";
+    }
+  }
+
+  public static string VerifyAuthenticode(string filePath) {
+    if (string.IsNullOrWhiteSpace(filePath)) return "0|UnknownError|-1|||";
+    string full = Path.GetFullPath(filePath.Trim());
+    if (!File.Exists(full)) return "0|UnknownError|-2|||";
+    FileAttributes attrs = File.GetAttributes(full);
+    if ((attrs & FileAttributes.ReparsePoint) != 0) return "0|UnknownError|-3|||";
+
+    Guid action = new Guid("00AAC56B-CD44-11d0-8CC2-00C04FC295EE");
+    IntPtr pathPtr = Marshal.StringToCoTaskMemUni(full);
+    IntPtr fileInfoPtr = IntPtr.Zero;
+    WINTRUST_DATA data = new WINTRUST_DATA();
+    int wvtStatus = -1;
+    try {
+      WINTRUST_FILE_INFO fileInfo = new WINTRUST_FILE_INFO();
+      fileInfo.cbStruct = (uint)Marshal.SizeOf(typeof(WINTRUST_FILE_INFO));
+      fileInfo.pcwszFilePath = pathPtr;
+      fileInfo.hFile = IntPtr.Zero;
+      fileInfo.pgKnownSubject = IntPtr.Zero;
+      fileInfoPtr = Marshal.AllocCoTaskMem(Marshal.SizeOf(typeof(WINTRUST_FILE_INFO)));
+      Marshal.StructureToPtr(fileInfo, fileInfoPtr, false);
+
+      data.cbStruct = (uint)Marshal.SizeOf(typeof(WINTRUST_DATA));
+      data.dwUIChoice = WTD_UI_NONE;
+      data.fdwRevocationChecks = WTD_REVOKE_NONE;
+      data.dwUnionChoice = WTD_CHOICE_FILE;
+      data.pFile = fileInfoPtr;
+      data.dwStateAction = WTD_STATEACTION_VERIFY;
+      data.dwProvFlags = WTD_CACHE_ONLY_URL_RETRIEVAL;
+
+      wvtStatus = WinVerifyTrust(IntPtr.Zero, action, ref data);
+    } finally {
+      if (data.hWVTStateData != IntPtr.Zero) {
+        data.dwStateAction = WTD_STATEACTION_CLOSE;
+        try { WinVerifyTrust(IntPtr.Zero, action, ref data); } catch { }
+      }
+      if (fileInfoPtr != IntPtr.Zero) Marshal.FreeCoTaskMem(fileInfoPtr);
+      if (pathPtr != IntPtr.Zero) Marshal.FreeCoTaskMem(pathPtr);
+    }
+
+    string subject = "";
+    string issuer = "";
+    string thumbprint = "";
+    try {
+      X509Certificate baseCert = X509Certificate.CreateFromSignedFile(full);
+      X509Certificate2 cert2 = new X509Certificate2(baseCert);
+      subject = cert2.Subject ?? "";
+      issuer = cert2.Issuer ?? "";
+      thumbprint = cert2.Thumbprint ?? "";
+      cert2.Reset();
+    } catch { }
+
+    uint uStatus = unchecked((uint)wvtStatus);
+    string statusName;
+    if (wvtStatus == 0) statusName = "Valid";
+    else if (uStatus == 0x800B0100) statusName = "NotSigned";
+    else if (uStatus == 0x80096010) statusName = "HashMismatch";
+    else if (uStatus == 0x800B0109 || uStatus == 0x800B010A || uStatus == 0x800B010B) statusName = "UntrustedRoot";
+    else if (uStatus == 0x800B010C) statusName = "Revoked";
+    else if (uStatus == 0x800B0101) statusName = "Expired";
+    else statusName = "UnknownError";
+
+    return (wvtStatus == 0 ? "1" : "0") + "|" + statusName + "|" + wvtStatus + "|" + B64(subject) + "|" + B64(issuer) + "|" + B64(thumbprint);
+  }
 }
 `;
-
-function runLargePowerShell(
-  script: string,
-  options?: { timeoutMs?: number; env?: Record<string, string | undefined> },
-): Promise<{ code: number; stdout: string; stderr: string }> {
-  const timeoutMs = options?.timeoutMs ?? 10_000;
-  return new Promise((resolve, reject) => {
-    const child = spawn(
-      'powershell.exe',
-      [
-        '-NoProfile',
-        '-NonInteractive',
-        '-ExecutionPolicy',
-        'Bypass',
-        '-OutputFormat',
-        'Text',
-        '-Command',
-        '[Console]::OutputEncoding=[Text.Encoding]::UTF8; $s=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(([Console]::In.ReadToEnd()).Trim())); & ([scriptblock]::Create($s))',
-      ],
-      {
-        stdio: ['pipe', 'pipe', 'pipe'],
-        windowsHide: true,
-        env: options?.env ? { ...process.env, ...options.env } : process.env,
-      },
-    );
-    let stdout = '';
-    let stderr = '';
-    let settled = false;
-    const finish = (fn: () => void) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      fn();
-    };
-    const timer = setTimeout(() => {
-      try { child.kill(); } catch { /* already gone */ }
-      finish(() => reject(new Error(`powershell timeout after ${timeoutMs}ms`)));
-    }, timeoutMs);
-    child.stdout.on('data', (chunk: Buffer) => {
-      if (stdout.length < 4_000_000) stdout += chunk.toString('utf8');
-    });
-    child.stderr.on('data', (chunk: Buffer) => {
-      if (stderr.length < 4_000_000) stderr += chunk.toString('utf8');
-    });
-    child.stdin.on('error', () => {});
-    child.stdin.end(Buffer.from(script, 'utf8').toString('base64'), 'ascii');
-    child.on('error', (error) => finish(() => reject(error)));
-    child.on('close', (code) => finish(() => resolve({ code: code ?? -1, stdout, stderr })));
-  });
-}
 
 function decodeB64(raw: string | undefined): string {
   if (!raw) return '';
   return Buffer.from(raw, 'base64').toString('utf8');
 }
 
-function buildPsWrapper(invokeExpr: string): string {
-  return `
+async function runWin32Snippet(
+  invokeExpr: string,
+  options?: {
+    timeoutMs?: number;
+    env?: Record<string, string | undefined>;
+    maxOutputBytes?: number;
+  },
+): Promise<{ code: number; stdout: string; stderr: string }> {
+  const cachedAsm = await ensureCompiledCSharpAssembly('agb-win32', CSHARP_WIN32_SOURCE);
+  const loader = buildVerifiedAssemblyLoadSnippet(cachedAsm, CSHARP_WIN32_SOURCE);
+  const script = `
 $ErrorActionPreference='Stop'
-$src = @'
-${CSHARP_WIN32_SOURCE}
-'@
-Add-Type -TypeDefinition $src -Language CSharp
+${loader}
 ${invokeExpr}
 `.trim();
+  return runPowerShellScriptViaStdin(script, options);
 }
 
-/** 批量探测本机 Antigravity 相关进程、PEB 命令行与环境变量（含子孙进程 CSRF 令牌恢复）。 */
+/** 批量探测本机 Antigravity（及可选浏览器）同用户 64 位进程、PEB 命令行与环境变量。 */
 export async function inspectAntigravityPebs(options?: {
   includeEnv?: boolean;
+  includeBrowsers?: boolean;
   timeoutMs?: number;
 }): Promise<PebProcessInspectItem[]> {
   const includeEnv = options?.includeEnv !== false;
-  const script = buildPsWrapper(`
-$out = [AgbWin32]::InspectAntigravityProcesses($${includeEnv ? 'true' : 'false'})
-[Console]::Out.Write($out)
-`);
-  const res = await runLargePowerShell(script, { timeoutMs: options?.timeoutMs ?? 10_000 });
+  const includeBrowsers = options?.includeBrowsers === true;
+  const res = await runWin32Snippet(
+    `$out = [AgbWin32]::InspectAntigravityProcesses($${includeEnv ? 'true' : 'false'}, $${includeBrowsers ? 'true' : 'false'})\n[Console]::Out.Write($out)`,
+    { timeoutMs: options?.timeoutMs ?? 12_000 },
+  );
   if (res.code !== 0) {
     throw new Error(res.stderr.trim() || `PEB inspect failed (exit ${res.code})`);
   }
@@ -768,12 +1139,34 @@ $out = [AgbWin32]::InspectAntigravityProcesses($${includeEnv ? 'true' : 'false'}
   return items;
 }
 
+/** 查询单个 PID 的同用户身份、可执行路径与创建时间（用于 cachedLiveEndpoint 防 PID 复用校验）。 */
+export async function queryWin32ProcessIdentity(pid: number, timeoutMs = 6_000): Promise<Win32ProcessIdentity> {
+  if (!Number.isSafeInteger(pid) || pid <= 0) {
+    return { alive: false, sameUser: false, exePath: '', creationTime: null };
+  }
+  const res = await runWin32Snippet(
+    `[Console]::Out.Write([AgbWin32]::QueryProcessIdentity([uint32]${pid}))`,
+    { timeoutMs },
+  );
+  if (res.code !== 0) {
+    throw new Error(res.stderr.trim() || `process identity check failed (exit ${res.code})`);
+  }
+  const [aliveRaw, sameRaw, exeB64, ctRaw] = res.stdout.trim().split('|');
+  const ctNum = ctRaw ? Number(ctRaw) : NaN;
+  return {
+    alive: aliveRaw === '1',
+    sameUser: sameRaw === '1',
+    exePath: decodeB64(exeB64).replace(/\//g, '\\'),
+    creationTime: Number.isFinite(ctNum) ? ctNum : null,
+  };
+}
+
 /** 单句柄（FILE_FLAG_OPEN_REPARSE_POINT）校验 Windows 文件/目录属主与重解析点状态。 */
 export async function checkWin32FileOwner(filePath: string, timeoutMs = 8_000): Promise<FileOwnerCheckResult> {
-  const script = buildPsWrapper(`
-[Console]::Out.Write([AgbWin32]::CheckFileOwner($env:AGB_TARGET_PATH))
-`);
-  const res = await runLargePowerShell(script, { timeoutMs, env: { AGB_TARGET_PATH: filePath } });
+  const res = await runWin32Snippet(
+    `[Console]::Out.Write([AgbWin32]::CheckFileOwner($env:AGB_TARGET_PATH))`,
+    { timeoutMs, env: { AGB_TARGET_PATH: filePath } },
+  );
   if (res.code !== 0) {
     return { ownedByCurrentUser: false, isReparsePoint: false, reason: res.stderr.trim() || `exit_${res.code}` };
   }
@@ -786,27 +1179,144 @@ export async function checkWin32FileOwner(filePath: string, timeoutMs = 8_000): 
   };
 }
 
-/** 校验祖先及目标非重解析点、属主一致且大小不超限后读取文件（Base64 返回）。 */
+/** 校验祖先及目标非重解析点（含 GetFinalPathNameByHandleW 反查防 TOCTOU）、属主一致且大小不超限后读取文件。 */
 export async function readWin32SafeFile(
   filePath: string,
   maxBytes: number,
-  timeoutMs = 8_000,
+  timeoutMs = 10_000,
 ): Promise<SafeFileReadResult> {
   const safeMax = Math.max(1, Math.min(4 * 1024 * 1024, Math.floor(maxBytes)));
-  const script = buildPsWrapper(`
-[Console]::Out.Write([AgbWin32]::ReadSafeFileB64($env:AGB_TARGET_PATH, ${safeMax}))
-`);
-  const res = await runLargePowerShell(script, { timeoutMs, env: { AGB_TARGET_PATH: filePath } });
+  const requiredStdoutBytes = Math.max(8 * 1024 * 1024, Math.ceil((safeMax * 4) / 3) + 262_144);
+  try {
+    const res = await runWin32Snippet(
+      `[Console]::Out.Write([AgbWin32]::ReadSafeFileB64($env:AGB_TARGET_PATH, ${safeMax}))`,
+      {
+        timeoutMs,
+        env: { AGB_TARGET_PATH: filePath },
+        maxOutputBytes: requiredStdoutBytes,
+      },
+    );
+    if (res.code !== 0) {
+      return { ok: false, code: 'HELPER_ERROR', error: res.stderr.trim() || `exit_${res.code}` };
+    }
+    const out = res.stdout.trim();
+    if (out.startsWith('OK|')) {
+      return { ok: true, contentBase64: out.slice(3) };
+    }
+    if (out.startsWith('ERR|')) {
+      const [, code, ...msg] = out.split('|');
+      return { ok: false, code: code || 'HELPER_ERROR', error: msg.join('|') || 'read failed' };
+    }
+    return { ok: false, code: 'HELPER_INVALID_RESPONSE', error: 'unexpected output' };
+  } catch (error) {
+    if (error instanceof Win32HelperError) {
+      return { ok: false, code: error.code, error: error.message };
+    }
+    return { ok: false, code: 'HELPER_ERROR', error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+/** 使用同步 SHFileOperationW（FO_DELETE + FOF_ALLOWUNDO）投递至 Windows 回收站，通过 Base64 传路径免疫编码乱码。 */
+export async function moveWin32PathToRecycleBin(filePath: string, timeoutMs = 15_000): Promise<'OK' | 'MISSING'> {
+  const pathB64 = Buffer.from(filePath, 'utf8').toString('base64');
+  const res = await runWin32Snippet(
+    `$p = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($env:AGB_TRASH_B64))\n[Console]::Out.Write([AgbWin32]::MoveToRecycleBin($p))`,
+    { timeoutMs, env: { AGB_TRASH_B64: pathB64 } },
+  );
   if (res.code !== 0) {
-    return { ok: false, code: 'HELPER_ERROR', error: res.stderr.trim() || `exit_${res.code}` };
+    throw new Win32HelperError('TRASH_FAILED', res.stderr.trim() || `recycle bin exit ${res.code}`);
   }
   const out = res.stdout.trim();
-  if (out.startsWith('OK|')) {
-    return { ok: true, contentBase64: out.slice(3) };
+  if (out === 'OK') return 'OK';
+  if (out === 'MISSING') return 'MISSING';
+  throw new Win32HelperError('TRASH_FAILED', out || 'recycle bin move failed');
+}
+
+/** Windows DPAPI（CurrentUser 作用域）加密 UTF-8 字符串，返回 Base64 密文。 */
+export async function protectWin32Dpapi(plainText: string, timeoutMs = 8_000): Promise<string> {
+  const plainB64 = Buffer.from(plainText, 'utf8').toString('base64');
+  const res = await runWin32Snippet(
+    `[Console]::Out.Write([AgbWin32]::ProtectDpapiB64('${plainB64}'))`,
+    { timeoutMs },
+  );
+  if (res.code !== 0) {
+    throw new Win32HelperError('DPAPI_PROTECT_FAILED', res.stderr.trim() || `dpapi exit ${res.code}`);
   }
-  if (out.startsWith('ERR|')) {
-    const [, code, ...msg] = out.split('|');
-    return { ok: false, code: code || 'HELPER_ERROR', error: msg.join('|') || 'read failed' };
+  const out = res.stdout.trim();
+  if (out.startsWith('OK|')) return out.slice(3);
+  throw new Win32HelperError('DPAPI_PROTECT_FAILED', out || 'dpapi protect failed');
+}
+
+/** Windows DPAPI（CurrentUser 作用域）解密 Base64 密文，返回 UTF-8 明文。 */
+export async function unprotectWin32Dpapi(cipherB64: string, timeoutMs = 8_000): Promise<string> {
+  const cleanB64 = String(cipherB64 ?? '').trim();
+  if (!/^[A-Za-z0-9+/=]+$/.test(cleanB64)) {
+    throw new Win32HelperError('DPAPI_UNPROTECT_FAILED', 'invalid base64 cipher');
   }
-  return { ok: false, code: 'HELPER_INVALID_RESPONSE', error: 'unexpected output' };
+  const res = await runWin32Snippet(
+    `[Console]::Out.Write([AgbWin32]::UnprotectDpapiB64('${cleanB64}'))`,
+    { timeoutMs },
+  );
+  if (res.code !== 0) {
+    throw new Win32HelperError('DPAPI_UNPROTECT_FAILED', res.stderr.trim() || `dpapi exit ${res.code}`);
+  }
+  const out = res.stdout.trim();
+  if (out.startsWith('OK|')) return Buffer.from(out.slice(3), 'base64').toString('utf8');
+  throw new Win32HelperError('DPAPI_UNPROTECT_FAILED', out || 'dpapi unprotect failed');
+}
+
+/** 为文件或目录施加仅限当前用户 SID 的 NTFS DACL（禁用权限继承，拒绝重解析点）。 */
+export async function applyWin32CurrentUserOnlyAcl(targetPath: string, timeoutMs = 8_000): Promise<void> {
+  const pathB64 = Buffer.from(targetPath, 'utf8').toString('base64');
+  const res = await runWin32Snippet(
+    `$p = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($env:AGB_ACL_PATH_B64))\n[Console]::Out.Write([AgbWin32]::ApplyCurrentUserOnlyAcl($p))`,
+    { timeoutMs, env: { AGB_ACL_PATH_B64: pathB64 } },
+  );
+  if (res.code !== 0 || res.stdout.trim() !== 'OK') {
+    throw new Win32HelperError('ACL_FAILED', res.stdout.trim() || res.stderr.trim() || `acl exit ${res.code}`);
+  }
+}
+
+/** 通过 Win32 WinVerifyTrust 核验可执行文件的 Authenticode 数字签名及证书主体信息。 */
+export async function verifyWin32Authenticode(filePath: string, timeoutMs = 10_000): Promise<AuthenticodeVerifyResult> {
+  const pathB64 = Buffer.from(filePath, 'utf8').toString('base64');
+  const res = await runWin32Snippet(
+    `$p = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($env:AGB_SIGN_PATH_B64))\n[Console]::Out.Write([AgbWin32]::VerifyAuthenticode($p))`,
+    { timeoutMs, env: { AGB_SIGN_PATH_B64: pathB64 } },
+  );
+  if (res.code !== 0) {
+    return {
+      valid: false,
+      status: 'UnknownError',
+      winVerifyTrustStatus: -1,
+      subject: '',
+      issuer: '',
+      thumbprint: '',
+      error: res.stderr.trim() || `authenticode exit ${res.code}`,
+    };
+  }
+  const cols = res.stdout.trim().split('|');
+  const valid = cols[0] === '1';
+  const rawStatus = cols[1] as AuthenticodeVerifyResult['status'] | undefined;
+  const allowedStatuses = new Set<AuthenticodeVerifyResult['status']>([
+    'Valid',
+    'NotSigned',
+    'HashMismatch',
+    'UntrustedRoot',
+    'Revoked',
+    'Expired',
+    'UnknownError',
+  ]);
+  const status: AuthenticodeVerifyResult['status'] = rawStatus && allowedStatuses.has(rawStatus)
+    ? rawStatus
+    : 'UnknownError';
+  const wvtCode = Number(cols[2]);
+  return {
+    valid,
+    status,
+    winVerifyTrustStatus: Number.isFinite(wvtCode) ? wvtCode : -1,
+    subject: decodeB64(cols[3]),
+    issuer: decodeB64(cols[4]),
+    thumbprint: decodeB64(cols[5]),
+  };
 }

@@ -12,10 +12,13 @@ import { Backend } from './backend.js';
 import { createRouter } from './ipc-router.js';
 import { HudService } from './hud.js';
 import { autoCheckIfDue } from './update.js';
-import { checkQuotaThresholdNotification, checkDailyBudgetNotification, notifyUpdateAvailable, type NotifyDeps } from './notifications.js';
-import { defaultGeminiDir, stateDir } from '../windows/paths.js';
+import { checkQuotaThresholdNotification, checkQuotaResetNotification, checkDailyBudgetNotification, notifyUpdateAvailable, type NotifyDeps } from './notifications.js';
+import { cacheDir, defaultGeminiDir, stateDir } from '../windows/paths.js';
+import { isTrustedRendererUrl, validateRevealPath } from './security.js';
 import { isApplicationRunning } from '../core/discovery.js';
 import { launchWithDebugPort } from '../windows/lifecycle.js';
+import { createElectronSplashManager, type SplashLifecycleController } from './splash.js';
+import { resolveLocale } from '../core/i18n.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const rendererRoot = join(here, '..', 'renderer');
@@ -30,6 +33,16 @@ if (!gotLock) {
   let mainWindow: BrowserWindow | null = null;
   let trayWindow: BrowserWindow | null = null;
   let tray: Tray | null = null;
+  let splash: SplashLifecycleController | null = null;
+  let isQuitting = false;
+
+  function getAliveMainWindow(): BrowserWindow | null {
+    return mainWindow && !mainWindow.isDestroyed() ? mainWindow : null;
+  }
+
+  function getAliveTrayWindow(): BrowserWindow | null {
+    return trayWindow && !trayWindow.isDestroyed() ? trayWindow : null;
+  }
 
   let quotaTimer: ReturnType<typeof setInterval> | null = null;
   let followTimer: ReturnType<typeof setInterval> | null = null;
@@ -37,6 +50,7 @@ if (!gotLock) {
   let updateTimer: ReturnType<typeof setInterval> | null = null;
   let notifyTimer: ReturnType<typeof setInterval> | null = null;
   let notifyEnabled = true;
+  let quotaResetNotifyEnabled = true;
   let dailyBudgetUsd = 0;
   let privacyMaskEnabled = false;
 
@@ -54,6 +68,7 @@ if (!gotLock) {
   }
 
   function broadcastHudStatus(status: Record<string, unknown>) {
+    splash?.notifyHudStatus(status);
     broadcastToWindows('agbox:hud-status', status);
   }
 
@@ -127,7 +142,12 @@ if (!gotLock) {
     });
     win.setMenuBarVisibility(false);
     win.loadFile(join(rendererRoot, 'index.html'));
-    win.once('ready-to-show', () => win.show());
+    win.once('ready-to-show', () => {
+      if (!win.isDestroyed()) win.show();
+    });
+    win.on('closed', () => {
+      if (mainWindow === win) mainWindow = null;
+    });
     win.webContents.setWindowOpenHandler(({ url }) => {
       if (url.startsWith('https://')) void shell.openExternal(url);
       return { action: 'deny' };
@@ -155,21 +175,44 @@ if (!gotLock) {
       },
     });
     win.loadFile(join(rendererRoot, 'tray.html'));
-    win.on('blur', () => { if (win.isVisible()) win.hide(); });
+    win.on('blur', () => {
+      if (!win.isDestroyed() && win.isVisible()) win.hide();
+    });
+    // H-07: 托盘窗口在应用运行期仅隐藏不销毁，避免误调 window.close() 后再次点击托盘崩溃。
+    win.on('close', (event) => {
+      if (!isQuitting) {
+        event.preventDefault();
+        if (!win.isDestroyed()) win.hide();
+      }
+    });
+    win.on('closed', () => {
+      if (trayWindow === win) trayWindow = null;
+    });
     return win;
   }
 
   function toggleTrayPanel() {
-    if (!trayWindow) return;
-    if (trayWindow.isVisible()) { trayWindow.hide(); return; }
-    trayWindow.show();
-    trayWindow.focus();
+    let win = getAliveTrayWindow();
+    if (!win) {
+      win = createTrayWindow();
+      trayWindow = win;
+    }
+    if (win.isVisible()) { win.hide(); return; }
+    win.show();
+    win.focus();
   }
 
   function showMainWindow() {
-    if (!mainWindow) mainWindow = createMainWindow();
-    mainWindow.show();
-    mainWindow.focus();
+    let win = getAliveMainWindow();
+    if (!win) {
+      win = createMainWindow();
+      mainWindow = win;
+    }
+    if (win.isMinimized()) win.restore();
+    win.show();
+    win.focus();
+    const tw = getAliveTrayWindow();
+    if (tw && tw.isVisible()) tw.hide();
   }
 
   function createTray() {
@@ -183,21 +226,42 @@ if (!gotLock) {
     tray.setContextMenu(Menu.buildFromTemplate([
       { label: '打开主界面', click: () => showMainWindow() },
       { label: '快捷面板', click: () => toggleTrayPanel() },
+      { label: '启动 Antigravity', click: () => { void launchAntigravityFromBox().catch(() => {}); } },
       { label: '切换隐私保护', click: () => togglePrivacyMask() },
       { type: 'separator' },
       { label: '退出', click: () => app.quit() },
     ]));
   }
 
+  async function getSplashDisplayOptions() {
+    const cfg = await backend?.config().catch(() => null);
+    const locale = resolveLocale(cfg?.language ?? 'system') === 'en' ? 'en' as const : 'zh' as const;
+    const theme = nativeTheme.shouldUseDarkColors ? 'dark' as const : 'light' as const;
+    return { cfg, opts: { theme, locale } };
+  }
+
+  async function launchAntigravityFromBox(): Promise<{ launched: boolean; alreadyRunning: boolean }> {
+    if (!backend) throw new Error('后端尚未就绪');
+    const running = await isApplicationRunning(backend.target.appPath);
+    if (running) return { launched: false, alreadyRunning: true };
+    const exePath = join(backend.target.appPath, 'Antigravity.exe');
+    if (!existsSync(exePath)) throw new Error('未找到 Antigravity 安装程序');
+    const { cfg, opts } = await getSplashDisplayOptions();
+    const token = cfg?.bootSplash !== false ? splash?.showForBoot(opts) : undefined;
+    try {
+      const proxyOpts = await backend.buildLaunchProxyOptions().catch(() => ({}));
+      await launchWithDebugPort(exePath, proxyOpts);
+      return { launched: true, alreadyRunning: false };
+    } catch (err) {
+      splash?.abortBoot(token);
+      throw err;
+    }
+  }
+
   async function maybeAutoLaunchAntigravity(cfg: Awaited<ReturnType<Backend['config']>>) {
     if (!backend || !cfg.autoLaunchAntigravity) return;
     try {
-      const running = await isApplicationRunning(backend.target.appPath);
-      if (running) return;
-      const exePath = join(backend.target.appPath, 'Antigravity.exe');
-      if (!existsSync(exePath)) return;
-      const proxyOpts = await backend.buildLaunchProxyOptions().catch(() => ({}));
-      await launchWithDebugPort(exePath, proxyOpts);
+      await launchAntigravityFromBox();
     } catch {
       /* 自启动失败不阻断工具箱本身运行 */
     }
@@ -214,7 +278,12 @@ if (!gotLock) {
       quotaTimer = setInterval(() => {
         void backend?.accountsManager.refreshAllQuotas()
           .then(() => backend?.recordQuotaSnapshot().catch(() => {}))
-          .then(() => refreshTrayTooltip())
+          .then(() => {
+            if (notifyEnabled && quotaResetNotifyEnabled && backend) {
+              void checkQuotaResetNotification(backend, notifyDeps, quotaResetNotifyEnabled).catch(() => {});
+            }
+            return refreshTrayTooltip();
+          })
           .catch(() => {});
       }, minutes * 60_000);
     }
@@ -257,12 +326,19 @@ if (!gotLock) {
     try { globalShortcut.register('Control+Shift+M', () => togglePrivacyMask()); } catch { /* 快捷键冲突时忽略 */ }
 
     notifyEnabled = cfg.notificationsEnabled !== false;
+    quotaResetNotifyEnabled = cfg.quotaResetNotifyEnabled !== false;
     dailyBudgetUsd = Number(cfg.dailyBudgetUsd ?? 0) || 0;
     if (notifyTimer) { clearInterval(notifyTimer); notifyTimer = null; }
     if (backend) {
+      if (notifyEnabled && quotaResetNotifyEnabled) {
+        void checkQuotaResetNotification(backend, notifyDeps, quotaResetNotifyEnabled).catch(() => {});
+      }
       notifyTimer = setInterval(() => {
         if (notifyEnabled) {
           void checkQuotaThresholdNotification(backend!, notifyDeps).catch(() => {});
+          if (quotaResetNotifyEnabled) {
+            void checkQuotaResetNotification(backend!, notifyDeps, quotaResetNotifyEnabled).catch(() => {});
+          }
           if (dailyBudgetUsd > 0) {
             void checkDailyBudgetNotification(backend!, notifyDeps, dailyBudgetUsd).catch(() => {});
           }
@@ -274,9 +350,7 @@ if (!gotLock) {
   }
 
   app.on('second-instance', () => {
-    if (!mainWindow) mainWindow = createMainWindow();
-    mainWindow.show();
-    mainWindow.focus();
+    showMainWindow();
   });
 
   app.whenReady().then(() => {
@@ -291,9 +365,22 @@ if (!gotLock) {
       if (typeof url === 'string' && /^https:\/\//.test(url)) await shell.openExternal(url);
       return { ok: true };
     });
-    ipcMain.handle('agbox:revealPath', async (_event, targetPath: unknown) => {
-      if (typeof targetPath !== 'string') return { ok: false };
-      await shell.openPath(targetPath);
+    ipcMain.handle('agbox:revealPath', async (event, targetPath: unknown) => {
+      if (!isTrustedRendererUrl(event.senderFrame?.url, rendererRoot)) {
+        return { ok: false, error: '未受信任的调用来源' };
+      }
+      const allowedRoots = [
+        backend?.stateDir ?? stateDir(),
+        cacheDir(),
+        backend?.target.profile ?? '',
+        backend?.geminiDir ?? defaultGeminiDir(),
+      ].filter(Boolean);
+      const checked = await validateRevealPath(targetPath, allowedRoots);
+      if (!checked.ok) {
+        return { ok: false, error: checked.error };
+      }
+      // C-01: 使用 showItemInFolder 仅在资源管理器中定位目标，绝不调用 ShellExecute 执行任意文件。
+      shell.showItemInFolder(checked.realPath);
       return { ok: true };
     });
     ipcMain.handle('agbox:theme', () => nativeTheme.shouldUseDarkColors ? 'dark' : 'light');
@@ -306,8 +393,10 @@ if (!gotLock) {
     ipcMain.handle('agbox:quitApp', () => { app.quit(); return { ok: true }; });
     ipcMain.handle('agbox:exportJson', async (_e, defaultName: unknown, content: unknown, filter: unknown) => {
       if (typeof defaultName !== 'string' || typeof content !== 'string') return { ok: false, error: 'invalid export payload' };
-      const target = mainWindow && mainWindow.isVisible() ? mainWindow : (mainWindow ?? trayWindow);
-      if (!target) return { ok: false, error: 'no window' };
+      const aliveMain = getAliveMainWindow();
+      const aliveTray = getAliveTrayWindow();
+      const target = aliveMain && aliveMain.isVisible() ? aliveMain : (aliveMain ?? aliveTray);
+      if (!target || target.isDestroyed()) return { ok: false, error: 'no window' };
       const safeFilter = filter && typeof filter === 'object'
         ? (filter as { name?: unknown; extensions?: unknown[] })
         : null;
@@ -328,6 +417,7 @@ if (!gotLock) {
         label: 'AntigravityBox',
         submenu: [
           { label: '打开主界面', accelerator: 'CmdOrCtrl+,', click: () => showMainWindow() },
+          { label: '启动 Antigravity', click: () => { void launchAntigravityFromBox().catch(() => {}); } },
           { label: '切换隐私保护', accelerator: 'CmdOrCtrl+Shift+M', click: () => togglePrivacyMask() },
           { type: 'separator' },
           { label: '退出', accelerator: 'CmdOrCtrl+Q', click: () => app.quit() },
@@ -335,6 +425,7 @@ if (!gotLock) {
       },
     ]));
 
+    splash = createElectronSplashManager(rendererRoot);
     mainWindow = createMainWindow();
     trayWindow = createTrayWindow();
     createTray();
@@ -349,8 +440,18 @@ if (!gotLock) {
     backend.remoteSessionsProvider = () => hud?.getRemoteSessionsSnapshot() ?? [];
 
     route = createRouter(backend, hud, {
-      getDialogTarget: () => (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null),
+      getDialogTarget: () => getAliveMainWindow(),
       onPrivacyMaskChanged: broadcastPrivacyMask,
+      onAntigravityLaunching: async () => {
+        const { opts } = await getSplashDisplayOptions();
+        return splash?.showForBoot(opts);
+      },
+      onAntigravityLaunchFailed: (token) => splash?.abortBoot(token),
+      onPreviewBootSplash: async () => {
+        const { opts } = await getSplashDisplayOptions();
+        splash?.showPreview(opts);
+      },
+      launchAntigravity: () => launchAntigravityFromBox(),
     });
 
     backend.onRuntimePreferencesChanged = () => {
@@ -373,11 +474,13 @@ if (!gotLock) {
   });
 
   app.on('before-quit', () => {
+    isQuitting = true;
     if (quotaTimer) { clearInterval(quotaTimer); quotaTimer = null; }
     if (followTimer) { clearInterval(followTimer); followTimer = null; }
     if (updateTimer) { clearInterval(updateTimer); updateTimer = null; }
     if (notifyTimer) { clearInterval(notifyTimer); notifyTimer = null; }
     globalShortcut.unregisterAll();
+    splash?.dispose();
     void hud?.stop();
     void backend?.shutdown();
   });

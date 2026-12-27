@@ -32,15 +32,14 @@ function applyLang() {
   el('tab-accounts').textContent = t('账号');
   el('open-main').textContent = t('打开主界面 ↗');
   el('menu-open-main').textContent = t('打开主界面');
+  el('menu-refresh-quota').textContent = t('刷新配额');
+  el('menu-launch-ag').textContent = t('启动 Antigravity');
   el('menu-quit').textContent = t('退出');
   for (const btn of document.querySelectorAll('.menu-lang')) {
     const pref = btn.dataset.lang;
     btn.textContent = pref === 'system' ? t('跟随系统') : pref === 'zh-Hans' ? t('简体中文') : t('English');
     btn.classList.toggle('active', pref === (config?.language ?? 'system'));
   }
-  const transCheck = el('menu-translation');
-  transCheck.checked = hudStatus ? hudStatus.translationEnabled !== false : config?.translationEnabled !== false;
-  el('menu-translation-label').textContent = t('页面汉化');
   const hudCheck = el('menu-hud');
   hudCheck.checked = hudStatus ? hudStatus.hudEnabled !== false : config?.hudEnabled !== false;
   el('menu-hud-label').textContent = t('对话状态栏');
@@ -93,12 +92,79 @@ function quotaRows(account) {
 
 function renderQuota() {
   const active = accounts?.accounts?.find(a => a.id === accounts.activeId) ?? accounts?.accounts?.[0];
+  const notRunning = accounts?.identityState !== 'verified';
+  const needsDebug = !notRunning && (hudStatus?.connectionState === 'debug_port_missing' || hudStatus?.mode === 'debug-port-missing');
+  const actionBanner = notRunning
+    ? `<div class="relaunch-banner" style="padding:8px 10px;margin-bottom:8px;font-size:12px;"><span>${t('Antigravity 未运行')}</span><button class="btn small primary" id="tray-launch-ag">${t('启动 Antigravity')}</button></div>`
+    : (needsDebug
+      ? `<div class="relaunch-banner" style="padding:8px 10px;margin-bottom:8px;font-size:12px;"><span>${t('未开调试端口')}</span><button class="btn small primary" id="tray-relaunch-hud">${t('HUD 模式重启')}</button></div>`
+      : '');
   el('content').innerHTML = `
+    ${actionBanner}
     <div style="display:flex;align-items:center;gap:8px;margin-bottom:10px;">
       <span style="font-weight:600;font-size:13px">${escapeHtml(active?.email ? maskEmail(active.email) : t('未登录'))}</span>
       ${tierBadge(active?.subscription_tier)}
+      <button class="btn small" id="tray-refresh-quota" style="margin-left:auto">${t('刷新配额')}</button>
     </div>
     ${quotaRows(active)}`;
+  el('tray-refresh-quota').onclick = async () => {
+    const btn = el('tray-refresh-quota');
+    btn.disabled = true;
+    try {
+      await triggerTrayQuotaRefresh();
+    } catch (e) {
+      el('conn').textContent = e.message;
+    } finally {
+      btn.disabled = false;
+    }
+  };
+  const launchBtn = document.getElementById('tray-launch-ag');
+  if (launchBtn) {
+    launchBtn.onclick = async () => {
+      launchBtn.disabled = true;
+      try {
+        await triggerTrayLaunchAntigravity();
+      } catch (e) {
+        el('conn').textContent = e.message;
+      } finally {
+        launchBtn.disabled = false;
+      }
+    };
+  }
+  const relaunchBtn = document.getElementById('tray-relaunch-hud');
+  if (relaunchBtn) {
+    relaunchBtn.onclick = async () => {
+      if (!window.confirm(t('将以 HUD 模式重启 Antigravity。\n\n请先保存 Antigravity 中未保存的工作;确认后将温和请求 Antigravity 退出,并带调试参数重新打开。'))) return;
+      relaunchBtn.disabled = true;
+      try {
+        const result = await invoke('hud_safe_relaunch');
+        if (result?.ok === false) el('conn').textContent = `${t('未能自动重启:')}${result.phase === 'quit-timeout' ? t('未能在时限内退出(未强制关闭)') : t('启动失败')}`;
+        await refresh();
+        render();
+      } catch (e) {
+        el('conn').textContent = e.message;
+      } finally {
+        relaunchBtn.disabled = false;
+      }
+    };
+  }
+}
+
+async function triggerTrayQuotaRefresh() {
+  const active = accounts?.accounts?.find(a => a.id === accounts.activeId) ?? accounts?.accounts?.[0];
+  if (active?.id) await invoke('quota_refresh', { id: active.id });
+  else await invoke('quota_refresh_all');
+  await refresh();
+  render();
+}
+
+async function triggerTrayLaunchAntigravity() {
+  el('conn').textContent = t('正在启动 Antigravity…');
+  await invoke('antigravity_launch');
+  setTimeout(async () => {
+    await refresh();
+    render();
+  }, 1500);
 }
 
 function trendBarsTray(trends) {
@@ -121,6 +187,7 @@ function getTrayPeriodMetrics(raw, key) {
   return {
     totalTokens: s.totalTokens ?? s.total_tokens ?? tt.total_tokens ?? 0,
     estimatedUsd: s.estimatedUsd ?? s.estimated_usd ?? p.estimatedUsd ?? 0,
+    cacheSavingsUsd: s.cacheSavingsUsd ?? s.cache_savings_usd ?? p.cacheSavingsUsd ?? 0,
     requestCount: s.requestCount ?? s.request_count ?? tt.request_count ?? 0,
     cacheHitRate: s.cacheHitRate ?? p.cacheHitRate ?? 0,
     avgOutputTps: s.avgOutputTps ?? s.avg_output_tps ?? tt.avg_output_tps ?? null,
@@ -138,7 +205,7 @@ function renderUsage() {
       <div class="card metric" style="margin:0;padding:10px 12px;"><div class="label">${t('今日 Token')}</div><div class="value" style="font-size:18px">${fmtTokens(today?.totalTokens)}</div><div class="hint">${fmtTps(today?.avgOutputTps)}</div></div>
       <div class="card metric" style="margin:0;padding:10px 12px;"><div class="label">${t('今日费用')}</div><div class="value" style="font-size:18px">${fmtUsd(today?.estimatedUsd)}</div></div>
       <div class="card metric" style="margin:0;padding:10px 12px;"><div class="label">${t('今日请求')}</div><div class="value" style="font-size:18px">${fmtTokens(today?.requestCount)}</div></div>
-      <div class="card metric" style="margin:0;padding:10px 12px;"><div class="label">${t('缓存命中')}</div><div class="value" style="font-size:18px">${today ? today.cacheHitRate + '%' : '—'}</div></div>
+      <div class="card metric" style="margin:0;padding:10px 12px;"><div class="label">${t('缓存命中')}</div><div class="value" style="font-size:18px">${today ? today.cacheHitRate + '%' : '—'}</div>${(today?.cacheSavingsUsd ?? 0) > 0 ? `<div class="hint">${t('已省')} ${fmtUsd(today.cacheSavingsUsd)}</div>` : ''}</div>
     </div>
     <div style="display:flex;align-items:center;gap:8px;margin-top:10px;">
       <span style="font-size:12px;color:var(--fg-muted)">${t('近 7 天')}</span>
@@ -178,6 +245,7 @@ function renderAccounts() {
       btn.disabled = true;
       try { await invoke('account_switch', { id: btn.dataset.switch }); await refresh(); render(); }
       catch (e) { el('conn').textContent = e.message; }
+      finally { btn.disabled = false; }
     };
   }
 }
@@ -243,11 +311,19 @@ document.addEventListener('click', e => {
 el('menu-open-main').onclick = async () => {
   toggleMenu(false);
   await window.agbox.openMainWindow();
-  window.close();
+};
+el('menu-refresh-quota').onclick = async () => {
+  toggleMenu(false);
+  try { await triggerTrayQuotaRefresh(); }
+  catch (e) { el('conn').textContent = e.message; }
+};
+el('menu-launch-ag').onclick = async () => {
+  toggleMenu(false);
+  try { await triggerTrayLaunchAntigravity(); }
+  catch (e) { el('conn').textContent = e.message; }
 };
 el('open-main').onclick = async () => {
   await window.agbox.openMainWindow();
-  window.close();
 };
 for (const btn of document.querySelectorAll('.menu-lang')) {
   btn.onclick = async () => {
@@ -257,10 +333,6 @@ for (const btn of document.querySelectorAll('.menu-lang')) {
     render();
   };
 }
-el('menu-translation').onchange = async () => {
-  try { await invoke('translation_set', { enabled: el('menu-translation').checked }); }
-  finally { hudStatus = await invoke('hud_status').catch(() => hudStatus); applyLang(); }
-};
 el('menu-hud').onchange = async () => {
   try { await invoke('hud_set', { enabled: el('menu-hud').checked }); }
   finally { hudStatus = await invoke('hud_status').catch(() => hudStatus); applyLang(); }

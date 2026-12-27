@@ -11,7 +11,16 @@ import {
   type ApplicationTarget,
 } from './application-target.js';
 import { inspectBundle, resolveVerifiedLanguageServerPorts } from './discovery.js';
-import { isWindows, lsInspect, pathsEqual, type Win32LsProcess } from './platform/index.js';
+import {
+  isWindows,
+  lsInspect,
+  pathsEqual,
+  portOwner,
+  queryProcessIdentity,
+  type Win32LsProcess,
+  type Win32PortOwner,
+  type Win32ProcessIdentity,
+} from './platform/index.js';
 import { SqliteReadSnapshot } from './sqlite-read.js';
 import {
   applyFamilyWindows,
@@ -48,11 +57,28 @@ export type ExecFileLike = (
   options?: { timeout?: number; maxBuffer?: number }
 ) => Promise<{ stdout: string; stderr?: string }>;
 
+export type CachedLiveEndpoint = {
+  targetAppPath: string;
+  pid: number;
+  ppid?: number;
+  exePath: string;
+  creationTime: number | null;
+  port: number;
+  protocol: 'https' | 'http';
+  csrfToken: string;
+  cachedAt: number;
+};
+
 export type ProbeLiveLanguageServerOptions = {
   forceRefresh?: boolean;
   identityOnly?: boolean;
   execFileImpl?: ExecFileLike;
   lsInspectImpl?: () => Promise<Win32LsProcess[]>;
+  portOwnerImpl?: (port: number) => Promise<Win32PortOwner[]>;
+  processIdentityImpl?: (pid: number) => Promise<Win32ProcessIdentity>;
+  verifyCachedEndpointImpl?: (cached: CachedLiveEndpoint) => Promise<boolean>;
+  /** Test-only option to exercise cachedLiveEndpoint verification with a mock fetchImpl. */
+  allowCacheWithCustomFetch?: boolean;
 };
 
 export type LanguageServerCandidate = {
@@ -89,8 +115,8 @@ export function collectLanguageServerCandidates(
 
 /** Extract legacy (<= 2.33.0) `--csrf_token` from language_server CLI arguments. */
 export function extractCsrfTokenFromCommand(cmd: string): string | null {
-  const match = cmd.match(/(?:^|\s)--csrf_token(?:=|\s+)([^\s]+)/);
-  return match?.[1] ?? null;
+  const match = cmd.match(/(?:^|\s)--csrf_token(?:=|\s+)(?:"([^"]+)"|'([^']+)'|([^\s"']+))/);
+  return match?.[1] ?? match?.[2] ?? match?.[3] ?? null;
 }
 
 /**
@@ -318,13 +344,9 @@ export async function readAntigravityStateDb(vscdbPath: string, keys: readonly s
 
 export { extractTopicDataString } from './upstream/state-vscdb-schema.js';
 
-let cachedLiveEndpoint: {
-  targetAppPath: string;
-  pid: number;
-  port: number;
-  protocol: 'https' | 'http';
-  csrfToken: string;
-} | null = null;
+const CACHED_LIVE_ENDPOINT_TTL_MS = 30_000;
+
+let cachedLiveEndpoint: CachedLiveEndpoint | null = null;
 
 export function clearLiveEndpointCache(): void {
   cachedLiveEndpoint = null;
@@ -340,6 +362,84 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
+function isLoopbackAddr(addr: string): boolean {
+  const cleaned = String(addr ?? '').trim().toLowerCase();
+  return cleaned === '127.0.0.1' || cleaned === '::1' || cleaned === '[::1]';
+}
+
+function isValidRpcUserStatusResponse(data: any): boolean {
+  const email = data?.userStatus?.email;
+  return typeof email === 'string' && /^[^\s@]+@[^\s@]+$/.test(email.trim());
+}
+
+/**
+ * H-11: Verify cached live endpoint still belongs to the exact same language_server process
+ * (checking TTL, port owner on loopback, executable path, same-user SID, and creationTime)
+ * before sending the cached CSRF token to `127.0.0.1:<port>`.
+ */
+async function verifyCachedLiveEndpoint(
+  cached: CachedLiveEndpoint,
+  options: ProbeLiveLanguageServerOptions,
+): Promise<boolean> {
+  if (Date.now() - cached.cachedAt > CACHED_LIVE_ENDPOINT_TTL_MS) return false;
+  if (!isPidAlive(cached.pid)) return false;
+  if (options.verifyCachedEndpointImpl) {
+    try {
+      return await options.verifyCachedEndpointImpl(cached);
+    } catch {
+      return false;
+    }
+  }
+  if (isWindows() || options.portOwnerImpl || options.processIdentityImpl) {
+    const portOwnerFn = options.portOwnerImpl ?? ((port: number) => portOwner(port));
+    const identityFn = options.processIdentityImpl ?? ((pid: number) => queryProcessIdentity(pid));
+    try {
+      const [owners, identity] = await Promise.all([
+        portOwnerFn(cached.port),
+        identityFn(cached.pid),
+      ]);
+      if (!identity.alive || !identity.sameUser) return false;
+      if (cached.exePath && (!identity.exePath || !pathsEqual(identity.exePath, cached.exePath, 'win32'))) {
+        return false;
+      }
+      if (cached.creationTime !== null && identity.creationTime !== cached.creationTime) {
+        return false;
+      }
+      if (!Array.isArray(owners) || owners.length === 0) return false;
+      if (!owners.every(o => isLoopbackAddr(o.localAddress))) return false;
+      const uniquePids = Array.from(new Set(owners.map(o => o.pid)));
+      if (uniquePids.length !== 1 || uniquePids[0] !== cached.pid) return false;
+      if (cached.exePath && !owners.every(o => pathsEqual(o.exePath, cached.exePath, 'win32'))) {
+        return false;
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  try {
+    const verifiedPorts = await resolveVerifiedLanguageServerPorts(cached.pid, cached.targetAppPath);
+    return Array.isArray(verifiedPorts) && verifiedPorts.includes(cached.port);
+  } catch {
+    return false;
+  }
+}
+
+/** Sort Windows language_server candidates: prefer UI-attached, then newest creationTime, then newest PID. */
+export function sortWin32LanguageServerCandidates<T extends Pick<Win32LsProcess, 'pid' | 'creationTime' | 'attachedToUi'>>(
+  candidates: readonly T[],
+): T[] {
+  return [...candidates].sort((a, b) => {
+    const aUi = a.attachedToUi ? 1 : 0;
+    const bUi = b.attachedToUi ? 1 : 0;
+    if (aUi !== bUi) return bUi - aUi;
+    const aCt = typeof a.creationTime === 'number' && Number.isFinite(a.creationTime) ? a.creationTime : -1;
+    const bCt = typeof b.creationTime === 'number' && Number.isFinite(b.creationTime) ? b.creationTime : -1;
+    if (aCt !== bCt) return bCt - aCt;
+    return b.pid - a.pid;
+  });
+}
+
 export async function probeLiveLanguageServerOnce(
   target: ApplicationTarget,
   fetchImpl: typeof fetch,
@@ -349,10 +449,13 @@ export async function probeLiveLanguageServerOnce(
     groupToQuotaGroup: (group: ReturnType<typeof mergeGroupSets>[number]) => QuotaGroup;
   }
 ): Promise<LiveLanguageServerStatus | null> {
+  const enableEndpointCache = fetchImpl === globalThis.fetch || options?.allowCacheWithCustomFetch === true;
+
   const tryPortList = async (
     targetPid: number,
     csrfToken: string,
     ports: number[],
+    meta: { exePath: string; creationTime: number | null; ppid?: number },
     preferredProtocol?: 'https' | 'http'
   ): Promise<LiveLanguageServerStatus | null> => {
     const probeSinglePortStatus = async (port: number): Promise<{ port: number; userStatusData: any; activeProtocol: 'https' | 'http' } | null> => {
@@ -365,7 +468,7 @@ export async function probeLiveLanguageServerOnce(
           });
           if (resp.ok) {
             const data = await resp.json();
-            if (data?.userStatus?.email) return { port, userStatusData: data, activeProtocol: preferredProtocol ?? 'https' };
+            if (isValidRpcUserStatusResponse(data)) return { port, userStatusData: data, activeProtocol: preferredProtocol ?? 'https' };
           }
         } catch {}
         return null;
@@ -374,11 +477,11 @@ export async function probeLiveLanguageServerOnce(
       const secondProto: 'https' | 'http' = firstProto === 'https' ? 'http' : 'https';
       try {
         const data = await localRpcFetch(firstProto, port, lsRpcPath(LS_RPC_METHODS.GET_USER_STATUS), csrfToken, '{}', 1200);
-        if (data?.userStatus?.email) return { port, userStatusData: data, activeProtocol: firstProto };
+        if (isValidRpcUserStatusResponse(data)) return { port, userStatusData: data, activeProtocol: firstProto };
       } catch {
         try {
           const data = await localRpcFetch(secondProto, port, lsRpcPath(LS_RPC_METHODS.GET_USER_STATUS), csrfToken, '{}', 1000);
-          if (data?.userStatus?.email) return { port, userStatusData: data, activeProtocol: secondProto };
+          if (isValidRpcUserStatusResponse(data)) return { port, userStatusData: data, activeProtocol: secondProto };
         } catch {}
       }
       return null;
@@ -409,16 +512,19 @@ export async function probeLiveLanguageServerOnce(
 
     if (!matchedPortInfo) return null;
     const { port, userStatusData, activeProtocol } = matchedPortInfo;
-    const userStatus = userStatusData?.userStatus;
-    if (!userStatus?.email) return null;
+    if (!isValidRpcUserStatusResponse(userStatusData)) return null;
 
-    if (fetchImpl === globalThis.fetch) {
+    if (enableEndpointCache) {
       cachedLiveEndpoint = {
         targetAppPath: target.appPath,
         pid: targetPid,
+        ppid: meta.ppid,
+        exePath: meta.exePath,
+        creationTime: meta.creationTime,
         port,
         protocol: activeProtocol,
         csrfToken,
+        cachedAt: Date.now(),
       };
     }
 
@@ -452,18 +558,26 @@ export async function probeLiveLanguageServerOnce(
 
   try {
     if (
-      fetchImpl === globalThis.fetch &&
+      enableEndpointCache &&
+      options?.forceRefresh !== true &&
       cachedLiveEndpoint &&
-      cachedLiveEndpoint.targetAppPath === target.appPath &&
-      isPidAlive(cachedLiveEndpoint.pid)
+      cachedLiveEndpoint.targetAppPath === target.appPath
     ) {
-      const fastRes = await tryPortList(
-        cachedLiveEndpoint.pid,
-        cachedLiveEndpoint.csrfToken,
-        [cachedLiveEndpoint.port],
-        cachedLiveEndpoint.protocol
-      );
-      if (fastRes) return fastRes;
+      const stillValid = await verifyCachedLiveEndpoint(cachedLiveEndpoint, options);
+      if (stillValid) {
+        const fastRes = await tryPortList(
+          cachedLiveEndpoint.pid,
+          cachedLiveEndpoint.csrfToken,
+          [cachedLiveEndpoint.port],
+          {
+            exePath: cachedLiveEndpoint.exePath,
+            creationTime: cachedLiveEndpoint.creationTime,
+            ppid: cachedLiveEndpoint.ppid,
+          },
+          cachedLiveEndpoint.protocol
+        );
+        if (fastRes) return fastRes;
+      }
       cachedLiveEndpoint = null;
     }
 
@@ -472,7 +586,8 @@ export async function probeLiveLanguageServerOnce(
     if (options?.lsInspectImpl || (isWindows() && !options?.execFileImpl)) {
       const inspectFn = options?.lsInspectImpl ?? (() => lsInspect());
       const layout = resolveBundleLayout(target.appPath);
-      const processes = await inspectFn();
+      const rawProcesses = await inspectFn();
+      const processes = sortWin32LanguageServerCandidates(rawProcesses);
       const verifiedApps = new Set<string>();
       for (const proc of processes) {
         if (!Number.isSafeInteger(proc.pid) || proc.pid <= 0) continue;
@@ -508,7 +623,11 @@ export async function probeLiveLanguageServerOnce(
           new Set((proc.ports ?? []).filter((p) => Number.isInteger(p) && p >= 1 && p <= 65535)),
         );
         if (ports.length === 0) continue;
-        const liveStatus = await tryPortList(proc.pid, csrfToken, ports);
+        const liveStatus = await tryPortList(proc.pid, csrfToken, ports, {
+          exePath: proc.exePath || resolveBundleLayout(matchedTarget.appPath).languageServerPath,
+          creationTime: proc.creationTime ?? null,
+          ppid: proc.ppid,
+        });
         if (liveStatus) return liveStatus;
       }
       return null;
@@ -519,7 +638,7 @@ export async function probeLiveLanguageServerOnce(
       timeout: 3000,
       maxBuffer: 16 * 1024 * 1024,
     });
-    const candidates = collectLanguageServerCandidates(psOut, target);
+    const candidates = collectLanguageServerCandidates(psOut, target).sort((a, b) => b.pid - a.pid);
 
     for (const candidate of candidates) {
       const csrfToken = await resolveCandidateCsrfToken(candidate, execFileFn);
@@ -528,7 +647,10 @@ export async function probeLiveLanguageServerOnce(
       const ports = await resolveCandidatePorts(candidate, useVerifiedBundlePorts, execFileFn);
       if (ports.length === 0) continue;
 
-      const liveStatus = await tryPortList(candidate.pid, csrfToken, ports);
+      const liveStatus = await tryPortList(candidate.pid, csrfToken, ports, {
+        exePath: resolveBundleLayout(candidate.appPath).languageServerPath,
+        creationTime: null,
+      });
       if (liveStatus) return liveStatus;
     }
 

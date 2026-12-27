@@ -1,20 +1,22 @@
 /**
  * AntigravityBox — Windows Credential Manager adapter (go-keyring compatible).
  * Antigravity's Go language server stores its OAuth token as a Windows generic
- * credential with target name `gemini:antigravity` and payload
- * `go-keyring-base64:<base64 JSON>` — the exact same shape gravitybox reads from
- * the macOS Keychain. We read/write the same entry via advapi32 CredRead/CredWrite
- * through PowerShell; secrets travel over stdin/base64, never argv.
+ * credential with target name `gemini:antigravity` and raw UTF-8 JSON payload.
+ * We read/write/delete via advapi32 CredReadW/CredWriteW/CredDeleteW using our
+ * cached compiled C# assembly; all arguments and secrets travel over UTF-8/Base64 stdin, never argv.
  */
 import { randomUUID } from 'node:crypto';
-import { requirePowerShell, runPowerShell } from './shell.js';
+import {
+  buildVerifiedAssemblyLoadSnippet,
+  ensureCompiledCSharpAssembly,
+  requirePowerShell,
+  runPowerShellScriptViaStdin,
+} from './shell.js';
+import { Win32HelperError } from './errors.js';
 
-const CRED_TYPE_GENERIC = 1;
-const CRED_PERSIST_LOCAL_MACHINE = 2;
+const CRED_ERROR_NOT_FOUND = 1168;
 
-const PSCODE = `
-param()
-$src = @'
+const CSHARP_CREDMAN_SOURCE = String.raw`
 using System;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -34,56 +36,62 @@ public static class AgbCredMan {
   public static extern bool CredDelete(string target, int type, int flags);
   [DllImport("advapi32.dll")] public static extern void CredFree(IntPtr cred);
 
-  public static string ReadB64(string target) {
+  private static string DecodeB64(string b64) {
+    if (string.IsNullOrEmpty(b64)) return "";
+    return Encoding.UTF8.GetString(Convert.FromBase64String(b64));
+  }
+
+  public static string ReadB64(string targetB64) {
+    string target = DecodeB64(targetB64);
     IntPtr p;
-    if (!CredRead(target, 1, 0, out p)) return "";
+    if (!CredRead(target, 1, 0, out p)) {
+      int err = Marshal.GetLastWin32Error();
+      if (err == 1168) return "NOT_FOUND";
+      return "ERR:" + err;
+    }
     try {
       CREDENTIAL c = (CREDENTIAL)Marshal.PtrToStructure(p, typeof(CREDENTIAL));
-      byte[] blob = new byte[c.CredentialBlobSize];
-      Marshal.Copy(c.CredentialBlob, blob, 0, c.CredentialBlobSize);
-      return Convert.ToBase64String(blob) + "|" + Convert.ToBase64String(Encoding.UTF8.GetBytes(c.UserName ?? ""));
+      string blobB64 = "";
+      if (c.CredentialBlob != IntPtr.Zero && c.CredentialBlobSize > 0) {
+        byte[] blob = new byte[c.CredentialBlobSize];
+        Marshal.Copy(c.CredentialBlob, blob, 0, c.CredentialBlobSize);
+        blobB64 = Convert.ToBase64String(blob);
+      }
+      return "OK\n" + blobB64 + "|" + Convert.ToBase64String(Encoding.UTF8.GetBytes(c.UserName ?? ""));
     } finally { CredFree(p); }
   }
-  public static bool WriteB64(string target, string userB64, string secretB64) {
-    byte[] blob = Convert.FromBase64String(secretB64);
-    string user = Encoding.UTF8.GetString(Convert.FromBase64String(userB64));
+
+  public static string WriteB64(string targetB64, string userB64, string secretB64) {
+    string target = DecodeB64(targetB64);
+    byte[] blob = Convert.FromBase64String(secretB64 ?? "");
+    string user = DecodeB64(userB64);
     CREDENTIAL c = new CREDENTIAL();
     c.Type = 1; c.TargetName = target; c.UserName = user;
     c.CredentialBlobSize = blob.Length; c.Persist = 2;
-    IntPtr p = Marshal.AllocHGlobal(blob.Length);
-    Marshal.Copy(blob, 0, p, blob.Length);
-    c.CredentialBlob = p;
-    try { return CredWrite(ref c, 0); } finally { Marshal.FreeHGlobal(p); }
+    IntPtr p = Marshal.AllocHGlobal(Math.Max(1, blob.Length));
+    try {
+      if (blob.Length > 0) Marshal.Copy(blob, 0, p, blob.Length);
+      c.CredentialBlob = p;
+      if (CredWrite(ref c, 0)) return "OK";
+      return "ERR:" + Marshal.GetLastWin32Error();
+    } finally {
+      Array.Clear(blob, 0, blob.Length);
+      Marshal.FreeHGlobal(p);
+    }
   }
-  public static bool DeleteTarget(string target) { return CredDelete(target, 1, 0); }
-}
-'@
-Add-Type -TypeDefinition $src -Language CSharp
-$payload = [Console]::In.ReadToEnd()
-$parts = $payload -split "\\n"
-$action = $parts[0]
-try {
-  switch ($action) {
-    "read" {
-      $r = [AgbCredMan]::ReadB64($parts[1])
-      [Console]::Out.Write("OK\`n" + $r)
-    }
-    "write" {
-      $ok = [AgbCredMan]::WriteB64($parts[1], $parts[2], $parts[3])
-      [Console]::Out.Write($(if ($ok) { "OK" } else { "FAIL" }))
-    }
-    "delete" {
-      $ok = [AgbCredMan]::DeleteTarget($parts[1])
-      [Console]::Out.Write($(if ($ok) { "OK" } else { "FAIL" }))
-    }
-    default { [Console]::Out.Write("BAD_ACTION") }
+
+  public static string DeleteTargetB64(string targetB64) {
+    string target = DecodeB64(targetB64);
+    if (CredDelete(target, 1, 0)) return "OK";
+    int err = Marshal.GetLastWin32Error();
+    if (err == 1168) return "NOT_FOUND";
+    return "ERR:" + err;
   }
-} catch {
-  [Console]::Out.Write("ERR")
 }
-`.trimStart();
+`;
 
 export interface KeychainAdapter {
+  readonly payloadEncoding?: 'go-keyring-base64' | 'raw';
   readPassword(service: string, account: string): Promise<string | null>;
   writePassword(service: string, account: string, password: string): Promise<void>;
   deletePassword(service: string, account: string): Promise<void>;
@@ -97,20 +105,63 @@ function targetName(service: string, account: string): string {
   return `${service}:${account}`;
 }
 
-async function invoke(action: string[], timeoutMs = 8_000): Promise<string> {
-  const stdin = action.join('\n');
-  const result = await runPowerShell(PSCODE, { timeoutMs, stdin });
-  if (result.code !== 0) throw new Error(result.stderr.trim() || `credman exit ${result.code}`);
+function encodeB64(value: string): string {
+  return Buffer.from(value, 'utf8').toString('base64');
+}
+
+export type CredManInvokeFn = (
+  action: 'read' | 'write' | 'delete',
+  argsB64: string[],
+  timeoutMs?: number,
+) => Promise<string>;
+
+async function defaultInvokeCredMan(
+  action: 'read' | 'write' | 'delete',
+  argsB64: string[],
+  timeoutMs = 8_000,
+): Promise<string> {
+  const cachedAsm = await ensureCompiledCSharpAssembly('agb-credman', CSHARP_CREDMAN_SOURCE);
+  const loader = buildVerifiedAssemblyLoadSnippet(cachedAsm, CSHARP_CREDMAN_SOURCE);
+  let callExpr = '';
+  if (action === 'read') {
+    callExpr = `[Console]::Out.Write([AgbCredMan]::ReadB64('${argsB64[0] ?? ''}'))`;
+  } else if (action === 'write') {
+    callExpr = `[Console]::Out.Write([AgbCredMan]::WriteB64('${argsB64[0] ?? ''}', '${argsB64[1] ?? ''}', '${argsB64[2] ?? ''}'))`;
+  } else {
+    callExpr = `[Console]::Out.Write([AgbCredMan]::DeleteTargetB64('${argsB64[0] ?? ''}'))`;
+  }
+  const script = `
+$ErrorActionPreference='Stop'
+${loader}
+${callExpr}
+`.trim();
+  const result = await runPowerShellScriptViaStdin(script, { timeoutMs });
+  if (result.code !== 0) {
+    throw new Win32HelperError('HELPER_ERROR', result.stderr.trim() || `credman exit ${result.code}`);
+  }
   return result.stdout;
 }
 
 /** Windows Credential Manager backed adapter compatible with gravitybox's KeychainAdapter interface. */
 export class WindowsCredentialAdapter implements KeychainAdapter {
+  readonly payloadEncoding = 'raw' as const;
+  private readonly invokeFn: CredManInvokeFn;
+
+  constructor(options?: { invokeFn?: CredManInvokeFn }) {
+    this.invokeFn = options?.invokeFn ?? defaultInvokeCredMan;
+  }
+
   async readPassword(service: string, account: string): Promise<string | null> {
-    const out = await invoke(['read', targetName(service, account)]);
+    const out = await this.invokeFn('read', [encodeB64(targetName(service, account))]);
+    const trimmed = out.trim();
+    if (trimmed === 'NOT_FOUND') return null;
+    if (trimmed.startsWith('ERR:')) {
+      const code = trimmed.slice(4);
+      throw new Win32HelperError('CRED_READ_FAILED', `credman read failed (win32 ${code})`);
+    }
     const [status, payload] = out.split('\n');
-    if (status !== 'OK' || !payload) return null;
-    const [blobB64, userB64] = payload.split('|');
+    if (status?.trim() !== 'OK' || !payload) return null;
+    const [blobB64] = payload.split('|');
     if (!blobB64) return null;
     return Buffer.from(blobB64, 'base64').toString('utf8');
   }
@@ -118,23 +169,41 @@ export class WindowsCredentialAdapter implements KeychainAdapter {
   async writePassword(service: string, account: string, password: string): Promise<void> {
     const rawBytes = Buffer.byteLength(password, 'utf8');
     if (rawBytes > WIN32_CRED_MAX_BLOB_BYTES) {
-      throw new Error(`credman write failed: credential blob ${rawBytes} bytes exceeds ${WIN32_CRED_MAX_BLOB_BYTES}-byte limit`);
+      throw new Win32HelperError(
+        'PAYLOAD_TOO_LARGE',
+        `credman write failed: credential blob ${rawBytes} bytes exceeds ${WIN32_CRED_MAX_BLOB_BYTES}-byte limit`,
+      );
     }
-    const stdin = ['write', targetName(service, account),
-      Buffer.from(account, 'utf8').toString('base64'),
-      Buffer.from(password, 'utf8').toString('base64')].join('\n');
-    const result = await runPowerShell(PSCODE, { timeoutMs: 8_000, stdin });
-    if (result.stdout.trim() !== 'OK') throw new Error(result.stderr.trim() || 'credman write failed');
+    const out = (await this.invokeFn(
+      'write',
+      [encodeB64(targetName(service, account)), encodeB64(account), encodeB64(password)],
+      8_000,
+    )).trim();
+    if (out === 'OK') return;
+    if (out.startsWith('ERR:')) {
+      const win32Code = Number(out.slice(4));
+      if (win32Code === 87) {
+        throw new Win32HelperError('PAYLOAD_TOO_LARGE', `credman write rejected parameter/size (win32 ${win32Code})`);
+      }
+      throw new Win32HelperError('CRED_WRITE_FAILED', `credman write failed (win32 ${out.slice(4)})`);
+    }
+    throw new Win32HelperError('CRED_WRITE_FAILED', out || 'credman write failed');
   }
 
   async deletePasswordWithStatus(service: string, account: string): Promise<{ deleted: boolean }> {
-    const out = await invoke(['delete', targetName(service, account)]);
-    if (out.includes('OK')) return { deleted: true };
-    if (out.includes('FAIL')) return { deleted: false };
-    throw new Error('credman delete failed');
+    const out = (await this.invokeFn('delete', [encodeB64(targetName(service, account))])).trim();
+    if (out === 'OK') return { deleted: true };
+    if (out === 'NOT_FOUND') return { deleted: false };
+    if (out.startsWith('ERR:')) {
+      const win32Code = Number(out.slice(4));
+      if (win32Code === CRED_ERROR_NOT_FOUND) return { deleted: false };
+      throw new Win32HelperError('CRED_DELETE_FAILED', `credman delete failed (win32 ${out.slice(4)})`);
+    }
+    throw new Win32HelperError('CRED_DELETE_FAILED', out || 'credman delete failed');
   }
 
   async deletePassword(service: string, account: string): Promise<void> {
+    // Throws on real Win32 failures (e.g. ERROR_ACCESS_DENIED); treats ERROR_NOT_FOUND as idempotent success.
     await this.deletePasswordWithStatus(service, account);
   }
 }
@@ -143,15 +212,14 @@ export class WindowsCredentialAdapter implements KeychainAdapter {
 export async function credentialManagerAvailable(): Promise<boolean> {
   const probeTarget = `antigravitybox-probe-${randomUUID()}`;
   try {
-    await invoke(['write', probeTarget, Buffer.from('probe', 'utf8').toString('base64'),
-      Buffer.from('ok', 'utf8').toString('base64')], 10_000);
-    const out = await invoke(['read', probeTarget]);
-    return out.includes('OK');
+    await defaultInvokeCredMan('write', [encodeB64(probeTarget), encodeB64('probe'), encodeB64('ok')], 10_000);
+    const out = await defaultInvokeCredMan('read', [encodeB64(probeTarget)]);
+    return out.startsWith('OK');
   } catch {
     return false;
   } finally {
-    await invoke(['delete', probeTarget]).catch(() => undefined);
+    await defaultInvokeCredMan('delete', [encodeB64(probeTarget)]).catch(() => undefined);
   }
 }
 
-export { requirePowerShell };
+export { requirePowerShell, Win32HelperError };

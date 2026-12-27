@@ -11,9 +11,20 @@ import {
   queryPeVersion,
   type ProxyInspectResult,
 } from '../../windows/processes.js';
-import { checkWin32FileOwner, readWin32SafeFile } from '../../windows/peb-env.js';
+import {
+  checkWin32FileOwner,
+  queryWin32ProcessIdentity,
+  readWin32SafeFile,
+  verifyWin32Authenticode,
+  type AuthenticodeVerifyResult,
+  type Win32ProcessIdentity,
+} from '../../windows/peb-env.js';
+import { Win32HelperError } from '../../windows/errors.js';
 import { gracefulCloseApp } from '../../windows/lifecycle.js';
 import { moveBatchToRecycleBin } from '../../windows/trash.js';
+
+export type { AuthenticodeVerifyResult, Win32ProcessIdentity };
+export { Win32HelperError };
 
 export interface Win32HelperOptions {
   helperPath?: string;
@@ -23,10 +34,13 @@ export interface Win32HelperOptions {
 
 export interface Win32LsProcess {
   pid: number;
+  ppid?: number;
   exePath: string;
   cmdLine: string;
   ports: number[];
   csrfToken: string | null;
+  creationTime?: number | null;
+  attachedToUi?: boolean;
 }
 
 export interface Win32PortOwner {
@@ -130,16 +144,6 @@ export interface Win32PeVersion {
   productVersion: string;
   productName: string;
   companyName: string;
-}
-
-export class Win32HelperError extends Error {
-  readonly code: string;
-
-  constructor(code: string, message: string) {
-    super(message);
-    this.name = 'Win32HelperError';
-    this.code = code;
-  }
 }
 
 const WINDOWS_BUILTIN_BRIDGE_MARKER = 'powershell-win32-bridge';
@@ -447,4 +451,21 @@ export async function peVersion(
   _options?: Win32HelperOptions,
 ): Promise<Win32PeVersion> {
   return queryPeVersion(exePath);
+}
+
+export async function verifyAuthenticode(
+  filePath: string,
+  options?: Win32HelperOptions,
+): Promise<AuthenticodeVerifyResult> {
+  if (typeof filePath !== 'string' || !filePath.trim()) {
+    throw new Win32HelperError('INVALID_ARGS', 'filePath must be a non-empty string');
+  }
+  return verifyWin32Authenticode(filePath, options?.timeoutMs ?? 10_000);
+}
+
+export async function queryProcessIdentity(
+  pid: number,
+  options?: Win32HelperOptions,
+): Promise<Win32ProcessIdentity> {
+  return queryWin32ProcessIdentity(pid, options?.timeoutMs ?? 6_000);
 }

@@ -37,6 +37,11 @@ import {
   pathsEqual,
   unlinkWithRetry,
 } from './platform/index.js';
+import {
+  defaultWindowsCredentialProtector,
+  ensurePrivateDirAcl,
+  type CredentialProtector,
+} from '../windows/dpapi.js';
 
 const TOKEN = ANTIGRAVITY_VSCDB_KEYS.OAUTH_TOKEN;
 const USER = ANTIGRAVITY_VSCDB_KEYS.USER_STATUS;
@@ -568,9 +573,11 @@ export class AccountSwitchService {
   private keychain: KeychainAdapter;
   private journalPath: string;
   private target: ApplicationTarget;
+  private protector: CredentialProtector | null;
   constructor(private manager: AccountsManager, private options: {
     stateDir: string; profile: string; keychain?: KeychainAdapter; channel?: ApplicationChannel; target?: ApplicationTarget;
     homeDir?: string; geminiDir?: string;
+    credentialProtector?: CredentialProtector | null;
     isRunning?: () => Promise<boolean>; // Isolated tests only; never accepted over IPC.
     inspectProcesses?: () => Promise<AntigravityProcessClassification>; // Isolated tests only; never accepted over IPC.
     databaseFactory?: (path: string) => DatabaseTransaction; // Fault injection, never accepted over IPC.
@@ -578,6 +585,101 @@ export class AccountSwitchService {
     this.keychain = options.keychain ?? new SystemKeychainAdapter();
     this.target = options.target ?? applicationTarget(options.channel ?? 'stable', undefined, { profile: options.profile });
     this.journalPath = join(options.stateDir, 'account-switch-journal-stable.json');
+    this.protector = options.credentialProtector !== undefined
+      ? options.credentialProtector
+      : (isWindows() ? defaultWindowsCredentialProtector : null);
+  }
+
+  private async writeJournalFile(journal: Journal & { clearedAt?: string }): Promise<void> {
+    if (isWindows()) {
+      await ensurePrivateDirAcl(this.options.stateDir);
+    }
+    const isClearedOrRolledBack = journal.status === 'cleared' || journal.status === 'rolled-back';
+    if (this.protector && !isClearedOrRolledBack) {
+      const sensitivePayload = JSON.stringify({
+        before: journal.before,
+        after: journal.after,
+        files: journal.files,
+        ...(journal.cliSnapshots !== undefined ? { cliSnapshots: journal.cliSnapshots } : {}),
+        keychainBefore: journal.keychainBefore,
+        keychainAfter: journal.keychainAfter,
+      });
+      const protectedPayload = await this.protector.protect(sensitivePayload);
+      const hasCliCreds = Boolean(journal.cliSnapshots?.some(s => s.existedBefore && s.before !== null && s.before !== '[REDACTED_CLI]'));
+      const containsCredentials = !!Object.keys(journal.before ?? {}).length || !!journal.keychainBefore || hasCliCreds;
+      await atomicJson(this.journalPath, {
+        version: journal.version,
+        status: journal.status,
+        at: journal.at,
+        ...(journal.clearedAt ? { clearedAt: journal.clearedAt } : {}),
+        ...(journal.afterDigest !== undefined ? { afterDigest: journal.afterDigest } : {}),
+        ...(journal.keychainAfterDigest !== undefined ? { keychainAfterDigest: journal.keychainAfterDigest } : {}),
+        ...(journal.cliSyncedPaths ? { cliSyncedPaths: journal.cliSyncedPaths } : {}),
+        ...(journal.cliWarnings ? { cliWarnings: journal.cliWarnings } : {}),
+        containsCredentials,
+        protectedPayload,
+      });
+      await this.protector.hardenPath?.(this.journalPath).catch(() => {});
+      return;
+    }
+    await atomicJson(this.journalPath, journal);
+    await this.protector?.hardenPath?.(this.journalPath).catch(() => {});
+  }
+
+  private async readJournalWithRaw(): Promise<{ raw: string; journal: Journal }> {
+    const raw = await readFile(this.journalPath, 'utf8');
+    const parsed = JSON.parse(raw) as Record<string, any>;
+    if (typeof parsed?.protectedPayload === 'string') {
+      if (!this.protector) {
+        throw new Error(bt('switch.err.journal_unreadable'));
+      }
+      const decrypted = JSON.parse(await this.protector.unprotect(parsed.protectedPayload)) as Partial<Journal>;
+      const journal: Journal = {
+        version: 1,
+        status: String(parsed.status ?? ''),
+        before: (decrypted.before ?? {}) as Rows,
+        after: (decrypted.after ?? {}) as Rows,
+        ...(parsed.afterDigest !== undefined ? { afterDigest: parsed.afterDigest } : {}),
+        files: Array.isArray(decrypted.files) ? decrypted.files : [],
+        ...(decrypted.cliSnapshots !== undefined ? { cliSnapshots: decrypted.cliSnapshots } : {}),
+        ...(parsed.cliSyncedPaths !== undefined ? { cliSyncedPaths: parsed.cliSyncedPaths } : {}),
+        ...(parsed.cliWarnings !== undefined ? { cliWarnings: parsed.cliWarnings } : {}),
+        keychainBefore: decrypted.keychainBefore ?? null,
+        keychainAfter: decrypted.keychainAfter ?? '',
+        ...(parsed.keychainAfterDigest !== undefined ? { keychainAfterDigest: parsed.keychainAfterDigest } : {}),
+        at: String(parsed.at ?? ''),
+      };
+      return { raw, journal };
+    }
+    return { raw, journal: parsed as Journal };
+  }
+
+  private async writeRollbackFile(record: RollbackRecord): Promise<void> {
+    if (isWindows()) {
+      await ensurePrivateDirAcl(this.options.stateDir);
+    }
+    if (this.protector) {
+      const protectedPayload = await this.protector.protect(JSON.stringify(record));
+      await atomicJson(this.rollbackPath, {
+        version: 1,
+        protectedPayload,
+      });
+      await this.protector.hardenPath?.(this.rollbackPath).catch(() => {});
+      return;
+    }
+    await atomicJson(this.rollbackPath, record);
+  }
+
+  private async readRollbackFile(): Promise<RollbackRecord> {
+    const raw = await readFile(this.rollbackPath, 'utf8');
+    const parsed = JSON.parse(raw) as Record<string, any>;
+    if (typeof parsed?.protectedPayload === 'string') {
+      if (!this.protector) {
+        throw new Error(bt('switch.err.rollback_identity'));
+      }
+      return JSON.parse(await this.protector.unprotect(parsed.protectedPayload)) as RollbackRecord;
+    }
+    return parsed as RollbackRecord;
   }
 
   private getCliCredentialPaths(): string[] {
@@ -782,7 +884,7 @@ export class AccountSwitchService {
    */
   private async reconcileRollback(): Promise<'none' | 'restored' | 'rolled-back'> {
     let record: RollbackRecord;
-    try { await this.regular(this.rollbackPath); record = JSON.parse(await readFile(this.rollbackPath, 'utf8')); }
+    try { await this.regular(this.rollbackPath); record = await this.readRollbackFile(); }
     catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 'none'; throw error; }
     const dbPath = join(this.options.profile, 'User', 'globalStorage', 'state.vscdb');
     const accountsIndexPath = join(this.options.stateDir, 'accounts.json');
@@ -797,7 +899,7 @@ export class AccountSwitchService {
         !Array.isArray(record.files) || record.files.some(f => !isAllowedRollbackFile(f.path))) {
       throw new Error(bt('switch.err.rollback_identity'));
     }
-    const currentJournal = JSON.parse(await readFile(this.journalPath, 'utf8')) as Journal;
+    const { journal: currentJournal } = await this.readJournalWithRaw();
     const isOptionalStringArray = (value: unknown): boolean =>
       value === undefined || (Array.isArray(value) && value.every(item => typeof item === 'string'));
     if (!isOptionalStringArray(currentJournal.cliSyncedPaths) || !isOptionalStringArray(currentJournal.cliWarnings)) {
@@ -856,13 +958,13 @@ export class AccountSwitchService {
       if (committed) {
         const cliSnapshots = record.cliSnapshots ?? original.cliSnapshots;
         const cliSync = await this.restoreCliSnapshots(cliSnapshots, original);
-        await atomicJson(this.journalPath, {
+        await this.writeJournalFile({
           ...this.completedRollback(original),
           ...(cliSync.syncedPaths.length ? { cliSyncedPaths: cliSync.syncedPaths } : {}),
           ...(cliSync.warnings.length ? { cliWarnings: cliSync.warnings } : {}),
         });
       } else {
-        await atomicJson(this.journalPath, original);
+        await this.writeJournalFile(original);
       }
       await unlinkWithRetry(this.rollbackPath);
       this.manager.invalidateRuntimeCaches?.();
@@ -999,7 +1101,7 @@ export class AccountSwitchService {
       await this.guardStopped();
       await this.reconcileRollback();
       let previous: Journal | undefined;
-      try { previous = JSON.parse(await readFile(this.journalPath, 'utf8')); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error(bt('switch.err.journal_unreadable')); }
+      try { previous = (await this.readJournalWithRaw()).journal; } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error(bt('switch.err.journal_unreadable')); }
       if (previous && !['complete', 'rolled-back', 'cleared'].includes(previous.status)) throw new Error(bt('switch.err.previous_incomplete'));
       const acc = await this.manager.getAccount(id);
       if (!acc || acc.disabled || acc.validation_blocked) throw new Error(bt('switch.err.account_unavailable'));
@@ -1023,7 +1125,7 @@ export class AccountSwitchService {
         await this.manager.recordAutoSwitchChoice(acc.id).catch(() => {});
         // P1-03: 先执行同源 agy CLI 凭据同步，再将事务日志置为 complete，防止中途中断导致终态失真。
         const cliSync = await this.syncExistingCliCredentials(activeCliPayload);
-        await atomicJson(this.journalPath, {
+        await this.writeJournalFile({
           ...activeJournal,
           status: 'complete',
           after: sanitizeJournalRows(activeAfter),
@@ -1076,7 +1178,7 @@ export class AccountSwitchService {
         const cliSnapshots = await this.snapshotExistingCliCredentials(cliPayload, acc);
         const preparedJournal: Journal = { version: 1, status: 'pending', before, after, afterDigest, files: filesWithDigest, cliSnapshots, keychainBefore, keychainAfter, keychainAfterDigest, at: new Date().toISOString() };
         if (previous) await this.archivePreviousJournal(previous);
-        await atomicJson(this.journalPath, preparedJournal);
+        await this.writeJournalFile(preparedJournal);
         journal = preparedJournal;
         await this.guardStopped();
         if (transaction) await transaction.replace(after);
@@ -1136,7 +1238,7 @@ export class AccountSwitchService {
             await transaction?.finish(false).catch(() => {});
           }
           if (journal) {
-            try { await this.restoreFiles(journal.files, journal.keychainBefore, journal.keychainAfter, journal.keychainAfterDigest); await atomicJson(this.journalPath, this.completedRollback(journal)); }
+            try { await this.restoreFiles(journal.files, journal.keychainBefore, journal.keychainAfter, journal.keychainAfterDigest); await this.writeJournalFile(this.completedRollback(journal)); }
             catch { throw new Error(bt('switch.err.restore_blocked')); }
           }
           throw new Error(error instanceof Error ? error.message : bt('switch.err.switch_failed_restored'));
@@ -1147,7 +1249,7 @@ export class AccountSwitchService {
   }
   async recoveryInfo() {
     try {
-      const raw=await readFile(this.journalPath,'utf8'), journal=JSON.parse(raw) as Journal;
+      const { raw, journal } = await this.readJournalWithRaw();
       const at=Date.parse(journal.at), expiresAt=Number.isFinite(at)?new Date(at+7*86400000).toISOString():null;
       const interruptedUndo = await this.optionalRegular(this.rollbackPath);
       const pending=interruptedUndo||!['complete','rolled-back','cleared'].includes(journal.status);
@@ -1158,10 +1260,10 @@ export class AccountSwitchService {
   async clearRecovery(expectedDigest: string) {
     return this.locked(async()=>{
       if (await this.optionalRegular(this.rollbackPath)) throw new Error(bt('switch.err.rollback_unfinished_clear'));
-      const raw=await readFile(this.journalPath,'utf8'), journal=JSON.parse(raw) as Journal;
+      const { raw, journal } = await this.readJournalWithRaw();
       if(sha256(raw)!==expectedDigest)throw new Error(bt('switch.err.recovery_changed_repreview'));
       if(!['complete','rolled-back'].includes(journal.status))throw new Error(bt('switch.err.incomplete_clear_forbidden'));
-      await atomicJson(this.journalPath,{version:1,status:'cleared',at:journal.at,clearedAt:new Date().toISOString(),before:{},after:{},files:[],cliSnapshots:[],keychainBefore:null,keychainAfter:''});
+      await this.writeJournalFile({version:1,status:'cleared',at:journal.at,clearedAt:new Date().toISOString(),before:{},after:{},files:[],cliSnapshots:[],keychainBefore:null,keychainAfter:''});
       return {message:bt('switch.msg.recovery_cleared')};
     });
   }
@@ -1172,16 +1274,15 @@ export class AccountSwitchService {
       if (await this.optionalRegular(this.rollbackPath)) {
         return { cleared: false, reason: 'rollback_pending' };
       }
-      let raw: string;
+      let journal: Journal;
       try {
-        raw = await readFile(this.journalPath, 'utf8');
+        journal = (await this.readJournalWithRaw()).journal;
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
           return { cleared: false, reason: 'missing' };
         }
         return { cleared: false, reason: 'unreadable' };
       }
-      const journal = tryParseJsonRecord(raw) as Journal | null;
       if (!journal || typeof journal.status !== 'string') {
         return { cleared: false, reason: 'unreadable' };
       }
@@ -1194,7 +1295,7 @@ export class AccountSwitchService {
       if (!journalReferencesAccount(journal, target)) {
         return { cleared: false, reason: 'unmatched' };
       }
-      await atomicJson(this.journalPath, {
+      await this.writeJournalFile({
         version: 1,
         status: 'cleared',
         at: journal.at,
@@ -1213,10 +1314,25 @@ export class AccountSwitchService {
     return this.locked(async () => {
       await this.guardStopped();
       if (await this.reconcileRollback() === 'rolled-back') return { message: bt('switch.msg.interrupted_restored') };
-      const journal = JSON.parse(await readFile(this.journalPath, 'utf8')) as Journal;
+      const { journal } = await this.readJournalWithRaw();
       if (journal.status === 'rolled-back') throw new Error(bt('switch.err.already_rolled_back'));
       if (journal.status === 'cleared') throw new Error(bt('switch.err.already_cleared'));
-      if (journal.status === 'complete' && (!Number.isFinite(Date.parse(journal.at)) || Date.now()-Date.parse(journal.at)>7*86400000)) throw new Error(bt('switch.err.expired_7d'));
+      if (journal.status === 'complete' && (!Number.isFinite(Date.parse(journal.at)) || Date.now()-Date.parse(journal.at)>7*86400000)) {
+        // Scrub expired rollback credentials immediately so stale snapshots do not linger on disk.
+        await this.writeJournalFile({
+          version: 1,
+          status: 'cleared',
+          at: journal.at,
+          clearedAt: new Date().toISOString(),
+          before: {},
+          after: {},
+          files: [],
+          cliSnapshots: [],
+          keychainBefore: null,
+          keychainAfter: '',
+        }).catch(() => {});
+        throw new Error(bt('switch.err.expired_7d'));
+      }
       const db = join(this.options.profile, 'User', 'globalStorage', 'state.vscdb');
       const hasDb = await this.optionalRegular(db);
       const transaction = hasDb ? this.database(db) : undefined;
@@ -1246,17 +1362,17 @@ export class AccountSwitchService {
         }
         record = { version: 1, phase: 'prepared', databasePath: db, hadDatabase: hasDb, rowsBefore: rows, rowsAfter: journal.before,
           files: snapshots, ...(journal.cliSnapshots ? { cliSnapshots: journal.cliSnapshots } : {}), keychainBefore: await this.keychain.readPassword('gemini', 'antigravity'), keychainAfter: journal.keychainBefore, originalJournal: journal };
-        await atomicJson(this.rollbackPath, record);
-        await atomicJson(this.journalPath, { ...journal, status: 'rolling-back' });
+        await this.writeRollbackFile(record);
+        await this.writeJournalFile({ ...journal, status: 'rolling-back' });
         await this.restoreFiles(journal.files, journal.keychainBefore, journal.keychainAfter, journal.keychainAfterDigest);
         if (transaction) await transaction.replace(journal.before);
         await this.guardStopped();
         if (transaction) await transaction.finish(true);
         this.manager.invalidateRuntimeCaches?.();
-        record.phase = 'committed'; await atomicJson(this.rollbackPath, record);
+        record.phase = 'committed'; await this.writeRollbackFile(record);
         // P1-03: 先恢复同源 agy CLI 凭据快照，再落盘 rolled-back 并清理回滚日志。
         const cliSync = await this.restoreCliSnapshots(journal.cliSnapshots, journal);
-        await atomicJson(this.journalPath, {
+        await this.writeJournalFile({
           ...this.completedRollback(journal),
           ...(cliSync.syncedPaths.length ? { cliSyncedPaths: cliSync.syncedPaths } : {}),
           ...(cliSync.warnings.length ? { cliWarnings: cliSync.warnings } : {}),

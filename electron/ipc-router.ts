@@ -6,12 +6,28 @@ import { app, BrowserWindow, dialog } from 'electron';
 import { Backend } from './backend.js';
 import { HudService } from './hud.js';
 import { sanitizeError } from '../core/files.js';
+import {
+  getGoogleThemePluginStatus,
+  installGoogleThemePlugin,
+  uninstallGoogleThemePlugin,
+} from '../core/skin-plugin.js';
+import {
+  handleAccountExportBackup,
+  handleAccountImportJson,
+  handleAccountImportLocalScan,
+  handleAccountScanLocal,
+  type AccountTransferDialogHost,
+} from './ipc-account-guards.js';
 
 type Handler = (payload: any) => Promise<Record<string, unknown>>;
 
 export interface RouterHooks {
   getDialogTarget?: () => BrowserWindow | null;
   onPrivacyMaskChanged?: (enabled: boolean) => void;
+  onAntigravityLaunching?: () => Promise<number | undefined> | number | undefined;
+  onAntigravityLaunchFailed?: (token?: number) => void;
+  onPreviewBootSplash?: () => Promise<void> | void;
+  launchAntigravity?: () => Promise<{ launched: boolean; alreadyRunning: boolean }>;
 }
 
 function sanitize(error: unknown): string {
@@ -28,7 +44,7 @@ export function createRouter(backend: Backend, hud?: HudService, hooks: RouterHo
       const base = await backend.status();
       const hudStatus = hud ? await hud.status().catch(() => null) : null;
       if (!hudStatus) return base;
-      const merged = {
+      const merged: Record<string, unknown> = {
         ...(base.status as Record<string, unknown>),
         ...hudStatus,
         // appVersion / activeAccountEmail 若后台探测到更完整的本地数据则保留非空值
@@ -65,60 +81,22 @@ export function createRouter(backend: Backend, hud?: HudService, hooks: RouterHo
       return { order: index.accounts.map(a => a.id) };
     },
     account_import_json: async (p) => {
-      let paths = Array.isArray(p?.paths) ? p.paths.filter((x: unknown): x is string => typeof x === 'string' && x.trim().length > 0) : [];
-      if (paths.length === 0) {
-        const target = hooks.getDialogTarget?.() ?? BrowserWindow.getFocusedWindow() ?? undefined;
-        const pick = await (target
-          ? dialog.showOpenDialog(target, {
-              title: '导入账号备份 JSON',
-              properties: ['openFile', 'multiSelections'],
-              filters: [{ name: 'JSON 备份文件', extensions: ['json'] }],
-            })
-          : dialog.showOpenDialog({
-              title: '导入账号备份 JSON',
-              properties: ['openFile', 'multiSelections'],
-              filters: [{ name: 'JSON 备份文件', extensions: ['json'] }],
-            }));
-        if (pick.canceled || pick.filePaths.length === 0) return { canceled: true };
-        paths = pick.filePaths;
-      }
-      const res = await backend.importAccountsFromJson(paths);
-      return { canceled: false, ...res };
+      const target = hooks.getDialogTarget?.() ?? BrowserWindow.getFocusedWindow() ?? undefined;
+      const dialogs: AccountTransferDialogHost = {
+        showOpenDialog: (opts) => target ? dialog.showOpenDialog(target, opts) : dialog.showOpenDialog(opts),
+        showSaveDialog: (opts) => target ? dialog.showSaveDialog(target, opts) : dialog.showSaveDialog(opts),
+      };
+      return handleAccountImportJson(p, backend, dialogs);
     },
-    account_scan_local: async (p) => {
-      const customPaths = p?.paths !== undefined ? p.paths : p?.files;
-      return await backend.scanLocalAccounts(customPaths) as unknown as Record<string, unknown>;
-    },
-    account_import_local_scan: async (p) => {
-      const customPaths = p?.paths !== undefined ? p.paths : p?.files;
-      return await backend.importScannedAccounts(customPaths) as unknown as Record<string, unknown>;
-    },
+    account_scan_local: async (p) => handleAccountScanLocal(p, backend),
+    account_import_local_scan: async (p) => handleAccountImportLocalScan(p, backend),
     account_export_backup: async (p) => {
-      let targetPath = typeof p?.path === 'string' ? p.path.trim() : '';
-      let confirmed = p?.confirmed === true;
-      const accountIds = Array.isArray(p?.accountIds)
-        ? p.accountIds.filter((id: unknown): id is string => typeof id === 'string' && id.trim().length > 0)
-        : undefined;
-      if (!targetPath) {
-        const target = hooks.getDialogTarget?.() ?? BrowserWindow.getFocusedWindow() ?? undefined;
-        const stamp = new Date().toISOString().slice(0, 10);
-        const saveRes = await (target
-          ? dialog.showSaveDialog(target, {
-              title: '导出账号备份（含登录凭证，请妥善保管）',
-              defaultPath: `antigravity-accounts-${stamp}.json`,
-              filters: [{ name: 'JSON 文件', extensions: ['json'] }],
-            })
-          : dialog.showSaveDialog({
-              title: '导出账号备份（含登录凭证，请妥善保管）',
-              defaultPath: `antigravity-accounts-${stamp}.json`,
-              filters: [{ name: 'JSON 文件', extensions: ['json'] }],
-            }));
-        if (saveRes.canceled || !saveRes.filePath) return { canceled: true };
-        targetPath = saveRes.filePath;
-        confirmed = true;
-      }
-      const res = await backend.exportAccountsBackup(targetPath, confirmed, accountIds);
-      return { canceled: false, count: res.count };
+      const target = hooks.getDialogTarget?.() ?? BrowserWindow.getFocusedWindow() ?? undefined;
+      const dialogs: AccountTransferDialogHost = {
+        showOpenDialog: (opts) => target ? dialog.showOpenDialog(target, opts) : dialog.showOpenDialog(opts),
+        showSaveDialog: (opts) => target ? dialog.showSaveDialog(target, opts) : dialog.showSaveDialog(opts),
+      };
+      return handleAccountExportBackup(p, backend, dialogs);
     },
 
     quota_refresh: async (p) => {
@@ -214,25 +192,6 @@ export function createRouter(backend: Backend, hud?: HudService, hooks: RouterHo
     quota_history: async (p) => backend.quotaHistory(Number(p?.hours ?? 24)),
     quota_snapshot: async () => backend.recordQuotaSnapshot(),
 
-    // AntigravityBox 扩展 — 个人词典层（写入后 HUD 词典经 fs.watch 自动重载）。
-    dict_personal_get: async () => backend.personalDictionary(),
-    dict_personal_save: async (p) => backend.savePersonalDictionary((p?.entries ?? {}) as Record<string, string>),
-
-    // 远端纯数据词典订阅（默认关闭）。
-    dictionary_sync_status: async () => ({ status: hud ? await hud.getDictionarySyncStatus() : null }),
-    dictionary_sync_set: async (p) => {
-      if (!hud) throw new Error('HUD 服务尚未启动');
-      return { status: await hud.setDictionarySyncEnabled(p?.enabled === true) };
-    },
-    dictionary_sync_check: async () => {
-      if (!hud) throw new Error('HUD 服务尚未启动');
-      return (await hud.syncDictionaryNow()) as unknown as Record<string, unknown>;
-    },
-    dictionary_sync_clear: async () => {
-      if (!hud) throw new Error('HUD 服务尚未启动');
-      return { status: await hud.clearDictionaryCache() };
-    },
-
     // 网络代理管理。
     proxy_get: async (p) => ({ proxy: await backend.getProxy(p?.force === true) }),
     proxy_set: async (p) => {
@@ -293,6 +252,9 @@ export function createRouter(backend: Backend, hud?: HudService, hooks: RouterHo
     config_set: async (p) => {
       const patch = (p?.patch ?? {}) as Record<string, unknown>;
       const cfg = await backend.savePreferences(patch);
+      if (typeof patch.language === 'string' && hud) {
+        await hud.setLanguage(patch.language).catch(() => {});
+      }
       if (typeof patch.privacyMaskEnabled === 'boolean') {
         hooks.onPrivacyMaskChanged?.(patch.privacyMaskEnabled);
       }
@@ -315,15 +277,11 @@ export function createRouter(backend: Backend, hud?: HudService, hooks: RouterHo
       availableChannels: ['stable'],
     }),
 
-    // HUD / 汉化引擎（CDP Isolated World 注入，零修改 Antigravity）。
+    // HUD / L2 界面增强服务（CDP Isolated World 注入，零修改 Antigravity）。
     hud_status: async () => hud ? hud.status() : { mode: 'off', message: 'HUD 服务未启动', windows: 0 },
     reapply: async () => {
       if (!hud) throw new Error('HUD 服务尚未启动');
       return hud.reapply();
-    },
-    translation_set: async (p) => {
-      if (!hud) throw new Error('HUD 服务尚未启动');
-      return hud.setTranslationEnabled(p?.enabled !== false);
     },
     toggle: async () => {
       if (!hud) throw new Error('HUD 服务尚未启动');
@@ -334,18 +292,53 @@ export function createRouter(backend: Backend, hud?: HudService, hooks: RouterHo
       if (!hud) throw new Error('HUD 服务尚未启动');
       return hud.setHudEnabled(p?.enabled === true);
     },
+    skin_status: async () => {
+      const plugin = await getGoogleThemePluginStatus(backend.geminiDir);
+      const hudStat = hud ? await hud.status().catch(() => null) : null;
+      const cfg = await backend.config().catch(() => null);
+      return {
+        ...plugin,
+        skinEnhance: typeof hudStat?.skinEnabled === 'boolean' ? hudStat.skinEnabled : cfg?.skinEnhance === true,
+        bootSplash: cfg?.bootSplash !== false,
+      };
+    },
+    skin_plugin_install: async () => ({ ...(await installGoogleThemePlugin(backend.geminiDir)) }),
+    skin_plugin_uninstall: async () => ({ ...(await uninstallGoogleThemePlugin(backend.geminiDir)) }),
+    skin_enhance_set: async (p) => {
+      if (!hud) throw new Error('HUD 服务尚未启动');
+      return hud.setSkinEnabled(p?.enabled === true);
+    },
+    skin_splash_preview: async () => {
+      await hooks.onPreviewBootSplash?.();
+      return { shown: true };
+    },
+    antigravity_launch: async () => {
+      if (!hooks.launchAntigravity) throw new Error('启动服务尚未就绪');
+      return await hooks.launchAntigravity();
+    },
     language_set: async (p) => {
       if (!hud) throw new Error('HUD 服务尚未启动');
       return hud.setLanguage(String(p?.language ?? 'system'));
     },
     hud_safe_relaunch: async () => {
       const { safeRelaunchForDebug } = await import('../windows/lifecycle.js');
-      const proxyOpts = await backend.buildLaunchProxyOptions().catch(() => ({}));
+      const [proxyOpts, cfg] = await Promise.all([
+        backend.buildLaunchProxyOptions().catch(() => ({})),
+        backend.config().catch(() => null),
+      ]);
+      let splashToken: number | undefined;
       const result = await safeRelaunchForDebug(backend.target.appPath, {
         ...proxyOpts,
         profile: backend.target.profile,
+        onBeforeLaunch: async () => {
+          if (cfg?.bootSplash !== false) {
+            splashToken = await hooks.onAntigravityLaunching?.();
+          }
+        },
       });
-      if (result.ok && hud) {
+      if (!result.ok) {
+        hooks.onAntigravityLaunchFailed?.(splashToken);
+      } else if (hud) {
         await hud.reapply().catch(() => {});
       }
       return result;

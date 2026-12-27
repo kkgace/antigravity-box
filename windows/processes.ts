@@ -23,10 +23,13 @@ export interface PortOwnerResult {
 
 export interface LsInspectResult {
   pid: number;
+  ppid?: number;
   exePath: string;
   cmdLine: string;
   ports: number[];
   csrfToken: string | null;
+  creationTime?: number | null;
+  attachedToUi?: boolean;
 }
 
 export interface ProxyInspectResult {
@@ -274,6 +277,24 @@ export async function inspectLanguageServers(exeFilter?: string): Promise<LsInsp
     queryLoopbackPortsByPid(),
   ]);
   const filterNorm = exeFilter?.trim() ? normalizePathLower(exeFilter) : '';
+  const exeNameByPid = new Map<number, string>();
+  const parentByPid = new Map<number, number>();
+  for (const item of pebs) {
+    exeNameByPid.set(item.pid, item.exeName);
+    parentByPid.set(item.pid, item.ppid);
+  }
+  const hasUiAncestor = (pid: number, ppid: number): boolean => {
+    let cur = ppid;
+    const visited = new Set<number>([pid]);
+    for (let hop = 0; hop < 16 && cur > 0; hop++) {
+      if (visited.has(cur)) break;
+      visited.add(cur);
+      const pName = exeNameByPid.get(cur)?.toLowerCase() ?? '';
+      if (pName === 'antigravity.exe') return true;
+      cur = parentByPid.get(cur) ?? 0;
+    }
+    return false;
+  };
   const results: LsInspectResult[] = [];
   for (const item of pebs) {
     const baseNameLower = (item.exeName || item.exePath.split('\\').pop() || '').toLowerCase();
@@ -285,16 +306,28 @@ export async function inspectLanguageServers(exeFilter?: string): Promise<LsInsp
     if (!matched) continue;
     results.push({
       pid: item.pid,
+      ppid: item.ppid,
       exePath: item.exePath,
       cmdLine: item.cmdLine,
       ports: portsByPid.get(item.pid) ?? [],
       csrfToken: item.csrfToken,
+      creationTime: item.creationTime,
+      attachedToUi: hasUiAncestor(item.pid, item.ppid),
     });
   }
-  return results.sort((a, b) => a.pid - b.pid);
+  // H-11: Prefer UI-attached & most recently created language_server over stale residual processes.
+  return results.sort((a, b) => {
+    const aUi = a.attachedToUi ? 1 : 0;
+    const bUi = b.attachedToUi ? 1 : 0;
+    if (aUi !== bUi) return bUi - aUi;
+    const aCt = typeof a.creationTime === 'number' && Number.isFinite(a.creationTime) ? a.creationTime : -1;
+    const bCt = typeof b.creationTime === 'number' && Number.isFinite(b.creationTime) ? b.creationTime : -1;
+    if (aCt !== bCt) return bCt - aCt;
+    return b.pid - a.pid;
+  });
 }
 
-/** 按路径前缀枚举 Antigravity 相关进程及角色分类。 */
+/** 按路径前缀枚举 Antigravity 相关进程及角色分类（prefixes 为空时额外包含浏览器进程供存储维护占用检测）。 */
 export async function listAppProcesses(prefixes: string[] = []): Promise<Array<{
   pid: number;
   ppid: number;
@@ -302,7 +335,10 @@ export async function listAppProcesses(prefixes: string[] = []): Promise<Array<{
   cmdLine: string;
   role: 'ui' | 'detached_daemon' | 'crashpad' | 'other';
 }>> {
-  const pebs = await inspectAntigravityPebs({ includeEnv: false });
+  const pebs = await inspectAntigravityPebs({
+    includeEnv: false,
+    includeBrowsers: prefixes.length === 0,
+  });
   const exeNameByPid = new Map<number, string>();
   const parentByPid = new Map<number, number>();
   for (const item of pebs) {

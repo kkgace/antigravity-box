@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { bt } from './i18n.js';
 import { atomicRenameWithRetry, isOwnedByCurrentUser, isWindows, pathsEqual, unlinkWithRetry } from './platform/index.js';
+import { ensurePrivateDirAcl } from '../windows/dpapi.js';
 
 export interface AtomicWriteOptions {
   durability?: 'strict' | 'relaxed';
@@ -176,6 +177,10 @@ export async function recoverAccountCommit(indexPath:string):Promise<void> {
 export async function commitAccountAndIndex(accountPath:string,accountData:unknown,indexPath:string,indexData:unknown,signal?:AbortSignal):Promise<void> {
   await mkdir(dirname(accountPath),{recursive:true,mode:0o700});
   await mkdir(dirname(indexPath),{recursive:true,mode:0o700});
+  if (isWindows()) {
+    await ensurePrivateDirAcl(dirname(indexPath));
+    await ensurePrivateDirAcl(dirname(accountPath));
+  }
   for(const target of [accountPath,indexPath]) {
     try {const info=await lstat(target);if(!info.isFile()||info.isSymbolicLink()||!isOwnedByCurrentUser(info))throw Error(bt('files.refuse_non_user_file'));}
     catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}

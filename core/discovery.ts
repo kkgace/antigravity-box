@@ -17,6 +17,8 @@ import {
   pathsEqual,
   peVersion,
   portOwner,
+  verifyAuthenticode,
+  type AuthenticodeVerifyResult,
 } from './platform/index.js';
 const execFileRaw = promisify(execFile);
 const execute = (file: string, args: string[], timeout = 3000) => execFileRaw(file, args, { timeout });
@@ -59,23 +61,38 @@ type PersistedBundleEntry = {
   execSize: number;
   codeResMtimeMs: number;
   codeResSize: number;
+  lsMtimeMs?: number;
+  lsSize?: number;
+  signatureVerified?: boolean;
 };
 
 const bundleCache = new Map<string, PersistedBundleEntry & { expiresAt: number; hardExpiresAt: number }>();
 const inFlightBundleInspect = new Map<string, Promise<{ version: string; legacyPatch: boolean }>>();
-const BUNDLE_DISK_CACHE_PATH = join(defaultGravityBoxCacheDir(), 'bundle-verify-cache-v1.json');
+const BUNDLE_DISK_CACHE_PATH = join(defaultGravityBoxCacheDir(), 'bundle-verify-cache-v2.json');
 let diskBundleCacheLoaded = false;
+
+export function clearBundleCache(): void {
+  bundleCache.clear();
+  inFlightBundleInspect.clear();
+}
+
+/** Validate that a Windows Authenticode signer Subject belongs to Google LLC / Google Inc. */
+export function isTrustedGooglePublisher(subject: string): boolean {
+  if (typeof subject !== 'string' || !subject.trim()) return false;
+  return /(?:^|,\s*)(?:CN|O)\s*=\s*"?Google(?:\s+LLC|\s+Inc\.?)"?(?:\s*,|$)/i.test(subject);
+}
 
 async function ensureDiskBundleCacheLoaded(): Promise<void> {
   if (diskBundleCacheLoaded) return;
   diskBundleCacheLoaded = true;
   try {
     const parsed = JSON.parse(await readFile(BUNDLE_DISK_CACHE_PATH, 'utf8'));
-    if (!parsed || parsed.schema !== 1 || typeof parsed.entries !== 'object' || !parsed.entries) return;
+    if (!parsed || parsed.schema !== 2 || typeof parsed.entries !== 'object' || !parsed.entries) return;
     const now = Date.now();
     for (const [k, raw] of Object.entries<any>(parsed.entries)) {
       if (
         raw?.value &&
+        raw.signatureVerified === true &&
         typeof raw.value.version === 'string' &&
         typeof raw.value.legacyPatch === 'boolean' &&
         typeof raw.verifiedAt === 'number' &&
@@ -98,7 +115,7 @@ async function saveDiskBundleCache(): Promise<void> {
       const { expiresAt: _e, hardExpiresAt: _h, ...persisted } = entry;
       entries[k] = persisted;
     }
-    await atomicJson(BUNDLE_DISK_CACHE_PATH, { schema: 1, entries }, undefined, { durability: 'relaxed' });
+    await atomicJson(BUNDLE_DISK_CACHE_PATH, { schema: 2, entries }, undefined, { durability: 'relaxed' });
   } catch {}
 }
 
@@ -115,38 +132,70 @@ async function readVersionFromAsarArchive(archive: Awaited<ReturnType<typeof ope
   }
 }
 
-export async function inspectBundle(appPath: string): Promise<{ version: string; legacyPatch: boolean }> {
-  const now = Date.now();
-  const memCached = bundleCache.get(appPath);
-  if (memCached && memCached.expiresAt > now) return memCached.value;
+export interface InspectBundleOptions {
+  /** Test-only Authenticode verifier injection; production always uses Win32 WinVerifyTrust. */
+  verifySignature?: (filePath: string) => Promise<AuthenticodeVerifyResult>;
+}
 
-  const inflight = inFlightBundleInspect.get(appPath);
-  if (inflight) return inflight;
+export async function inspectBundle(
+  appPath: string,
+  options?: InspectBundleOptions,
+): Promise<{ version: string; legacyPatch: boolean }> {
+  const customVerifier = options?.verifySignature;
+  const now = Date.now();
+  if (!customVerifier) {
+    const memCached = bundleCache.get(appPath);
+    if (memCached && memCached.signatureVerified === true && memCached.expiresAt > now) return memCached.value;
+
+    const inflight = inFlightBundleInspect.get(appPath);
+    if (inflight) return inflight;
+  }
 
   const work = (async () => {
-    await ensureDiskBundleCacheLoaded();
+    if (!customVerifier) {
+      await ensureDiskBundleCacheLoaded();
+    }
     const target = targetForApp(appPath);
     const layout = resolveBundleLayout(appPath);
-    const cached = bundleCache.get(appPath);
+    const cached = !customVerifier ? bundleCache.get(appPath) : undefined;
 
     if (isWindows() && !appPath.toLowerCase().endsWith('.app')) {
-      const [execStat, asarStat] = await Promise.all([
+      const [execStat, asarStat, lsStat] = await Promise.all([
         fsStat(layout.executablePath),
         statAsarFile(layout.asarPath),
+        fsStat(layout.languageServerPath).catch(() => null),
       ]);
       if (!execStat.isFile() || !asarStat.isFile()) {
         throw new Error(bt('discovery.app_mismatch'));
       }
+      const lsMtimeMs = lsStat?.isFile() ? lsStat.mtimeMs : 0;
+      const lsSize = lsStat?.isFile() ? lsStat.size : 0;
       if (
         cached &&
+        cached.signatureVerified === true &&
         cached.hardExpiresAt > Date.now() &&
         asarStat.mtimeMs === cached.asarMtimeMs &&
         asarStat.size === cached.asarSize &&
         execStat.mtimeMs === cached.execMtimeMs &&
-        execStat.size === cached.execSize
+        execStat.size === cached.execSize &&
+        lsMtimeMs === (cached.lsMtimeMs ?? 0) &&
+        lsSize === (cached.lsSize ?? 0)
       ) {
         cached.expiresAt = Date.now() + 120_000;
         return cached.value;
+      }
+
+      // H-09: Verify Windows Authenticode signatures and Google publisher identity on Antigravity binaries.
+      const verifyFn = customVerifier ?? ((p: string) => verifyAuthenticode(p));
+      const execSig = await verifyFn(layout.executablePath);
+      if (!execSig.valid || !isTrustedGooglePublisher(execSig.subject)) {
+        throw new Error(bt('discovery.signature_failed'));
+      }
+      if (lsStat?.isFile()) {
+        const lsSig = await verifyFn(layout.languageServerPath);
+        if (!lsSig.valid || !isTrustedGooglePublisher(lsSig.subject)) {
+          throw new Error(bt('discovery.signature_failed'));
+        }
       }
 
       let version = '';
@@ -172,22 +221,27 @@ export async function inspectBundle(appPath: string): Promise<{ version: string;
           legacyPatch ||= /ANTIGRAVITY CHINESE LOCALIZATION START|injectAntigravityI18n|__ANTIGRAVITY_I18N_DATA__|createI18nEngine|__ag_hanhua_engine__/.test(text);
         }
         const val = { version, legacyPatch };
-        const completedAt = Date.now();
-        bundleCache.set(appPath, {
-          value: val,
-          verifiedAt: completedAt,
-          expiresAt: completedAt + 120_000,
-          hardExpiresAt: completedAt + 24 * 3600_000,
-          plistMtimeMs: 0,
-          plistSize: 0,
-          asarMtimeMs: asarStat.mtimeMs,
-          asarSize: archive.fileSize,
-          execMtimeMs: execStat.mtimeMs,
-          execSize: execStat.size,
-          codeResMtimeMs: 0,
-          codeResSize: 0,
-        });
-        void saveDiskBundleCache();
+        if (!customVerifier) {
+          const completedAt = Date.now();
+          bundleCache.set(appPath, {
+            value: val,
+            verifiedAt: completedAt,
+            expiresAt: completedAt + 120_000,
+            hardExpiresAt: completedAt + 24 * 3600_000,
+            plistMtimeMs: 0,
+            plistSize: 0,
+            asarMtimeMs: asarStat.mtimeMs,
+            asarSize: archive.fileSize,
+            execMtimeMs: execStat.mtimeMs,
+            execSize: execStat.size,
+            codeResMtimeMs: 0,
+            codeResSize: 0,
+            lsMtimeMs,
+            lsSize,
+            signatureVerified: true,
+          });
+          void saveDiskBundleCache();
+        }
         return val;
       } finally {
         await archive.close();
@@ -263,6 +317,7 @@ export async function inspectBundle(appPath: string): Promise<{ version: string;
         execSize: execStat.size,
         codeResMtimeMs: codeResStat.mtimeMs,
         codeResSize: codeResStat.size,
+        signatureVerified: true,
       });
       void saveDiskBundleCache();
       return val;
@@ -270,10 +325,14 @@ export async function inspectBundle(appPath: string): Promise<{ version: string;
       await archive.close();
     }
   })().finally(() => {
-    inFlightBundleInspect.delete(appPath);
+    if (!customVerifier) {
+      inFlightBundleInspect.delete(appPath);
+    }
   });
 
-  inFlightBundleInspect.set(appPath, work);
+  if (!customVerifier) {
+    inFlightBundleInspect.set(appPath, work);
+  }
   return work;
 }
 

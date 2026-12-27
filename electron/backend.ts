@@ -1,14 +1,13 @@
 /**
  * AntigravityBox — 后台编排服务（Electron 主进程）。
  * 对应上游 src/main.ts 中的服务端协调逻辑：接入 core 核心管理器，
- * 向 IPC 路由暴露账号、配额、用量、配额等效估算、代理、词典与维护能力。
+ * 向 IPC 路由暴露账号、配额、用量、配额等效估算、代理与维护能力。
  * 凭证绝不跨 IPC 边界传向渲染进程。
  */
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { readOptionalJson, atomicJson, sanitizeError } from '../core/files.js';
 import { appendQuotaSnapshot, readQuotaHistory } from '../core/quota-history.js';
-import { readPersonalDictionary, writePersonalDictionary, personalDictionaryPath } from '../core/dictionary.js';
 import {
   applicationTarget,
   detectInstalledChannels,
@@ -45,6 +44,8 @@ import {
   setRuntimeProxyConfig,
 } from '../core/proxy.js';
 import { bt } from '../core/i18n.js';
+import { OWN_REPO_SLUG } from '../core/repo-config.js';
+import { resolveAllowedUpdateRepo } from './update-core.js';
 import { cacheDir, defaultGeminiDir, stateDir as platformStateDir } from '../windows/paths.js';
 import { inspectProcessProxies } from '../windows/processes.js';
 import type { LaunchOptions } from '../windows/lifecycle.js';
@@ -155,9 +156,16 @@ export class Backend {
     });
     this.maintenance = new CacheMaintenance(
       this.target.profile,
-      join(cacheDir(), 'maintenance-trash'),
       undefined,
-      { stateDir: this.stateDir, geminiDir: this.geminiDir, appPath: this.target.appPath },
+      undefined,
+      {
+        stateDir: this.stateDir,
+        geminiDir: this.geminiDir,
+        appPath: this.target.appPath,
+        fallbackTrashDir: join(cacheDir(), 'maintenance-trash'),
+        archiveDatabases: (dbPaths) => this.usageManager.archiveDatabasesBeforeClear(dbPaths),
+        onMutated: () => { this.usageManager.invalidateCache(); },
+      },
     );
     this.oauthLogin = new GoogleAccountLogin((token, signal) => this.accountsManager.addAccountFromOAuth(token, signal));
 
@@ -206,6 +214,7 @@ export class Backend {
   invalidateProbeCache(): void {
     this.probeCache = null;
     this.identityProbeCache = null;
+    this.accountsManager.invalidateRuntimeCaches();
   }
 
   /**
@@ -422,7 +431,6 @@ export class Backend {
         accountsRevision,
         remoteSessions,
         hudEnabled: false,
-        translationEnabled: false,
         hudSupported: true,
       },
     };
@@ -739,8 +747,8 @@ export class Backend {
     const configured = await readOptionalJson<{
       language?: string;
       hudEnabled?: boolean;
-      translationEnabled?: boolean;
-      autoDictionarySync?: boolean;
+      skinEnhance?: boolean;
+      bootSplash?: boolean;
       quotaRefreshIntervalMinutes?: number;
       followAntigravity?: boolean;
       autoLaunchAntigravity?: boolean;
@@ -749,6 +757,7 @@ export class Backend {
       updateRepo?: string;
       themeMode?: string;
       notificationsEnabled?: boolean;
+      quotaResetNotifyEnabled?: boolean;
       dailyBudgetUsd?: number;
       hotkeyEnabled?: boolean;
     }>(join(this.stateDir, 'runtime-preferences.json'), 'runtime-preferences.json');
@@ -765,16 +774,18 @@ export class Backend {
     return {
       language: configured?.language ?? 'system',
       hudEnabled: configured?.hudEnabled ?? true,
-      translationEnabled: configured?.translationEnabled ?? true,
-      autoDictionarySync: configured?.autoDictionarySync === true,
+      skinEnhance: configured?.skinEnhance === true,
+      bootSplash: configured?.bootSplash !== false,
       quotaRefreshIntervalMinutes: refreshMins,
       autoLaunchAntigravity: autoLaunch,
       followAntigravity: configured?.followAntigravity === true,
       privacyMaskEnabled: configured?.privacyMaskEnabled === true,
       updateAutoCheck: configured?.updateAutoCheck === true,
-      updateRepo: typeof configured?.updateRepo === 'string' && configured.updateRepo.trim() ? configured.updateRepo : 'kkgace/antigravity-box',
+      // C-02: 更新源锁定为官方白名单仓库，忽略本地配置文件中任何篡改的第三方仓库。
+      updateRepo: OWN_REPO_SLUG,
       themeMode: configured?.themeMode === 'light' || configured?.themeMode === 'dark' ? configured.themeMode : 'system',
       notificationsEnabled: configured?.notificationsEnabled !== false,
+      quotaResetNotifyEnabled: configured?.quotaResetNotifyEnabled !== false,
       dailyBudgetUsd: Number.isFinite(configured?.dailyBudgetUsd) && Number(configured?.dailyBudgetUsd) > 0
         ? Math.round(Number(configured?.dailyBudgetUsd) * 100) / 100
         : 0,
@@ -796,6 +807,7 @@ export class Backend {
     'updateRepo',
     'themeMode',
     'notificationsEnabled',
+    'quotaResetNotifyEnabled',
     'dailyBudgetUsd',
     'hotkeyEnabled',
   ] as const;
@@ -805,7 +817,16 @@ export class Backend {
       join(this.stateDir, 'runtime-preferences.json'),
       'runtime-preferences.json',
     ) ?? {};
-    const next = { ...current, ...patch };
+    const {
+      translationEnabled: _legacyTranslation,
+      autoDictionarySync: _legacyAutoDict,
+      updateRepo: requestedUpdateRepo,
+      ...cleanPatch
+    } = patch;
+    if (requestedUpdateRepo !== undefined && !resolveAllowedUpdateRepo(requestedUpdateRepo)) {
+      throw new Error(`仅允许使用官方更新仓库 ${OWN_REPO_SLUG}`);
+    }
+    const next = { ...current, ...cleanPatch, updateRepo: OWN_REPO_SLUG };
     await atomicJson(join(this.stateDir, 'runtime-preferences.json'), next);
     if (typeof patch.quotaRefreshIntervalMinutes === 'number' && Number.isFinite(patch.quotaRefreshIntervalMinutes)) {
       this.cachedRefreshIntervalMinutes = Math.max(0, patch.quotaRefreshIntervalMinutes);
@@ -889,20 +910,6 @@ export class Backend {
   /** AntigravityBox 扩展 — 单会话库逐请求明细（指标脱敏）。 */
   async conversationEvents(file: string) {
     return this.usageManager.conversationEvents(file);
-  }
-
-  /** AntigravityBox 扩展 — 个人词典层读写（DictionaryStore 的 fs.watch 会在写入后自动重载）。 */
-  async personalDictionary() {
-    const userDir = join(this.stateDir, 'dictionary');
-    const entries = await readPersonalDictionary(userDir).catch((error: unknown) => {
-      throw new Error(`个人词典读取失败：${error instanceof Error ? error.message : String(error)}`);
-    });
-    return { entries, path: personalDictionaryPath(userDir), count: Object.keys(entries).length };
-  }
-
-  async savePersonalDictionary(entries: Record<string, string>) {
-    const userDir = join(this.stateDir, 'dictionary');
-    return writePersonalDictionary(userDir, entries);
   }
 
   async maintenanceScan(options?: { retentionDays?: number }) {
