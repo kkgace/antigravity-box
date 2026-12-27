@@ -376,9 +376,10 @@ describe('P2-1: core/doctor.ts 6-check orchestrator & Zero-PII report', () => {
         },
       });
 
-      assert.equal(okReport.checks.length, 6);
+      assert.equal(okReport.checks.length, 7);
       assert.equal(okReport.overallStatus, 'ok');
-      assert.deepEqual(okReport.counts, { ok: 6, warn: 0, error: 0 });
+      assert.deepEqual(okReport.counts, { ok: 7, warn: 0, error: 0 });
+      assert.equal(okReport.hudDomProbe?.skipped, true);
 
       // Scenario B: Error & warn across checks (missing install, orphan sidecar, high memory, missing tools)
       const badReport = await runEnvironmentDoctor({

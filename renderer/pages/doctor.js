@@ -43,6 +43,7 @@ function checkTitleLocalized(check) {
     process_port_health: '进程与端口健康度',
     toolchain_path: '开发工具链 PATH 可见性',
     ps_worker: '常驻 PowerShell Worker 状态',
+    hud_dom_probe: 'HUD DOM 选择器自检',
   };
   return t(map[check.id] ?? check.title ?? check.id);
 }

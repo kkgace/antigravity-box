@@ -6,6 +6,7 @@ import type {
   HudActivityPhase,
   HudAgentActivitySignal,
   HudClientEvent,
+  HudDomProbeHealthReport,
   HudExportRequest,
   HudExportResult,
   HudInsertPromptResult,
@@ -1844,6 +1845,58 @@ export class CdpHudBridge implements ICdpHudBridge {
     }
 
     return { ok: false, inserted: false, reason: lastReason };
+  }
+
+  /**
+   * 静默查询已连接 Antigravity 页面内的 HUD DOM 选择器自检报告（供 Doctor 体检维度使用，绝不抛错）。
+   */
+  public async queryDomProbeHealth(): Promise<HudDomProbeHealthReport | null> {
+    if (this.disposed || this.targets.size === 0) {
+      return null;
+    }
+    const orderedTargetIds: string[] = [];
+    const pushTarget = (id?: string | null) => {
+      if (!id || !this.targets.has(id) || orderedTargetIds.includes(id)) return;
+      orderedTargetIds.push(id);
+    };
+    const sortedPanes = [...this.activePanes.values()].sort((a, b) => b.lastActivityAt - a.lastActivityAt);
+    for (const pane of sortedPanes) pushTarget(pane.targetId);
+    for (const [id, entry] of this.targets.entries()) {
+      if (entry.sourceKind === 'local') pushTarget(id);
+    }
+    for (const id of this.targets.keys()) pushTarget(id);
+
+    const expr = `(() => {
+      const api = globalThis.__GRAVITYBOX_HUD_V1__;
+      if (!api) return null;
+      if (typeof api.runDomProbeSelfCheck === 'function') return api.runDomProbeSelfCheck();
+      if (typeof api.getDomProbeHealth === 'function') return api.getDomProbeHealth();
+      return null;
+    })()`;
+
+    for (const targetId of orderedTargetIds) {
+      const target = this.targets.get(targetId);
+      if (!target) continue;
+      const contextId = target.getContextId();
+      if (typeof contextId !== 'number' || !Number.isSafeInteger(contextId) || contextId <= 0) {
+        continue;
+      }
+      try {
+        const res = await target.cdp.evaluate(expr, contextId);
+        if (
+          res &&
+          typeof res === 'object' &&
+          (res as any).schema === 1 &&
+          typeof (res as any).hitRate === 'number' &&
+          Array.isArray((res as any).checks)
+        ) {
+          return res as HudDomProbeHealthReport;
+        }
+      } catch {
+        // 探针不可用或上下文切换时静默跳过，绝不阻塞 Doctor 体检
+      }
+    }
+    return null;
   }
 
   public onClientEvent(handler: (event: HudClientEvent) => void): void {

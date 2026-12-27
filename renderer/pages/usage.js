@@ -11,6 +11,7 @@ import {
   maskEmail,
 } from '../common.js';
 import { t } from '../i18n.js';
+import { openHandoffDrawer } from './handoff-drawer.js';
 
 const diagView = {
   mode: 'sessions',       // 'sessions' | 'requests' | 'projects'
@@ -314,11 +315,13 @@ export async function renderUsagePage({
     const anomalies = Array.isArray(session.anomaly_turns) ? session.anomaly_turns : [];
     const compLastText = session.last_compaction_at ? fmtTime(session.last_compaction_at) : '—';
     const acctText = session.account_email ? maskEmail(session.account_email) : '—';
+    const canOpenXRay = Boolean(session?.session_id && /^[a-zA-Z0-9._-]{4,128}$/.test(String(session.session_id)));
     mask.innerHTML = `
       <div class="modal" role="dialog" aria-modal="true">
         <div class="modal-head">
           <h2>${t('会话高耗诊断下钻')} · <span class="mono">${escapeHtml(titleName)}</span></h2>
           <div class="modal-tools">
+            ${canOpenXRay ? `<button class="btn small" id="diag-drill-xray">${t('上下文透视')}</button><button class="btn small" id="diag-drill-handoff">${t('智能交接')}</button>` : ''}
             <button class="btn small" id="diag-drill-close">${t('关闭')}</button>
           </div>
         </div>
@@ -366,6 +369,18 @@ export async function renderUsagePage({
     document.body.appendChild(mask);
     mask.addEventListener('click', (e) => { if (e.target === mask) closeDrillModal(); });
     el('diag-drill-close').onclick = () => closeDrillModal();
+    if (canOpenXRay) {
+      el('diag-drill-xray').onclick = () => openHandoffDrawer({
+        convId: String(session.session_id),
+        title: titleName,
+        tab: 'xray',
+      });
+      el('diag-drill-handoff').onclick = () => openHandoffDrawer({
+        convId: String(session.session_id),
+        title: titleName,
+        tab: 'handoff',
+      });
+    }
   }
 
   function runwayStatusLabel(status) {
@@ -749,11 +764,30 @@ export async function renderUsagePage({
               <div>${fmtUsd(s.estimated_usd)}</div>
               <div class="share-cell"><div class="bar tiny"><div style="width:${Math.max(2, Math.round(sharePct))}%"></div></div><span>${escapeHtml(String(s.cost_share_pct ?? 0))}%</span></div>
             </td>
-            <td><button class="btn small" data-drill-idx="${idx}">${t('下钻明细')}</button></td>
+            <td>
+              <div class="conv-actions">
+                ${s.session_id && /^[a-zA-Z0-9._-]{4,128}$/.test(String(s.session_id)) ? `<button class="btn small" data-xray-idx="${idx}">${t('上下文透视')}</button>` : ''}
+                <button class="btn small" data-drill-idx="${idx}">${t('下钻明细')}</button>
+              </div>
+            </td>
           </tr>`;
         }).join('')}
       </tbody></table>`;
 
+    for (const btn of body.querySelectorAll('[data-xray-idx]')) {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        const idx = Number(btn.dataset.xrayIdx);
+        const target = sessions[idx];
+        if (target?.session_id) {
+          openHandoffDrawer({
+            convId: String(target.session_id),
+            title: formatSessionDisplayName(target, idx),
+            tab: 'xray',
+          });
+        }
+      };
+    }
     for (const btn of body.querySelectorAll('[data-drill-idx]')) {
       btn.onclick = (e) => {
         e.stopPropagation();

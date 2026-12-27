@@ -1354,12 +1354,37 @@ async function renderSettings() {
     tools: ['search_conversations', 'get_conversation_excerpt', 'get_quota_and_usage_summary'],
     lastError: null,
   };
+  let statuslineInfo = {
+    installed: false,
+    managedByAntigravityBox: false,
+    hasCustomStatusline: false,
+    theme: 'minimal',
+    displayPath: '~/.gemini/antigravity-cli/settings.json',
+    settingsExists: false,
+    snapshotStatus: 'missing',
+    snapshotUpdatedAtMs: null,
+    snapshotAgeMs: null,
+    cliScriptExists: true,
+    backupCount: 0,
+    latestBackupId: null,
+    warnings: [],
+  };
+  let statuslinePreview = null;
   try { hud = await invoke('hud_status'); } catch {}
   try { proxyInfo = (await invoke('proxy_get')).proxy; } catch {}
   try { skinInfo = await invoke('skin_status'); } catch {}
   try {
     const mcpRes = await invoke('local_mcp_status');
     if (mcpRes?.mcp) mcpInfo = mcpRes.mcp;
+  } catch {}
+  try {
+    const slRes = await invoke('agy_statusline_status');
+    if (slRes?.status) statuslineInfo = slRes.status;
+  } catch {}
+  const activeStatuslineTheme = statuslineInfo.theme || 'minimal';
+  try {
+    const prevRes = await invoke('agy_statusline_preview', { theme: activeStatuslineTheme });
+    if (prevRes?.preview) statuslinePreview = prevRes.preview;
   } catch {}
 
   const quotaInterval = Number(cfg.quotaRefreshIntervalMinutes ?? 0);
@@ -1648,6 +1673,38 @@ async function renderSettings() {
           <button class="btn small" id="cfg-local-mcp-install">${t('一键写入全局 mcp_config.json')}</button>
           <button class="btn small" id="cfg-local-mcp-remove" ${mcpInfo.globalInstalled ? '' : 'disabled'}>${t('一键移除')}</button>
           <span class="muted webhook-status-msg" id="cfg-local-mcp-status">${mcpInfo.lastError ? `<span style="color:var(--bad)">${escapeHtml(mcpInfo.lastError)}</span>` : ''}</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="local-mcp-card-head">
+        <h2>${t('agy CLI 零依赖状态栏')}</h2>
+        <span class="local-mcp-pill ${statuslineInfo.installed ? 'is-running' : 'is-stopped'}" id="cfg-statusline-badge">${statuslineInfo.installed ? t('已安装') : (statuslineInfo.hasCustomStatusline ? t('自定义配置') : t('未安装'))}</span>
+      </div>
+      <div class="setting-row">
+        <div class="info">
+          <div class="title">${t('终端实时状态栏主题')}</div>
+          <div class="desc">${t('在 agy CLI 底部零依赖展示 5h/7d 配额、上下文水位、缓存 TTL 与今日费用，仅读取本机脱敏快照（零邮箱/零凭据）')}</div>
+        </div>
+        <select id="cfg-statusline-theme">
+          <option value="minimal" ${activeStatuslineTheme === 'minimal' ? 'selected' : ''}>${t('极简 (Minimal)')}</option>
+          <option value="compact" ${activeStatuslineTheme === 'compact' ? 'selected' : ''}>${t('紧凑 (Compact)')}</option>
+          <option value="powerline" ${activeStatuslineTheme === 'powerline' ? 'selected' : ''}>Powerline</option>
+          <option value="plain" ${activeStatuslineTheme === 'plain' ? 'selected' : ''}>${t('纯文本 (Plain / NO_COLOR)')}</option>
+        </select>
+      </div>
+      <div class="setting-row setting-row-stack">
+        <div class="info">
+          <div class="title">${t('状态栏实时预览')} · <span class="muted" id="cfg-statusline-snap-hint">${statuslinePreview?.usingSampleData ? t('示例预览（尚无本机快照）') : (statuslineInfo.snapshotStatus === 'fresh' ? t('实时快照') : (statuslineInfo.snapshotStatus === 'stale' ? t('快照待刷新') : t('尚无快照')))}</span></div>
+          <div class="desc">${t('目标配置：')}<code class="local-mcp-code" id="cfg-statusline-path">${escapeHtml(statuslineInfo.displayPath || '~/.gemini/antigravity-cli/settings.json')}</code> · <span id="cfg-statusline-backup-hint">${t('可撤回备份：')}${escapeHtml(String(statuslineInfo.backupCount ?? 0))}</span></div>
+        </div>
+        <pre class="statusline-preview-box" id="cfg-statusline-preview">${escapeHtml(statuslinePreview?.plain || '—')}</pre>
+        <div class="webhook-actions-row">
+          <button class="btn small primary" id="cfg-statusline-install">${statuslineInfo.installed ? t('更新状态栏主题') : t('一键安装状态栏')}</button>
+          <button class="btn small" id="cfg-statusline-uninstall" ${statuslineInfo.installed ? '' : 'disabled'}>${t('一键卸载')}</button>
+          <button class="btn small" id="cfg-statusline-rollback" ${(statuslineInfo.backupCount ?? 0) > 0 ? '' : 'disabled'}>${t('撤回备份')}</button>
+          <span class="muted webhook-status-msg" id="cfg-statusline-msg"></span>
         </div>
       </div>
     </div>`;
@@ -2024,6 +2081,94 @@ async function renderSettings() {
       );
     } catch (e) {
       setLocalMcpStatusMsg(e.message || t('操作失败:'), 'bad');
+    }
+  });
+
+  const applyStatuslineView = (nextStatus, nextPreview) => {
+    if (nextStatus) {
+      statuslineInfo = nextStatus;
+      const badge = el('cfg-statusline-badge');
+      badge.textContent = nextStatus.installed
+        ? t('已安装')
+        : (nextStatus.hasCustomStatusline ? t('自定义配置') : t('未安装'));
+      badge.className = `local-mcp-pill ${nextStatus.installed ? 'is-running' : 'is-stopped'}`;
+      el('cfg-statusline-path').textContent = nextStatus.displayPath || '~/.gemini/antigravity-cli/settings.json';
+      el('cfg-statusline-backup-hint').textContent = `${t('可撤回备份：')}${String(nextStatus.backupCount ?? 0)}`;
+      el('cfg-statusline-install').textContent = nextStatus.installed ? t('更新状态栏主题') : t('一键安装状态栏');
+      el('cfg-statusline-uninstall').disabled = !nextStatus.installed;
+      el('cfg-statusline-rollback').disabled = !(Number(nextStatus.backupCount ?? 0) > 0);
+    }
+    if (nextPreview) {
+      statuslinePreview = nextPreview;
+      const selectedTheme = el('cfg-statusline-theme').value || 'minimal';
+      const line = nextPreview.themes?.[selectedTheme]?.plain ?? nextPreview.plain ?? '—';
+      el('cfg-statusline-preview').textContent = line;
+      el('cfg-statusline-snap-hint').textContent = nextPreview.usingSampleData
+        ? t('示例预览（尚无本机快照）')
+        : (statuslineInfo.snapshotStatus === 'fresh'
+            ? t('实时快照')
+            : (statuslineInfo.snapshotStatus === 'stale' ? t('快照待刷新') : t('尚无快照')));
+    }
+  };
+
+  const setStatuslineMsg = (text, kind = 'muted') => {
+    const box = el('cfg-statusline-msg');
+    if (!box) return;
+    const color = kind === 'ok' ? 'var(--ok)' : kind === 'bad' ? 'var(--bad)' : 'var(--fg-muted)';
+    box.innerHTML = text ? `<span style="color:${color}">${escapeHtml(text)}</span>` : '';
+  };
+
+  el('cfg-statusline-theme').onchange = async () => {
+    const theme = el('cfg-statusline-theme').value || 'minimal';
+    if (statuslinePreview?.themes?.[theme]?.plain) {
+      el('cfg-statusline-preview').textContent = statuslinePreview.themes[theme].plain;
+    }
+    try {
+      const res = await invoke('agy_statusline_preview', { theme });
+      if (res?.preview) applyStatuslineView(null, res.preview);
+    } catch (e) {
+      setStatuslineMsg(e.message || t('预览生成失败'), 'bad');
+    }
+  };
+
+  el('cfg-statusline-install').onclick = () => runWithSpinner('cfg-statusline-install', async () => {
+    const theme = el('cfg-statusline-theme').value || 'minimal';
+    try {
+      let res = await invoke('agy_statusline_install', { theme, overwriteCustom: false });
+      if (res?.installStatus === 'conflict_custom_exists') {
+        const confirmed = window.confirm(t('检测到用户自定义 statusLine 配置。确认替换？（原配置将自动创建可撤回备份）'));
+        if (!confirmed) {
+          setStatuslineMsg(t('已取消覆盖自定义 statusLine'), 'muted');
+          return;
+        }
+        res = await invoke('agy_statusline_install', { theme, overwriteCustom: true });
+      }
+      applyStatuslineView(res?.status, null);
+      setStatuslineMsg(res?.message || t('已安装 agy CLI 状态栏'), res?.installed ? 'ok' : 'muted');
+    } catch (e) {
+      setStatuslineMsg(e.message || t('操作失败:'), 'bad');
+    }
+  });
+
+  el('cfg-statusline-uninstall').onclick = () => runWithSpinner('cfg-statusline-uninstall', async () => {
+    try {
+      const res = await invoke('agy_statusline_uninstall');
+      applyStatuslineView(res?.status, null);
+      setStatuslineMsg(res?.message || t('已卸载 agy CLI 状态栏'), res?.uninstalled ? 'ok' : 'muted');
+    } catch (e) {
+      setStatuslineMsg(e.message || t('操作失败:'), 'bad');
+    }
+  });
+
+  el('cfg-statusline-rollback').onclick = () => runWithSpinner('cfg-statusline-rollback', async () => {
+    try {
+      const res = await invoke('agy_statusline_rollback');
+      applyStatuslineView(res?.status, null);
+      const prevRes = await invoke('agy_statusline_preview', { theme: el('cfg-statusline-theme').value || 'minimal' }).catch(() => null);
+      if (prevRes?.preview) applyStatuslineView(null, prevRes.preview);
+      setStatuslineMsg(res?.message || t('已从备份快照恢复'), res?.restored ? 'ok' : 'muted');
+    } catch (e) {
+      setStatuslineMsg(e.message || t('操作失败:'), 'bad');
     }
   });
 }

@@ -8,6 +8,7 @@ const read = p => readFileSync(join(root, p), 'utf8');
 
 const app = read('renderer/app.js');
 const tray = read('renderer/tray.js');
+const subtabs = existsSync(join(root, 'renderer/subtabs.js')) ? read('renderer/subtabs.js') : '';
 const i18n = read('renderer/i18n.js');
 const indexHtml = read('renderer/index.html');
 const trayHtml = read('renderer/tray.html');
@@ -17,16 +18,27 @@ const pagesDir = join(root, 'renderer/pages');
 const pageSources = existsSync(pagesDir)
   ? readdirSync(pagesDir).filter(f => f.endsWith('.js')).sort().map(f => [`pages/${f}`, read(`renderer/pages/${f}`)])
   : [];
-const allSources = [['app.js', app], ...pageSources, ['tray.js', tray]];
+const allSources = [['app.js', app], ...(subtabs ? [['subtabs.js', subtabs]] : []), ...pageSources, ['tray.js', tray]];
 
 let problems = 0;
 const fail = msg => { problems++; console.log('FAIL:', msg); };
 
-// 1) invoke() commands must exist in the router
-const handlerNames = [...router.matchAll(/^\s{4}([a-z_]+):\s*async/gm)].map(m => m[1]);
+// 1) invoke() commands must exist in the router (core handlers + registered IPC domain modules)
+const handlerNames = new Set([...router.matchAll(/^\s{4}([a-z0-9_]+):\s*async/gm)].map(m => m[1]));
+const electronDir = join(root, 'electron');
+if (existsSync(electronDir)) {
+  for (const f of readdirSync(electronDir)) {
+    if (!/^ipc-.*-(?:domain|guards)\.ts$/.test(f)) continue;
+    const modSrc = read(`electron/${f}`);
+    for (const block of modSrc.matchAll(/_IPC_CHANNELS\s*=\s*Object\.freeze\(\{([\s\S]*?)\}\s*(?:as\s+const)?\)/g)) {
+      for (const m of block[1].matchAll(/:\s*'([a-z0-9_]+)'/g)) handlerNames.add(m[1]);
+    }
+    for (const m of modSrc.matchAll(/^\s{4}([a-z0-9_]+):\s*async/gm)) handlerNames.add(m[1]);
+  }
+}
 for (const [file, src] of allSources) {
-  for (const m of src.matchAll(/invoke\('([a-z_]+)'/g)) {
-    if (!handlerNames.includes(m[1])) fail(`${file} invokes unknown command "${m[1]}"`);
+  for (const m of src.matchAll(/\binvoke(?:Fn)?\('([a-z0-9_]+)'/g)) {
+    if (!handlerNames.has(m[1])) fail(`${file} invokes unknown command "${m[1]}"`);
   }
 }
 

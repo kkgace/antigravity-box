@@ -9,6 +9,7 @@ import { Controller, type ConnectedRemoteRpcTarget, type RemoteSessionState } fr
 import { exportConversationsFromDir } from '../core/conversation-export.js';
 import type {
   HudAgentActivitySignal,
+  HudDomProbeHealthReport,
   HudExportRequest,
   HudExportResult,
   HudInsertPromptResult,
@@ -177,6 +178,14 @@ export class HudService {
       return { ok: false, inserted: false, reason: 'hud_not_started' };
     }
     return this.controller.insertPromptText(text, opts);
+  }
+
+  /** 静默读取已连接 HUD 的 DOM 选择器自检报告（未运行时返回 null，绝不阻塞或抛错）。 */
+  async queryDomProbeHealth(): Promise<HudDomProbeHealthReport | null> {
+    if (!this.controller || !this.started) {
+      return null;
+    }
+    return this.controller.queryDomProbeHealth().catch(() => null);
   }
 
   /** HUD 快捷导出回调：在主进程只读提取当前会话并写入系统剪贴板，不阻塞聊天页。 */

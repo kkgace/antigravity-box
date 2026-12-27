@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { CdpHudBridge } from '../hud.js';
 import type {
   HudAgentActivitySignal,
+  HudDomProbeHealthReport,
   HudExportRequest,
   HudExportResult,
   HudInsertPromptResult,
@@ -131,6 +132,11 @@ export class HudCoordinator {
       return { ok: false, inserted: false, reason: 'controller_stopped' };
     }
     return this.hudBridge.insertPromptText(text, opts);
+  }
+
+  public async queryDomProbeHealth(): Promise<HudDomProbeHealthReport | null> {
+    if (this.deps.isStopped()) return null;
+    return this.hudBridge.queryDomProbeHealth().catch(() => null);
   }
 
   public dispose(): void {

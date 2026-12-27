@@ -47,6 +47,15 @@ import {
   importPromptsViaDialog,
   type PromptDialogHost,
 } from './ipc-prompt-guards.js';
+import {
+  HANDOFF_IPC_DOMAIN,
+  createHandoffIpcHandlers,
+} from './ipc-handoff-guards.js';
+import {
+  STATUSLINE_IPC_DOMAIN,
+  createStatuslineIpcDomain,
+} from './ipc-statusline-domain.js';
+import { resolveDefaultCliStatuslineScriptPath } from '../core/agy-statusline-installer.js';
 import { extractPromptVariables } from '../core/prompt-library.js';
 import {
   createIpcDomainRegistry,
@@ -88,8 +97,32 @@ export interface RouterHooks {
   domains?: readonly (IpcDomainModule | IpcDomainModuleFactory)[];
 }
 
-/** 内置扩展功能域挂载点：后续 Wave 1 / Wave 2 收口集成时仅需追加独立域工厂。 */
-const BUILTIN_EXTENSION_DOMAINS: readonly IpcDomainModuleFactory[] = [];
+/** 内置扩展功能域挂载点：Wave 1 已注册 P0-1 Handoff 与 P0-3 CLI Statusline 域，Wave 2 轨道仅需追加独立域工厂。 */
+const BUILTIN_EXTENSION_DOMAINS: readonly IpcDomainModuleFactory[] = [
+  ({ backend, hud }) => ({
+    domain: HANDOFF_IPC_DOMAIN.domain,
+    handlers: createHandoffIpcHandlers({
+      getConversationsDir: () => backend.getConversationsDir(),
+      getGeminiDir: () => backend.geminiDir,
+      getCustomizationsReport: (workspaceId) =>
+        backend.scanCustomizations({ selectedWorkspaceId: workspaceId ?? null }).catch(() => null),
+      getWorkspacePaths: (workspaceId) =>
+        backend.getWorkspacePaths(workspaceId).catch(() => []),
+      writeClipboard: (text) => clipboard.writeText(text),
+      insertIntoChat: async (text, opts) => {
+        if (!hud) return { ok: false, inserted: false, reason: 'hud_not_started' };
+        return hud.insertPromptText(text, opts);
+      },
+    }),
+  }),
+  ({ backend }) =>
+    createStatuslineIpcDomain({
+      getStateDir: () => backend.stateDir,
+      getGeminiDir: () => backend.geminiDir,
+      getCliScriptPath: () => resolveDefaultCliStatuslineScriptPath(),
+    }),
+];
+void STATUSLINE_IPC_DOMAIN;
 
 function sanitize(error: unknown): string {
   const msg = error instanceof Error ? error.message : String(error);
@@ -800,16 +833,27 @@ export function createRouterRegistry(
       return result;
     },
 
-    // P2-1: Windows 环境深度体检、一键脱敏诊断报告与引导式调试快捷方式。
+    // P2-1 + P0-2: Windows 环境深度体检（含 HUD DOM 选择器探针）、一键脱敏诊断报告与引导式调试快捷方式。
     doctor_run: async () => {
-      const hudStatus = hud ? await hud.status().catch(() => null) : null;
-      const report = await backend.runDoctor({ hudStatus });
+      const [hudStatus, hudDomProbeHealth] = hud
+        ? await Promise.all([
+            hud.status().catch(() => null),
+            hud.queryDomProbeHealth().catch(() => null),
+          ])
+        : [null, null];
+      const report = await backend.runDoctor({ hudStatus, hudDomProbeHealth });
       return { report };
     },
     doctor_copy_report: async (p) => {
-      const hudStatus = hud ? await hud.status().catch(() => null) : null;
+      const [hudStatus, hudDomProbeHealth] = hud
+        ? await Promise.all([
+            hud.status().catch(() => null),
+            hud.queryDomProbeHealth().catch(() => null),
+          ])
+        : [null, null];
       const { reportText } = await backend.buildDoctorReport({
         hudStatus,
+        hudDomProbeHealth,
         forceRefresh: p?.force === true,
       });
       clipboard.writeText(reportText);

@@ -29,6 +29,8 @@ import {
   resolveSubagentStateFromDom,
   resolveActivityPhaseFromDom,
   resolveAgentAlertSignalsFromDom,
+  runDomSelectorSelfCheck,
+  getLastDomSelectorHealthReport,
 } from './hud-dom-probe.js';
 import {
   hudManagerAttachDomObservers,
@@ -623,6 +625,27 @@ export class AntigravityHudManager {
         ...(opts && typeof opts === 'object' ? opts : {}),
         instances: manager.instances,
       }),
+    getDomProbeHealth: () => {
+      try {
+        const existing =
+          typeof getLastDomSelectorHealthReport === 'function'
+            ? getLastDomSelectorHealthReport()
+            : null;
+        if (existing) return existing;
+        if (typeof runDomSelectorSelfCheck === 'function' && typeof document !== 'undefined') {
+          return runDomSelectorSelfCheck(document);
+        }
+      } catch {}
+      return null;
+    },
+    runDomProbeSelfCheck: () => {
+      try {
+        if (typeof runDomSelectorSelfCheck === 'function' && typeof document !== 'undefined') {
+          return runDomSelectorSelfCheck(document);
+        }
+      } catch {}
+      return null;
+    },
     setLanguage: (mode) => manager.setLanguage(mode),
     setEnabled: (enabled) => manager.setEnabled(enabled),
     setRouteExcluded: (excluded) => manager.setRouteExcluded(excluded),

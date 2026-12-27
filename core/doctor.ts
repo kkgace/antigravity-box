@@ -55,6 +55,7 @@ import {
   type ResidentPsWorkerMetrics,
 } from '../windows/ps-worker.js';
 import { runPowerShellScriptViaStdin } from '../windows/shell.js';
+import type { HudDomProbeHealthReport } from './hud/types.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -66,7 +67,8 @@ export type DoctorCheckId =
   | 'proxy_matrix'
   | 'process_port_health'
   | 'toolchain_path'
-  | 'ps_worker';
+  | 'ps_worker'
+  | 'hud_dom_probe';
 
 export type DebugShortcutTarget = 'desktop' | 'start_menu';
 
@@ -202,6 +204,22 @@ export interface DoctorPsWorkerDiagnosis extends ResidentPsWorkerMetrics {
   status: DoctorSeverity;
 }
 
+export interface HudDomProbeDiagnosis {
+  status: DoctorSeverity;
+  available: boolean;
+  skipped: boolean;
+  skipReason: string | null;
+  probeStatus: 'ok' | 'degraded' | 'broken' | 'skipped';
+  hitRate: number | null;
+  requiredHitRate: number | null;
+  matchedCount: number;
+  totalChecks: number;
+  requiredMatched: number;
+  requiredTotal: number;
+  degradedReasons: string[];
+  checkedAt: number | null;
+}
+
 export interface DoctorReport {
   schema: 1;
   checkedAt: string;
@@ -217,6 +235,7 @@ export interface DoctorReport {
   processHealth: ProcessPortHealthDiagnosis;
   toolchain: ToolchainDiagnosis;
   psWorker: DoctorPsWorkerDiagnosis;
+  hudDomProbe?: HudDomProbeDiagnosis;
 }
 
 export interface DoctorDeps {
@@ -245,6 +264,7 @@ export interface DoctorDeps {
   accessFn?: (filePath: string) => Promise<void>;
   isFileFn?: (filePath: string) => Promise<boolean>;
   getPsWorkerMetrics?: () => ResidentPsWorkerMetrics;
+  queryHudDomProbeHealth?: () => Promise<HudDomProbeHealthReport | null>;
   highMemoryWarnBytes?: number;
   highMemoryErrorBytes?: number;
   now?: () => Date;
@@ -256,6 +276,7 @@ export interface RunDoctorOptions {
   stateDir?: string;
   boxVersion?: string;
   hudStatus?: Record<string, unknown> | null;
+  hudDomProbeHealth?: HudDomProbeHealthReport | null;
   deps?: DoctorDeps;
 }
 
@@ -1300,6 +1321,117 @@ export async function runEnvironmentDoctor(options: RunDoctorOptions): Promise<D
         : null,
   };
 
+  // --- Check 7: HUD DOM 选择器自检（P0-2 探针接入；未运行时优雅跳过，绝不阻塞或抛错）---
+  let rawDomProbe: HudDomProbeHealthReport | null = options.hudDomProbeHealth ?? null;
+  if (!rawDomProbe && deps.queryHudDomProbeHealth) {
+    try {
+      rawDomProbe = await deps.queryHudDomProbeHealth();
+    } catch {
+      rawDomProbe = null;
+    }
+  }
+  const hasValidDomProbe = Boolean(
+    rawDomProbe &&
+    typeof rawDomProbe === 'object' &&
+    rawDomProbe.schema === 1 &&
+    typeof rawDomProbe.hitRate === 'number' &&
+    Array.isArray(rawDomProbe.checks),
+  );
+
+  let hudDomProbe: HudDomProbeDiagnosis;
+  let hudDomProbeCard: DoctorCheckCard;
+
+  if (hasValidDomProbe && rawDomProbe) {
+    const hitPct = Math.round(Math.max(0, Math.min(1, rawDomProbe.hitRate)) * 1000) / 10;
+    const reqHitPct = Math.round(Math.max(0, Math.min(1, rawDomProbe.requiredHitRate)) * 1000) / 10;
+    const reasons = Array.isArray(rawDomProbe.degradedReasons)
+      ? rawDomProbe.degradedReasons.filter((r): r is string => typeof r === 'string' && r.trim().length > 0)
+      : [];
+    const probeSeverity: DoctorSeverity =
+      rawDomProbe.status === 'broken'
+        ? 'error'
+        : rawDomProbe.status === 'degraded' || rawDomProbe.degraded
+          ? 'warn'
+          : 'ok';
+
+    hudDomProbe = {
+      status: probeSeverity,
+      available: true,
+      skipped: false,
+      skipReason: null,
+      probeStatus: rawDomProbe.status,
+      hitRate: rawDomProbe.hitRate,
+      requiredHitRate: rawDomProbe.requiredHitRate,
+      matchedCount: rawDomProbe.matchedCount,
+      totalChecks: rawDomProbe.totalChecks,
+      requiredMatched: rawDomProbe.requiredMatched,
+      requiredTotal: rawDomProbe.requiredTotal,
+      degradedReasons: reasons,
+      checkedAt: typeof rawDomProbe.checkedAt === 'number' ? rawDomProbe.checkedAt : null,
+    };
+
+    const missedSelectors = rawDomProbe.checks
+      .filter((c) => !c.matched)
+      .slice(0, 6)
+      .map((c) => c.id);
+
+    hudDomProbeCard = {
+      id: 'hud_dom_probe',
+      status: probeSeverity,
+      title: 'HUD DOM 选择器自检',
+      summary:
+        probeSeverity === 'ok'
+          ? `DOM 选择器命中率 ${hitPct}% (${rawDomProbe.matchedCount}/${rawDomProbe.totalChecks}) · 核心 ${rawDomProbe.requiredMatched}/${rawDomProbe.requiredTotal}`
+          : probeSeverity === 'warn'
+            ? `DOM 选择器部分降级 · 命中率 ${hitPct}% (${reasons.join(', ') || 'fallback'})`
+            : `HUD 核心 DOM 选择器失配 · 核心 ${rawDomProbe.requiredMatched}/${rawDomProbe.requiredTotal} (${reasons.join(', ') || 'missing_required'})`,
+      details: [
+        `总体命中率：${hitPct}% (${rawDomProbe.matchedCount}/${rawDomProbe.totalChecks})`,
+        `核心选择器命中率：${reqHitPct}% (${rawDomProbe.requiredMatched}/${rawDomProbe.requiredTotal})`,
+        `降级原因：${reasons.length > 0 ? reasons.join(', ') : '无'}`,
+        ...(missedSelectors.length > 0 ? [`未命中项：${missedSelectors.join(', ')}`] : []),
+      ],
+      advice:
+        probeSeverity === 'ok'
+          ? null
+          : probeSeverity === 'warn'
+            ? 'Antigravity 界面结构可能已有小幅变动，HUD 已自动回退至备用选择器；可关注后续 AntigravityBox 适配更新。'
+            : 'Antigravity 新版本 DOM 结构可能发生变更，导致 HUD 核心挂载点失配，建议更新 AntigravityBox 或附上本脱敏诊断报告反馈。',
+    };
+  } else {
+    const skipReason = !appRunning
+      ? 'Antigravity 未运行，已跳过 HUD DOM 选择器自检'
+      : !cdpConnected
+        ? 'CDP 调试端口未连通，无法读取实时 HUD DOM 探针（已跳过）'
+        : 'HUD 运行时尚未上报 DOM 选择器自检快照（信息性跳过）';
+    hudDomProbe = {
+      status: 'ok',
+      available: false,
+      skipped: true,
+      skipReason,
+      probeStatus: 'skipped',
+      hitRate: null,
+      requiredHitRate: null,
+      matchedCount: 0,
+      totalChecks: 0,
+      requiredMatched: 0,
+      requiredTotal: 0,
+      degradedReasons: [],
+      checkedAt: null,
+    };
+    hudDomProbeCard = {
+      id: 'hud_dom_probe',
+      status: 'ok',
+      title: 'HUD DOM 选择器自检',
+      summary: skipReason,
+      details: [
+        `运行状态：${appRunning ? '运行中' : '未运行'} · CDP 连通：${cdpConnected ? '是' : '否'}`,
+        '启动 Antigravity 并连通 HUD 后可实时展示 DOM 选择器命中率与降级原因。',
+      ],
+      advice: null,
+    };
+  }
+
   const checks: DoctorCheckCard[] = [
     installCard,
     debugCard,
@@ -1307,6 +1439,7 @@ export async function runEnvironmentDoctor(options: RunDoctorOptions): Promise<D
     procCard,
     toolchainCard,
     workerCard,
+    hudDomProbeCard,
   ];
 
   const counts = {
@@ -1331,6 +1464,7 @@ export async function runEnvironmentDoctor(options: RunDoctorOptions): Promise<D
     processHealth,
     toolchain,
     psWorker,
+    hudDomProbe,
   };
 }
 
@@ -1504,6 +1638,20 @@ export function buildSanitizedDoctorReport(
   lines.push(`- Request Count: ${report.psWorker.requestCount}`);
   lines.push(`- Restart Count: ${report.psWorker.restartCount}`);
   lines.push(`- Compiled Modules: ${report.psWorker.compiledModules.join(', ') || 'none'}`);
+
+  if (report.hudDomProbe) {
+    lines.push('', '## 6. HUD DOM Selector Probe Health', '');
+    if (report.hudDomProbe.skipped || !report.hudDomProbe.available) {
+      lines.push(`- Status: SKIPPED (${report.hudDomProbe.skipReason ?? 'unavailable'})`);
+    } else {
+      const hitPct = report.hudDomProbe.hitRate !== null ? `${Math.round(report.hudDomProbe.hitRate * 1000) / 10}%` : 'n/a';
+      const reqPct = report.hudDomProbe.requiredHitRate !== null ? `${Math.round(report.hudDomProbe.requiredHitRate * 1000) / 10}%` : 'n/a';
+      lines.push(`- Probe Status: ${report.hudDomProbe.probeStatus.toUpperCase()}`);
+      lines.push(`- Selector Hit Rate: ${hitPct} (${report.hudDomProbe.matchedCount}/${report.hudDomProbe.totalChecks})`);
+      lines.push(`- Required Hit Rate: ${reqPct} (${report.hudDomProbe.requiredMatched}/${report.hudDomProbe.requiredTotal})`);
+      lines.push(`- Degraded Reasons: ${report.hudDomProbe.degradedReasons.join(', ') || 'none'}`);
+    }
+  }
 
   return sanitizeDoctorReportText(lines.join('\n') + '\n', options);
 }

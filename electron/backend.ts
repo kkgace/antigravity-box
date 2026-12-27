@@ -106,6 +106,11 @@ import type { CredentialProtector } from '../windows/dpapi.js';
 import { inspectProcessProxies } from '../windows/processes.js';
 import type { LaunchOptions } from '../windows/lifecycle.js';
 import type { RemoteSessionState } from '../core/controller.js';
+import type { HudDomProbeHealthReport } from '../core/hud/types.js';
+import {
+  writeStatuslineSnapshot,
+  type StatuslineSnapshotInput,
+} from '../core/statusline-snapshot.js';
 import {
   DEFAULT_LOCAL_MCP_PORT,
   DEFAULT_PROMPT_PICKER_SHORTCUT,
@@ -252,6 +257,9 @@ export class Backend {
   private webhookInitPromise: Promise<void>;
   private lastDoctorReport: DoctorReport | null = null;
   private localMcpInitPromise: Promise<void>;
+  private statuslineSnapshotCache: StatuslineSnapshotInput = {};
+  private statuslineWriteChain: Promise<void> = Promise.resolve();
+  private lastStatuslineSnapshotError: string | null = null;
 
   /** 由 Electron 壳层注入的回调函数：实时更新统计或 HUD 刷新。 */
   onRuntimePreferencesChanged: (() => void) | null = null;
@@ -577,6 +585,8 @@ export class Backend {
   async status() {
     let activeAccountEmail = '';
     let activeFiveHourQuota: number | null = null;
+    let activeWeeklyQuota: number | null = null;
+    let activeResetTimeSec: number | null = null;
     let activeSubscriptionTier = 'FREE';
     let liveAccountEmail: string | null = null;
     let accountsRevision = '';
@@ -601,11 +611,15 @@ export class Backend {
           const mergedQuota = mergeLiveQuotaWithSaved(matchedSaved.quota, liveQuotaForMatched);
           const q = this.accountsManager.getAccountQuotaOverview({ ...matchedSaved, quota: mergedQuota });
           activeFiveHourQuota = q.fiveHourRemaining;
+          activeWeeklyQuota = q.weeklyRemaining;
+          activeResetTimeSec = q.resetTime;
           activeSubscriptionTier = normalizeSubscriptionTier(q.subscriptionTier);
         } else if (liveLs?.email) {
           activeAccountEmail = liveLs.email;
           const q = this.accountsManager.getAccountQuotaOverview({ quota: liveLs.quota });
           activeFiveHourQuota = q.fiveHourRemaining;
+          activeWeeklyQuota = q.weeklyRemaining;
+          activeResetTimeSec = q.resetTime;
           activeSubscriptionTier = normalizeSubscriptionTier(
             (liveLs.tier && !/starter|free/i.test(liveLs.tier))
               ? liveLs.tier
@@ -616,7 +630,18 @@ export class Backend {
         activeAccountEmail = listRes.active_account.email;
         const q = this.accountsManager.getAccountQuotaOverview(listRes.active_account);
         activeFiveHourQuota = q.fiveHourRemaining;
+        activeWeeklyQuota = q.weeklyRemaining;
+        activeResetTimeSec = q.resetTime;
         activeSubscriptionTier = normalizeSubscriptionTier(q.subscriptionTier);
+      }
+      if (activeFiveHourQuota !== null || activeWeeklyQuota !== null || activeResetTimeSec !== null) {
+        this.updateStatuslineSnapshot(
+          this.extractStatuslineQuotaPatch({
+            fiveHourRemaining: activeFiveHourQuota,
+            weeklyRemaining: activeWeeklyQuota,
+            resetTime: activeResetTimeSec,
+          }),
+        );
       }
     } catch { /* 状态查询失败时返回降级状态，绝不抛错 */ }
 
@@ -698,6 +723,16 @@ export class Backend {
     const projected = projectUsagePeriodSummary(summary, period, {
       includeAllPeriods: (!opts.accountId || opts.accountId === 'all') && (!opts.environmentId || opts.environmentId === 'all'),
     }) as Record<string, unknown>;
+    const todayProjected = period === 'today'
+      ? projected
+      : ((projected.periods as Record<string, unknown> | undefined)?.today as Record<string, unknown> | undefined)
+        ?? (projectUsagePeriodSummary(summary, 'today') as Record<string, unknown>);
+    if (!opts.accountId || opts.accountId === 'all') {
+      const usagePatch = this.extractStatuslineUsagePatch(todayProjected);
+      if (Object.keys(usagePatch).length > 0) {
+        this.updateStatuslineSnapshot(usagePatch);
+      }
+    }
     // 兼容既有 renderer：若未带 periods（过滤了账号或环境时）仍附带 today/7d/30d/all 映射
     if (!projected.periods) {
       return {
@@ -1615,6 +1650,20 @@ export class Backend {
     const valid = accounts.filter((a): a is NonNullable<typeof a> => a !== null);
     const result = await appendQuotaSnapshot(this.stateDir, valid);
     if (result.ok) this.insightsCache.invalidate();
+    const activeEntry = (index.current_account_id
+      ? valid.find((a) => a.id === index.current_account_id)
+      : null) ?? valid[0] ?? null;
+    if (activeEntry) {
+      const savedActive = await this.accountsManager.getAccount(activeEntry.id).catch(() => null);
+      const ov = savedActive ? this.accountsManager.getAccountQuotaOverview(savedActive) : null;
+      this.updateStatuslineSnapshot(
+        this.extractStatuslineQuotaPatch({
+          fiveHourRemaining: ov?.fiveHourRemaining ?? activeEntry.fiveHour,
+          weeklyRemaining: ov?.weeklyRemaining ?? activeEntry.weekly,
+          resetTime: ov?.resetTime ?? null,
+        }),
+      );
+    }
     return { ok: result.ok, accounts: valid.length };
   }
 
@@ -1738,6 +1787,116 @@ export class Backend {
     this.customizationsWhitelist = res.whitelist;
     this.customizationsWorkspaces = res.workspaceRegistry;
     return res.report;
+  }
+
+  /** P0-1: 返回后端受信任工作区目录路径列表（供 Context X-Ray 只读估算静态上下文体积）。 */
+  async getWorkspacePaths(workspaceId?: string | null): Promise<string[]> {
+    await this.ensurePreferencesReady();
+    if (workspaceId && this.customizationsWorkspaces.has(workspaceId)) {
+      const rec = this.customizationsWorkspaces.get(workspaceId);
+      return rec?.path ? [rec.path] : [];
+    }
+    const paths = new Set<string>();
+    for (const rec of this.customizationsWorkspaces.values()) {
+      if (rec?.path) paths.add(rec.path);
+    }
+    const prefs = await this.configStore.readRuntimePreferences();
+    if (Array.isArray(prefs.customWorkspaces)) {
+      for (const p of prefs.customWorkspaces) {
+        if (typeof p === 'string' && p.trim()) paths.add(p.trim());
+      }
+    }
+    return [...paths];
+  }
+
+  /** P0-3: 从配额概览提取纯数值、零 PII 的状态栏快照片段。 */
+  private extractStatuslineQuotaPatch(
+    overview: { fiveHourRemaining?: number | null; weeklyRemaining?: number | null; resetTime?: number | null } | null | undefined,
+  ): StatuslineSnapshotInput {
+    if (!overview) return {};
+    const patch: StatuslineSnapshotInput = {};
+    if (typeof overview.fiveHourRemaining === 'number' && Number.isFinite(overview.fiveHourRemaining)) {
+      patch.quota5hPct = overview.fiveHourRemaining;
+    }
+    if (typeof overview.weeklyRemaining === 'number' && Number.isFinite(overview.weeklyRemaining)) {
+      patch.quota7dPct = overview.weeklyRemaining;
+    }
+    if (typeof overview.resetTime === 'number' && Number.isFinite(overview.resetTime) && overview.resetTime > 0) {
+      patch.resetAtMs = overview.resetTime < 1e11 ? Math.round(overview.resetTime * 1000) : Math.round(overview.resetTime);
+    }
+    const warnings: string[] = [];
+    if (typeof patch.quota5hPct === 'number' && patch.quota5hPct <= 15) {
+      warnings.push('5h quota low');
+    }
+    if (typeof patch.quota7dPct === 'number' && patch.quota7dPct <= 15) {
+      warnings.push('7d quota low');
+    }
+    patch.activeWarnings = warnings;
+    return patch;
+  }
+
+  /** P0-3: 从今日用量汇总提取纯数值/短模型名、零 PII 的状态栏快照片段。 */
+  private extractStatuslineUsagePatch(usageRaw: Record<string, unknown> | null | undefined): StatuslineSnapshotInput {
+    if (!usageRaw || typeof usageRaw !== 'object') return {};
+    const patch: StatuslineSnapshotInput = {};
+    const summaryObj = (usageRaw.summary && typeof usageRaw.summary === 'object'
+      ? usageRaw.summary
+      : usageRaw) as Record<string, unknown>;
+    const rawUsd = summaryObj.estimatedUsd ?? summaryObj.estimated_usd ?? usageRaw.estimatedUsd ?? usageRaw.estimated_usd;
+    if (typeof rawUsd === 'number' && Number.isFinite(rawUsd) && rawUsd >= 0) {
+      patch.todayCostUsd = rawUsd;
+    }
+    const models = Array.isArray(usageRaw.byModel)
+      ? usageRaw.byModel
+      : Array.isArray(usageRaw.by_model)
+        ? usageRaw.by_model
+        : Array.isArray(summaryObj.byModel)
+          ? summaryObj.byModel
+          : Array.isArray(summaryObj.by_model)
+            ? summaryObj.by_model
+            : [];
+    if (models.length > 0 && models[0] && typeof models[0] === 'object') {
+      const top = models[0] as Record<string, unknown>;
+      const name = typeof top.model === 'string'
+        ? top.model
+        : typeof top.modelName === 'string'
+          ? top.modelName
+          : typeof top.name === 'string'
+            ? top.name
+            : '';
+      if (name.trim()) {
+        patch.modelShort = name.trim();
+      }
+    }
+    return patch;
+  }
+
+  /**
+   * P0-3: 非阻塞 best-effort 写入脱敏 `statusline-snapshot.json`（零邮箱/凭据/绝对路径）。
+   * 写入失败仅记录降级状态，绝不抛出异常或阻塞主刷新流程。
+   */
+  updateStatuslineSnapshot(patch: StatuslineSnapshotInput): void {
+    const merged: StatuslineSnapshotInput = {
+      ...this.statuslineSnapshotCache,
+      ...patch,
+      updatedAtMs: Date.now(),
+    };
+    this.statuslineSnapshotCache = merged;
+    this.statuslineWriteChain = this.statuslineWriteChain
+      .then(async () => {
+        await writeStatuslineSnapshot(merged, {
+          stateDir: this.stateDir,
+          durability: 'relaxed',
+        });
+        this.lastStatuslineSnapshotError = null;
+      })
+      .catch((err) => {
+        this.lastStatuslineSnapshotError = sanitizeErrorMessage(err);
+      });
+  }
+
+  getLastStatuslineSnapshotError(): string | null {
+    return this.lastStatuslineSnapshotError;
   }
 
   /** P1-1: 添加经主进程原生目录对话框选定的自定义工作区（校验非符号链接目录并持久化于偏好）。 */
@@ -1899,40 +2058,63 @@ export class Backend {
           })
         : null;
       accounts = { active: overview, count: listRes.accounts.length };
+      if (overview && typeof overview === 'object') {
+        const ovRec = overview as Record<string, unknown>;
+        this.updateStatuslineSnapshot(
+          this.extractStatuslineQuotaPatch({
+            fiveHourRemaining: typeof ovRec.fiveHourRemaining === 'number' ? ovRec.fiveHourRemaining : null,
+            weeklyRemaining: typeof ovRec.weeklyRemaining === 'number' ? ovRec.weeklyRemaining : null,
+            resetTime: typeof ovRec.reset_time === 'number' ? ovRec.reset_time : null,
+          }),
+        );
+      }
     } catch (error) { accountsError = error; }
     try {
       await this.syncAccountContextToUsage({ forceProbe: false });
       const rawUsage = await this.usageManager.getUsageSummary();
+      const projectedToday = projectUsagePeriodSummary(rawUsage, 'today', { includeAllPeriods: true }) as Record<string, unknown>;
       usage = {
-        ...projectUsagePeriodSummary(rawUsage, 'today', { includeAllPeriods: true }),
+        ...projectedToday,
         ...(rawUsage.today ? {} : {}),
       };
+      const usagePatch = this.extractStatuslineUsagePatch(projectedToday);
+      if (Object.keys(usagePatch).length > 0) {
+        this.updateStatuslineSnapshot(usagePatch);
+      }
     } catch (error) { usageError = error; }
     return { accounts, usage, accountsError, usageError };
   }
 
-  /** P2-1: 运行 Windows 环境 6 项深度体检并缓存最近报告。 */
-  async runDoctor(options: { hudStatus?: Record<string, unknown> | null } = {}): Promise<DoctorReport> {
+  /** P2-1 + P0-2: 运行 Windows 环境 7 项深度体检（含 HUD DOM 探针）并缓存最近报告。 */
+  async runDoctor(options: {
+    hudStatus?: Record<string, unknown> | null;
+    hudDomProbeHealth?: HudDomProbeHealthReport | null;
+  } = {}): Promise<DoctorReport> {
     await this.ensureProxyReady();
     const report = await runEnvironmentDoctor({
       appPath: this.target.appPath,
       profile: this.target.profile,
       stateDir: this.stateDir,
       hudStatus: options.hudStatus ?? null,
+      hudDomProbeHealth: options.hudDomProbeHealth ?? null,
     });
     this.lastDoctorReport = report;
     return report;
   }
 
-  /** P2-1: 生成 Zero-PII 脱敏诊断报告文本（优先复用刚体检的报告，否则即时执行体检）。 */
+  /** P2-1 + P0-2: 生成 Zero-PII 脱敏诊断报告文本（优先复用刚体检的报告，否则即时执行体检）。 */
   async buildDoctorReport(options: {
     hudStatus?: Record<string, unknown> | null;
+    hudDomProbeHealth?: HudDomProbeHealthReport | null;
     forceRefresh?: boolean;
   } = {}): Promise<{ report: DoctorReport; reportText: string }> {
     const report =
       !options.forceRefresh && this.lastDoctorReport
         ? this.lastDoctorReport
-        : await this.runDoctor({ hudStatus: options.hudStatus });
+        : await this.runDoctor({
+            hudStatus: options.hudStatus,
+            hudDomProbeHealth: options.hudDomProbeHealth,
+          });
     const reportText = buildSanitizedDoctorReport(report);
     return { report, reportText };
   }

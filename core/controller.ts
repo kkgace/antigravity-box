@@ -24,6 +24,7 @@ import { PreflightProbe } from './controller/preflight-probe.js';
 import { HudCoordinator } from './controller/hud-coordinator.js';
 import type {
   HudAgentActivitySignal,
+  HudDomProbeHealthReport,
   HudExportRequest,
   HudExportResult,
   HudInsertPromptResult,
@@ -760,6 +761,10 @@ export class Controller {
     opts?: { targetId?: string; paneSlotId?: string },
   ): Promise<HudInsertPromptResult> {
     return this.hud.insertPromptText(text, opts);
+  }
+
+  public queryDomProbeHealth(): Promise<HudDomProbeHealthReport | null> {
+    return this.hud.queryDomProbeHealth();
   }
 
   public snapshot(): AssistantStatus {

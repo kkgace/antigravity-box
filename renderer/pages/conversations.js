@@ -1,6 +1,7 @@
-// AntigravityBox — Conversations 页面模块（会话库：只读全文检索 + 筛选高亮 + Markdown/JSON 单会话/批量导出 + 缓存效率诊断）。
+// AntigravityBox — Conversations 页面模块（会话库：只读全文检索 + 筛选高亮 + Markdown/JSON 单会话/批量导出 + 缓存效率诊断 + 上下文透视/智能交接）。
 import { invoke, fmtTokens, fmtUsd, fmtTime, fmtBytes, escapeHtml } from '../common.js';
 import { t } from '../i18n.js';
+import { openHandoffDrawer } from './handoff-drawer.js';
 
 const convDetail = { open: false, file: '', rows: [], loading: false };
 
@@ -222,6 +223,8 @@ export async function renderConversationsPage({ state, el, langIsEn, runWithSpin
         <div class="modal-head">
           <h2 id="conv-title"></h2>
           <div class="modal-tools">
+            <button class="btn small" id="conv-modal-xray">${t('上下文透视')}</button>
+            <button class="btn small" id="conv-modal-handoff">${t('智能交接')}</button>
             <button class="btn small" id="conv-modal-copy-md">${t('复制 MD')}</button>
             <button class="btn small" id="conv-export">${t('导出 Markdown')}</button>
             <button class="btn small" id="conv-modal-export-json">${t('导出 JSON')}</button>
@@ -233,6 +236,22 @@ export async function renderConversationsPage({ state, el, langIsEn, runWithSpin
     document.body.appendChild(mask);
     mask.addEventListener('click', e => { if (e.target === mask) closeConvModal(); });
     el('conv-close').onclick = () => closeConvModal();
+    el('conv-modal-xray').onclick = () => {
+      if (!convDetail.file) return;
+      openHandoffDrawer({
+        convId: convDetail.file.replace(/\.db$/i, ''),
+        file: convDetail.file,
+        tab: 'xray',
+      });
+    };
+    el('conv-modal-handoff').onclick = () => {
+      if (!convDetail.file) return;
+      openHandoffDrawer({
+        convId: convDetail.file.replace(/\.db$/i, ''),
+        file: convDetail.file,
+        tab: 'handoff',
+      });
+    };
     el('conv-modal-copy-md').onclick = () => runWithSpinner('conv-modal-copy-md', () => runExport([convDetail.file], 'markdown', 'clipboard'));
     el('conv-export').onclick = () => runWithSpinner('conv-export', () => runExport([convDetail.file], 'markdown', 'save'));
     el('conv-modal-export-json').onclick = () => runWithSpinner('conv-modal-export-json', () => runExport([convDetail.file], 'json', 'save'));
@@ -414,6 +433,8 @@ export async function renderConversationsPage({ state, el, langIsEn, runWithSpin
           <td>${c.lastTs ? fmtTime(c.lastTs) : (c.mtimeMs ? fmtTime(Math.floor(c.mtimeMs / 1000)) : '—')}</td>
           <td>
             <div class="conv-actions">
+              <button class="btn small conv-xray" data-file="${escapeHtml(c.file)}" data-conv-id="${escapeHtml(c.convId)}" data-title="${escapeHtml(titleDisplay)}">${t('上下文透视')}</button>
+              <button class="btn small conv-handoff" data-file="${escapeHtml(c.file)}" data-conv-id="${escapeHtml(c.convId)}" data-title="${escapeHtml(titleDisplay)}">${t('智能交接')}</button>
               <button class="btn small conv-copy-md" data-file="${escapeHtml(c.file)}">${t('复制 MD')}</button>
               <button class="btn small conv-export-md" data-file="${escapeHtml(c.file)}">MD</button>
               <button class="btn small conv-export-json" data-file="${escapeHtml(c.file)}">JSON</button>
@@ -447,6 +468,22 @@ export async function renderConversationsPage({ state, el, langIsEn, runWithSpin
         if (selectAll) selectAll.checked = rows.length > 0 && rows.every(c => state.convSelected.has(c.file));
         syncSelectionUi();
       };
+    }
+    for (const btn of box.querySelectorAll('.conv-xray')) {
+      btn.onclick = () => openHandoffDrawer({
+        convId: btn.dataset.convId,
+        file: btn.dataset.file,
+        title: btn.dataset.title,
+        tab: 'xray',
+      });
+    }
+    for (const btn of box.querySelectorAll('.conv-handoff')) {
+      btn.onclick = () => openHandoffDrawer({
+        convId: btn.dataset.convId,
+        file: btn.dataset.file,
+        title: btn.dataset.title,
+        tab: 'handoff',
+      });
     }
     for (const btn of box.querySelectorAll('.conv-copy-md')) {
       btn.onclick = () => runWithSpinner(null, () => runExport([btn.dataset.file], 'markdown', 'clipboard'));

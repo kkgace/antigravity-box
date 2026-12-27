@@ -1553,3 +1553,16 @@ body.tray-body { background: var(--bg); padding: 14px; overflow-y: auto; display
   gap: 8px;
   flex-wrap: wrap;
 }
+.statusline-preview-box {
+  margin: 4px 0 0;
+  padding: 9px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-card-2);
+  color: var(--fg);
+  font-family: ui-monospace, 'Cascadia Code', Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-x: auto;
+  white-space: pre;
+}
