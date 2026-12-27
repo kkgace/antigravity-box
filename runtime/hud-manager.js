@@ -499,6 +499,22 @@ export class AntigravityHudManager {
     return handled;
   }
 
+  dispatchExportResult(result) {
+    if (!result || typeof result !== 'object') return false;
+    let handled = false;
+    for (const instance of this.instances.values()) {
+      if (result.paneSlotId && instance.paneSlotId && instance.paneSlotId !== result.paneSlotId) {
+        continue;
+      }
+      if (!result.conversationId || instance.getCurrentConvId() === result.conversationId) {
+        if (instance.handleExportResult?.(result)) {
+          handled = true;
+        }
+      }
+    }
+    return handled;
+  }
+
   state() {
     return {
       active: this.active,
@@ -588,6 +604,7 @@ export class AntigravityHudManager {
     reconcileMounts: (views) => manager.reconcileMounts(views),
     syncAllSessions: () => manager.syncAllSessions(),
     dispatchMetrics: (metrics) => manager.dispatchMetrics(metrics),
+    dispatchExportResult: (result) => manager.dispatchExportResult(result),
     setLanguage: (mode) => manager.setLanguage(mode),
     setEnabled: (enabled) => manager.setEnabled(enabled),
     setRouteExcluded: (excluded) => manager.setRouteExcluded(excluded),

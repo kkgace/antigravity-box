@@ -376,3 +376,26 @@ body.tray-body { background: var(--bg); padding: 14px; overflow-y: auto; display
 .qh-legend .qh-five { background: var(--accent); }
 .qh-legend .qh-weekly { background: var(--good); }
 .qh-legend .qh-range { margin-left: auto; color: var(--fg-faint); }
+
+/* P0-1 会话全文检索与可读导出 */
+.conv-toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.conv-export-bar {
+  display: flex; gap: 10px; align-items: center; flex-wrap: wrap;
+  margin-top: 10px; padding: 8px 10px; border-radius: 8px;
+  background: var(--bg-card-2); border: 1px solid var(--border); font-size: 12px;
+}
+.conv-opt-label { display: inline-flex; align-items: center; gap: 5px; color: var(--fg-muted); cursor: pointer; user-select: none; }
+.conv-title-cell { max-width: 420px; }
+.conv-title-line { font-weight: 500; color: var(--fg); word-break: break-word; }
+.conv-meta-line { font-size: 11px; color: var(--fg-faint); margin-top: 2px; display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.conv-snippet {
+  margin-top: 4px; font-size: 11.5px; line-height: 1.45; color: var(--fg-muted);
+  background: var(--bg-card-2); border-left: 2px solid var(--accent); padding: 3px 7px; border-radius: 4px;
+  word-break: break-word;
+}
+.conv-snippet mark {
+  background: var(--accent-soft); color: var(--accent); font-weight: 600; padding: 0 2px; border-radius: 3px;
+}
+.conv-actions { display: flex; gap: 5px; align-items: center; flex-wrap: nowrap; white-space: nowrap; }
+.conv-toast { font-size: 12px; color: var(--good); font-weight: 500; }
+.conv-toast.err { color: var(--bad, #d93025); }

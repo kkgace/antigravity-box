@@ -4,7 +4,11 @@
  * 绝不改写 Antigravity 安装文件。
  */
 import { mkdir } from 'node:fs/promises';
+import { join } from 'node:path';
+import { clipboard } from 'electron';
 import { Controller, type ConnectedRemoteRpcTarget, type RemoteSessionState } from '../core/controller.js';
+import { exportConversationsFromDir } from '../core/conversation-export.js';
+import type { HudExportRequest, HudExportResult } from '../core/hud/types.js';
 import { resolveInitialRuntimeLanguage, resolveLocale, setActiveLocale } from '../core/i18n.js';
 import { getConfigStore, type ConfigStore } from './config-store.js';
 
@@ -78,6 +82,7 @@ export class HudService {
       configuredLanguage: initialLang.configuredLanguage,
       hudEnabled: prefs.hudEnabled !== false,
       skinEnabled: prefs.skinEnhance === true,
+      onHudExportConversation: (req) => this.handleHudExportConversation(req),
       onStatus: this.handleStatus,
     });
     this.controller = controller;
@@ -130,6 +135,41 @@ export class HudService {
   /** 计费配置变化后通知所有 HUD 页面刷新显示。 */
   async refreshHudForPricingChange(): Promise<void> {
     await this.controller?.refreshHudForPricingChange().catch(() => {});
+  }
+
+  /** HUD 快捷导出回调：在主进程只读提取当前会话并写入系统剪贴板，不阻塞聊天页。 */
+  private async handleHudExportConversation(req: HudExportRequest): Promise<HudExportResult> {
+    try {
+      const prefs = await this.configStore.readRuntimePreferences().catch(() => ({} as Record<string, unknown>));
+      const redactPrivacy = prefs.privacyMaskEnabled === true;
+      const conversationsDir = join(this.geminiDir, 'antigravity', 'conversations');
+      const result = await exportConversationsFromDir(conversationsDir, [req.conversationId], {
+        format: req.format === 'json' ? 'json' : 'markdown',
+        includeThinking: true,
+        collapseToolOutput: true,
+        includeSubagents: true,
+        redactPrivacy,
+      });
+      clipboard.writeText(result.content);
+      return {
+        ok: true,
+        conversationId: req.conversationId,
+        paneSlotId: req.paneSlotId,
+        requestId: req.requestId,
+        format: result.format,
+        turnCount: result.turnCount,
+        subagentCount: result.subagentCount,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        conversationId: req.conversationId,
+        paneSlotId: req.paneSlotId,
+        requestId: req.requestId,
+        format: req.format,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
   }
 
   getRemoteSessionsSnapshot(nowMs = Date.now()): RemoteSessionState[] {

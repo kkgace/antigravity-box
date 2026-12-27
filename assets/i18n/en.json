@@ -2058,6 +2058,11 @@
     "remoteObservedDur": "Observed {dur}",
     "remoteUnbridgedNote": "Remote SSH conversation (telemetry unavailable); showing live page state and local timer",
     "remoteStaleNote": "Remote connection interrupted; showing last snapshot",
-    "statusRemoteUnbridged": "Remote timing"
+    "statusRemoteUnbridged": "Remote timing",
+    "exportBtnLabel": "Export current conversation Markdown to clipboard",
+    "exportBtnText": "Export",
+    "exportBtnBusy": "Exporting…",
+    "exportBtnCopied": "Copied",
+    "exportBtnFailed": "Failed"
   }
 }

@@ -90,6 +90,11 @@ export const HUD_I18N = {
     remoteUnbridgedNote: '远程 SSH 对话（暂未获取远端遥测），展示页面实时状态与本地计时',
     remoteStaleNote: '远程数据连接中断，沿用最近快照',
     statusRemoteUnbridged: '远程计时中',
+    exportBtnLabel: '导出当前会话 Markdown 到剪贴板',
+    exportBtnText: '导出',
+    exportBtnBusy: '导出中…',
+    exportBtnCopied: '已复制',
+    exportBtnFailed: '失败',
   },
   en: {
     toolbarLabel: 'Antigravity Conversation Telemetry Bar',
@@ -180,6 +185,11 @@ export const HUD_I18N = {
     remoteUnbridgedNote: 'Remote SSH conversation (telemetry unavailable); showing live page state and local timer',
     remoteStaleNote: 'Remote connection interrupted; showing last snapshot',
     statusRemoteUnbridged: 'Remote timing',
+    exportBtnLabel: 'Export current conversation Markdown to clipboard',
+    exportBtnText: 'Export',
+    exportBtnBusy: 'Exporting…',
+    exportBtnCopied: 'Copied',
+    exportBtnFailed: 'Failed',
   },
 };
 

@@ -5,6 +5,8 @@ import type {
   ConversationHudMetrics,
   HudActivityPhase,
   HudClientEvent,
+  HudExportRequest,
+  HudExportResult,
   HudPaneKind,
   ICdpHudBridge,
   ParsedExecutorMetadata,
@@ -136,6 +138,7 @@ export class CdpHudBridge implements ICdpHudBridge {
   private readonly lastRemotePollStartedAtByTarget = new Map<string, number>();
   private sequenceCounter = Date.now();
   private readonly basePollIntervalMs: number;
+  private exportHandler: ((req: HudExportRequest) => Promise<HudExportResult>) | null = null;
   private disposed = false;
 
   constructor(options?: {
@@ -144,6 +147,7 @@ export class CdpHudBridge implements ICdpHudBridge {
     conversationsDir?: string;
     stateDir?: string;
     pollIntervalMs?: number;
+    onExportConversation?: (req: HudExportRequest) => Promise<HudExportResult>;
   }) {
     this.engine =
       options?.engine ??
@@ -154,6 +158,11 @@ export class CdpHudBridge implements ICdpHudBridge {
       });
     const interval = options?.pollIntervalMs ?? 250;
     this.basePollIntervalMs = interval;
+    this.exportHandler = options?.onExportConversation ?? null;
+  }
+
+  public setExportHandler(handler: ((req: HudExportRequest) => Promise<HudExportResult>) | null): void {
+    this.exportHandler = handler;
   }
 
   private clearPollTimer(): void {
@@ -569,12 +578,27 @@ export class CdpHudBridge implements ICdpHudBridge {
     } catch {
       return;
     }
-    if (!parsed || typeof parsed !== 'object' || !['SESSION_ATTACHED', 'MODEL_CHANGED', 'STREAMING_CHANGED', 'REQUEST_REFRESH', 'SESSION_DETACHED'].includes(parsed.type)) return;
+    if (!parsed || typeof parsed !== 'object' || !['SESSION_ATTACHED', 'MODEL_CHANGED', 'STREAMING_CHANGED', 'REQUEST_REFRESH', 'SESSION_DETACHED', 'EXPORT_CONVERSATION'].includes(parsed.type)) return;
 
     for (const handler of this.clientEventHandlers) {
       try {
         handler(parsed);
       } catch {}
+    }
+
+    if (parsed.type === 'EXPORT_CONVERSATION') {
+      const conversationId = String(parsed.conversationId || '').trim();
+      const paneSlotId = String(parsed.paneSlotId || parsed.cascadeId || '').trim() || undefined;
+      const format = parsed.format === 'json' ? 'json' : 'markdown';
+      const requestId = typeof parsed.requestId === 'string' ? parsed.requestId.slice(0, 64) : undefined;
+      void this.handleExportConversation({
+        targetId,
+        conversationId,
+        paneSlotId,
+        format,
+        requestId,
+      });
+      return;
     }
 
     const cascadeId = String(parsed.cascadeId || 'default-pane');
@@ -1424,6 +1448,61 @@ export class CdpHudBridge implements ICdpHudBridge {
         .filter(([, target]) => target.sourceKind !== 'remote')
         .map(([targetId]) => this.pushMetricsToTarget(targetId, metrics))
     );
+  }
+
+  private async handleExportConversation(req: HudExportRequest): Promise<void> {
+    if (this.disposed) return;
+    let result: HudExportResult;
+    if (!req.conversationId) {
+      result = {
+        ok: false,
+        conversationId: '',
+        paneSlotId: req.paneSlotId,
+        requestId: req.requestId,
+        format: req.format,
+        error: 'missing conversation id',
+      };
+    } else if (!this.exportHandler) {
+      result = {
+        ok: false,
+        conversationId: req.conversationId,
+        paneSlotId: req.paneSlotId,
+        requestId: req.requestId,
+        format: req.format,
+        error: 'export handler unavailable',
+      };
+    } else {
+      try {
+        result = await this.exportHandler(req);
+      } catch (err) {
+        result = {
+          ok: false,
+          conversationId: req.conversationId,
+          paneSlotId: req.paneSlotId,
+          requestId: req.requestId,
+          format: req.format,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    }
+    await this.pushExportResultToTarget(req.targetId, result);
+  }
+
+  private async pushExportResultToTarget(targetId: string, result: HudExportResult): Promise<boolean> {
+    const target = this.targets.get(targetId);
+    if (!target) return false;
+    const contextId = target.getContextId();
+    if (typeof contextId !== 'number' || !Number.isSafeInteger(contextId) || contextId <= 0) return false;
+    const serialized = JSON.stringify(result);
+    try {
+      const accepted = await target.cdp.evaluate(
+        `((r) => Boolean(globalThis.__GRAVITYBOX_HUD_V1__?.dispatchExportResult?.(r)))(${serialized})`,
+        contextId,
+      );
+      return Boolean(accepted);
+    } catch {
+      return false;
+    }
   }
 
   private async pushMetricsToTarget(

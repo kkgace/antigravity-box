@@ -471,7 +471,37 @@ export type HudClientEvent =
       runningSubagentCount?: number;
       childConversationIds?: string[];
       timestamp: number;
+    }
+  | {
+      type: 'EXPORT_CONVERSATION';
+      conversationId: string;
+      cascadeId: string;
+      paneSlotId?: string;
+      paneKind?: HudPaneKind;
+      sessionRevision?: number;
+      format?: 'markdown' | 'json';
+      requestId?: string;
+      timestamp: number;
     };
+
+export interface HudExportRequest {
+  targetId: string;
+  conversationId: string;
+  paneSlotId?: string;
+  format: 'markdown' | 'json';
+  requestId?: string;
+}
+
+export interface HudExportResult {
+  ok: boolean;
+  conversationId: string;
+  paneSlotId?: string;
+  requestId?: string;
+  format?: 'markdown' | 'json';
+  turnCount?: number;
+  subagentCount?: number;
+  error?: string;
+}
 
 /** CDP 桥接器接口 */
 export interface ICdpHudBridge {

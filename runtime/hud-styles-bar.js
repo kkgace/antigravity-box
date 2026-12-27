@@ -172,6 +172,73 @@ export const HUD_STYLES_BAR_CSS = `
   opacity: 0.85;
 }
 
+.hud-action-btn.hud-export-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 5.5px;
+  background-color: var(--hud-bg);
+  border: 1px solid var(--hud-border);
+  color: var(--hud-text-secondary);
+  font-family: "Google Sans Text", "Google Sans", -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  outline: none;
+  pointer-events: auto;
+  user-select: none;
+  -webkit-user-select: none;
+  flex-shrink: 0;
+  box-sizing: border-box;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease, transform 90ms ease;
+}
+
+.hud-action-btn.hud-export-btn:hover {
+  background-color: var(--hud-bg-hover);
+  border-color: var(--hud-border-hover);
+  color: var(--hud-text-primary);
+}
+
+.hud-action-btn.hud-export-btn:active {
+  background-color: var(--hud-bg-active);
+  transform: scale(0.97);
+}
+
+.hud-action-btn.hud-export-btn.is-busy {
+  opacity: 0.7;
+  cursor: progress;
+}
+
+.hud-action-btn.hud-export-btn.is-copied {
+  color: var(--hud-accent-green, #34a853);
+  border-color: var(--hud-accent-green, #34a853);
+}
+
+.hud-action-btn.hud-export-btn.is-failed {
+  color: var(--hud-accent-red, #ea4335);
+  border-color: var(--hud-accent-red, #ea4335);
+}
+
+.hud-export-icon {
+  width: 11px;
+  height: 11px;
+  flex-shrink: 0;
+  opacity: 0.85;
+}
+
+@container hud (max-width: 460px) {
+  .hud-export-text {
+    display: none;
+  }
+  .hud-action-btn.hud-export-btn {
+    padding: 0 5px;
+  }
+}
+
 /* 上下文常驻胶囊左侧压缩次数徽章 (0 次隐藏，1 实心品牌蓝 / 2 实心琥珀 / 3+ 实心正红，数字统一纯白) */
 .hud-compaction-badge {
   display: inline-flex;

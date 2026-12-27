@@ -2,7 +2,8 @@
  * AntigravityBox — IPC 命令路由器（Electron 主进程）。
  * 统一将渲染层请求分发到 Backend 与 HudService，所有异常均脱敏后返回，绝不泄漏明文凭证或本机绝对路径。
  */
-import { app, BrowserWindow, dialog } from 'electron';
+import { writeFile } from 'node:fs/promises';
+import { app, BrowserWindow, clipboard, dialog } from 'electron';
 import { Backend } from './backend.js';
 import { HudService } from './hud.js';
 import { sanitizeError } from '../core/files.js';
@@ -18,7 +19,7 @@ import {
   handleAccountScanLocal,
   type AccountTransferDialogHost,
 } from './ipc-account-guards.js';
-import { redactWindowsPaths } from './security.js';
+import { redactWindowsPaths, sanitizeExportPayload } from './security.js';
 
 type Handler = (payload: any) => Promise<Record<string, unknown>>;
 
@@ -186,6 +187,93 @@ export function createRouter(backend: Backend, hud?: HudService, hooks: RouterHo
     // AntigravityBox 扩展 — 会话库浏览（只读，指标脱敏）。
     conversations_list: async () => backend.conversationOverview(),
     conversations_events: async (p) => ({ events: await backend.conversationEvents(String(p?.file ?? '')) }),
+    conversations_search: async (p) => {
+      const search = await backend.searchConversations({
+        query: typeof p?.query === 'string' ? p.query : '',
+        model: typeof p?.model === 'string' ? p.model : undefined,
+        sinceTs: typeof p?.sinceTs === 'number' && Number.isFinite(p.sinceTs) ? p.sinceTs : undefined,
+        untilTs: typeof p?.untilTs === 'number' && Number.isFinite(p.untilTs) ? p.untilTs : undefined,
+        hasSubagents:
+          p?.hasSubagents === true || p?.hasSubagents === false ||
+          p?.hasSubagents === 'only' || p?.hasSubagents === 'none' || p?.hasSubagents === 'all'
+            ? p.hasSubagents
+            : 'all',
+        limit: typeof p?.limit === 'number' && Number.isFinite(p.limit) ? p.limit : 50,
+        offset: typeof p?.offset === 'number' && Number.isFinite(p.offset) ? p.offset : 0,
+        sync: p?.sync !== false,
+      });
+      return { search };
+    },
+    conversations_export: async (p) => {
+      // 安全守卫（C-01/H-01/M-02）：严禁渲染进程传任意目标落盘路径
+      if (
+        p &&
+        typeof p === 'object' &&
+        ('path' in p || 'filePath' in p || 'outputPath' in p || 'targetPath' in p || 'savePath' in p || 'dest' in p || 'destination' in p)
+      ) {
+        throw new Error('renderer cannot specify output path');
+      }
+      const files: string[] = Array.isArray(p?.files)
+        ? p.files.map((item: unknown) => String(item ?? ''))
+        : (typeof p?.file === 'string' && p.file.trim() ? [p.file] : []);
+      const format = p?.format === 'json' ? 'json' : 'markdown';
+      const result = await backend.exportConversations(files, {
+        format,
+        includeThinking: p?.includeThinking !== false,
+        collapseToolOutput: p?.collapseToolOutput !== false,
+        includeSubagents: p?.includeSubagents !== false,
+        redactPrivacy: p?.redactPrivacy === true,
+      });
+
+      const mode = p?.mode === 'save' || p?.mode === 'clipboard' ? p.mode : 'return';
+      if (mode === 'clipboard') {
+        clipboard.writeText(result.content);
+        return {
+          copied: true,
+          format: result.format,
+          suggestedFileName: result.suggestedFileName,
+          conversationCount: result.conversationCount,
+          subagentCount: result.subagentCount,
+          turnCount: result.turnCount,
+          degraded: result.degraded,
+          warnings: result.warnings,
+        };
+      }
+      if (mode === 'save') {
+        const checked = sanitizeExportPayload(result.suggestedFileName, result.content);
+        if (!checked.ok) throw new Error(checked.error);
+        const target = hooks.getDialogTarget?.() ?? BrowserWindow.getFocusedWindow() ?? undefined;
+        const filters = result.format === 'json'
+          ? [{ name: 'JSON', extensions: ['json'] }]
+          : [{ name: 'Markdown', extensions: ['md'] }];
+        const dlgOpts = { defaultPath: checked.fileName, filters };
+        const dlgRes = target ? await dialog.showSaveDialog(target, dlgOpts) : await dialog.showSaveDialog(dlgOpts);
+        if (dlgRes.canceled || !dlgRes.filePath) {
+          return {
+            saved: false,
+            canceled: true,
+            format: result.format,
+            suggestedFileName: checked.fileName,
+            conversationCount: result.conversationCount,
+            subagentCount: result.subagentCount,
+            turnCount: result.turnCount,
+          };
+        }
+        await writeFile(dlgRes.filePath, checked.content, 'utf8');
+        return {
+          saved: true,
+          canceled: false,
+          format: result.format,
+          suggestedFileName: checked.fileName,
+          conversationCount: result.conversationCount,
+          subagentCount: result.subagentCount,
+          turnCount: result.turnCount,
+          degraded: result.degraded,
+          warnings: result.warnings,
+        };
+      }
+      return { ...result };
+    },
 
     // AntigravityBox 扩展 — 配额历史（总览页 24h/7d 曲线）。
     quota_history: async (p) => backend.quotaHistory(Number(p?.hours ?? 24)),

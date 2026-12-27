@@ -55,6 +55,16 @@ import type { LaunchOptions } from '../windows/lifecycle.js';
 import type { RemoteSessionState } from '../core/controller.js';
 import { getConfigStore, type ConfigStore } from './config-store.js';
 import { redactWindowsPaths } from './security.js';
+import {
+  exportConversationsFromDir,
+  type ConversationExportOptions,
+  type ConversationExportResult,
+} from '../core/conversation-export.js';
+import {
+  ConversationSearchIndex,
+  type ConversationSearchQuery,
+  type ConversationSearchResponse,
+} from '../core/conversation-search.js';
 
 function formatResetTime(resetTime: number | string | null | undefined): string {
   if (!resetTime) return '';
@@ -120,6 +130,7 @@ export class Backend {
   switchService: AccountSwitchService;
   maintenance: CacheMaintenance;
   oauthLogin: GoogleAccountLogin;
+  readonly conversationSearchIndex: ConversationSearchIndex;
   private readonly credentialProtector?: CredentialProtector;
   private probeCache: { at: number; value: Awaited<ReturnType<AccountsManager['probeLiveLanguageServer']>> } | null = null;
   private identityProbeCache: { at: number; value: Awaited<ReturnType<AccountsManager['probeLiveLanguageServer']>> } | null = null;
@@ -190,6 +201,7 @@ export class Backend {
       },
     );
     this.oauthLogin = new GoogleAccountLogin((token, signal) => this.accountsManager.addAccountFromOAuth(token, signal));
+    this.conversationSearchIndex = new ConversationSearchIndex(join(this.stateDir, 'conversation-search-fts.sqlite'));
 
     // 将实测配额观察回写进配额周期快照库（供等效估算与周期基准参考）
     this.accountsManager.setOnLiveQuotaObserved((event) => {
@@ -935,6 +947,24 @@ export class Backend {
     return this.usageManager.conversationEvents(file);
   }
 
+  /** 返回当前通道对应的官方只读 conversations 目录。 */
+  getConversationsDir(): string {
+    return join(this.geminiDir, this.target.dataDirectoryName, 'conversations');
+  }
+
+  /** AntigravityBox 扩展 — 会话全文检索（派生 FTS5 增量索引，只读官方 .db）。 */
+  async searchConversations(options: ConversationSearchQuery = {}): Promise<ConversationSearchResponse> {
+    return this.conversationSearchIndex.search(options, this.getConversationsDir());
+  }
+
+  /** AntigravityBox 扩展 — 单会话/批量只读导出为 Markdown 或 JSON（含嵌套子代理与隐私脱敏）。 */
+  async exportConversations(
+    filesOrIds: readonly string[],
+    options: Partial<ConversationExportOptions> = {},
+  ): Promise<ConversationExportResult> {
+    return exportConversationsFromDir(this.getConversationsDir(), filesOrIds, options);
+  }
+
   async maintenanceScan(options?: { retentionDays?: number }) {
     return this.maintenance.scan(options);
   }
@@ -1022,6 +1052,7 @@ export class Backend {
 
   /** 应用退出前优雅关闭长驻账本和 OAuth 登录回调。 */
   async shutdown(): Promise<void> {
+    this.conversationSearchIndex.close();
     await this.oauthLogin.close().catch(() => {});
     await this.usageManager.shutdown(3000).catch(() => {});
   }

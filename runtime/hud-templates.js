@@ -50,6 +50,16 @@ export function buildHudShellHtml({ locale, t }) {
             </svg>
             <span class="capsule-text" id="hud-txt-context">0%</span>
           </button>
+
+          <span class="hud-seg-sep hud-export-sep" aria-hidden="true"></span>
+
+          <!-- 快捷动作: 导出当前会话 Markdown 到剪贴板 -->
+          <button type="button" class="hud-action-btn hud-export-btn" id="hud-btn-export" aria-label="${t('exportBtnLabel')}" title="${t('exportBtnLabel')}">
+            <svg class="hud-export-icon" viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M8 2.2v7.2m0 0L5.2 6.6M8 9.4l2.8-2.8M3 11.2v1.3c0 .7.6 1.3 1.3 1.3h7.4c.7 0 1.3-.6 1.3-1.3v-1.3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span class="hud-export-text" id="hud-txt-export">${t('exportBtnText')}</span>
+          </button>
         </div>
       </div>
 

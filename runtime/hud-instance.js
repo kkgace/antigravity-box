@@ -137,6 +137,9 @@ export class HudInstance {
     this.frozenClockSnapshot = null;
     this.settledIdleTurnState = null;
     this.streamResumeAtMs = 0;
+    this.exportState = 'idle';
+    this.exportResetTimer = null;
+    this.pendingExportRequestId = null;
     this.lastMetrics = createDefaultMetrics('default', 0);
   }
 
@@ -257,6 +260,7 @@ export class HudInstance {
     if (this.lastMetrics && this.shadow) {
       this.applyMetricsToDom(this.lastMetrics);
     }
+    this.syncExportButtonDom();
   }
 
   readRootCssVar(name) {
@@ -645,7 +649,88 @@ export class HudInstance {
     hudInstanceCleanupListeners(this);
   }
 
+  syncExportButtonDom() {
+    const btn = this.getShadowEl('#hud-btn-export');
+    const txt = this.getShadowEl('#hud-txt-export');
+    if (!btn) return;
+    const label = this.t('exportBtnLabel');
+    btn.setAttribute?.('aria-label', label);
+    btn.setAttribute?.('title', label);
+    btn.classList?.toggle?.('is-busy', this.exportState === 'busy');
+    btn.classList?.toggle?.('is-copied', this.exportState === 'copied');
+    btn.classList?.toggle?.('is-failed', this.exportState === 'failed');
+    if (txt) {
+      const nextText =
+        this.exportState === 'busy'
+          ? this.t('exportBtnBusy')
+          : this.exportState === 'copied'
+          ? this.t('exportBtnCopied')
+          : this.exportState === 'failed'
+          ? this.t('exportBtnFailed')
+          : this.t('exportBtnText');
+      if (txt.textContent !== nextText) {
+        txt.textContent = nextText;
+      }
+    }
+  }
+
+  handleExportClick(event) {
+    event?.stopPropagation?.();
+    if (!this.currentConvId || this.exportState === 'busy') return;
+    if (this.exportResetTimer) {
+      clearTimeout(this.exportResetTimer);
+      this.exportResetTimer = null;
+    }
+    const requestId = `exp-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    this.pendingExportRequestId = requestId;
+    this.exportState = 'busy';
+    this.syncExportButtonDom();
+    this.emitBridgeEvent('EXPORT_CONVERSATION', { format: 'markdown', requestId });
+    this.exportResetTimer = setTimeout(() => {
+      if (this.exportState === 'busy' && this.pendingExportRequestId === requestId) {
+        this.pendingExportRequestId = null;
+        this.exportState = 'failed';
+        this.syncExportButtonDom();
+        this.exportResetTimer = setTimeout(() => {
+          this.exportResetTimer = null;
+          this.exportState = 'idle';
+          this.syncExportButtonDom();
+        }, 2000);
+      }
+    }, 6000);
+  }
+
+  handleExportResult(result) {
+    if (!result || typeof result !== 'object') return false;
+    if (
+      this.pendingExportRequestId &&
+      result.requestId &&
+      result.requestId !== this.pendingExportRequestId
+    ) {
+      return false;
+    }
+    if (this.exportResetTimer) {
+      clearTimeout(this.exportResetTimer);
+      this.exportResetTimer = null;
+    }
+    this.pendingExportRequestId = null;
+    this.exportState = result.ok ? 'copied' : 'failed';
+    this.syncExportButtonDom();
+    this.exportResetTimer = setTimeout(() => {
+      this.exportResetTimer = null;
+      this.exportState = 'idle';
+      this.syncExportButtonDom();
+    }, 2200);
+    return true;
+  }
+
   dispose() {
+    if (this.exportResetTimer) {
+      clearTimeout(this.exportResetTimer);
+      this.exportResetTimer = null;
+    }
+    this.pendingExportRequestId = null;
+    this.exportState = 'idle';
     if (this.currentConvId) {
       this.emitBridgeEvent('SESSION_DETACHED');
     }
