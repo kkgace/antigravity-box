@@ -799,6 +799,7 @@ if (!gotLock) {
     };
     void backend.config().then(async (cfg) => {
       applyRuntimePreferences(cfg);
+      await backend?.syncLocalMcpOnStartup().catch(() => {});
       await maybeAutoLaunchAntigravity(cfg);
     }).catch(() => {});
 

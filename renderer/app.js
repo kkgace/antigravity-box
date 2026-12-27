@@ -1302,9 +1302,26 @@ async function renderSettings() {
   let hud = { mode: 'off', message: '', windows: 0, hudEnabled: false };
   let proxyInfo = cfg.proxy ?? { mode: 'off', manualUrl: '', effectiveUrl: null };
   let skinInfo = { installed: false, pluginDirName: 'agbox-google-theme', installPath: '', version: null, skinEnhance: Boolean(cfg.skinEnhance), bootSplash: cfg.bootSplash !== false };
+  let mcpInfo = {
+    enabled: cfg.localMcpEnabled === true,
+    running: false,
+    host: '127.0.0.1',
+    port: Number(cfg.localMcpPort ?? 17891),
+    endpoint: `http://127.0.0.1:${Number(cfg.localMcpPort ?? 17891)}/mcp`,
+    tokenConfigured: false,
+    tokenMasked: '',
+    globalInstalled: false,
+    globalConfigDisplayPath: '~/.gemini/config/mcp_config.json',
+    tools: ['search_conversations', 'get_conversation_excerpt', 'get_quota_and_usage_summary'],
+    lastError: null,
+  };
   try { hud = await invoke('hud_status'); } catch {}
   try { proxyInfo = (await invoke('proxy_get')).proxy; } catch {}
   try { skinInfo = await invoke('skin_status'); } catch {}
+  try {
+    const mcpRes = await invoke('local_mcp_status');
+    if (mcpRes?.mcp) mcpInfo = mcpRes.mcp;
+  } catch {}
 
   const quotaInterval = Number(cfg.quotaRefreshIntervalMinutes ?? 0);
 
@@ -1545,6 +1562,54 @@ async function renderSettings() {
         <button class="btn small primary" id="cfg-webhook-save">${t('保存 Webhook 配置')}</button>
         <button class="btn small" id="cfg-webhook-test">${t('测试推送（仅发送脱敏样例）')}</button>
         <span class="muted webhook-status-msg" id="cfg-webhook-status"></span>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="local-mcp-card-head">
+        <h2>${t('本地只读 MCP 服务')}</h2>
+        <span class="local-mcp-pill ${mcpInfo.running ? 'is-running' : 'is-stopped'}" id="cfg-local-mcp-badge">${mcpInfo.running ? t('运行中') : t('已关闭')}</span>
+      </div>
+      <div class="setting-row">
+        <div class="info">
+          <div class="title">${t('启用本地只读 MCP Server')}</div>
+          <div class="desc">${t('默认严格关闭；仅绑定 127.0.0.1 回环地址并强制随机 Bearer Token 鉴权，仅开放 3 个只读记忆与配额洞察工具（自动脱敏且限长 8K 字符）')}</div>
+        </div>
+        <label class="switch"><input type="checkbox" id="cfg-local-mcp-enabled" ${mcpInfo.enabled === true ? 'checked' : ''} /><span class="slider"></span></label>
+      </div>
+      <div class="setting-row">
+        <div class="info">
+          <div class="title">${t('监听地址与端口')}</div>
+          <div class="desc">
+            <code class="local-mcp-code" id="cfg-local-mcp-endpoint">${escapeHtml(mcpInfo.endpoint || `http://127.0.0.1:${mcpInfo.port || 17891}/mcp`)}</code>
+            <span class="muted" style="margin-left:8px;">${t('可用范围 1024-65535，仅本机可访问')}</span>
+          </div>
+        </div>
+        <div class="local-mcp-inline-ctrl">
+          <input type="number" id="cfg-local-mcp-port" min="1024" max="65535" step="1" value="${escapeHtml(String(mcpInfo.port || 17891))}" style="width:104px" />
+          <button class="btn small" id="cfg-local-mcp-port-save">${t('应用端口')}</button>
+        </div>
+      </div>
+      <div class="setting-row">
+        <div class="info">
+          <div class="title">${t('Bearer Token（DPAPI 加密保护）')}</div>
+          <div class="desc">
+            <code class="local-mcp-code" id="cfg-local-mcp-token">${escapeHtml(mcpInfo.tokenMasked || t('首次启用或复制配置时自动生成'))}</code>
+          </div>
+        </div>
+        <button class="btn small" id="cfg-local-mcp-rotate">${t('轮换 Token')}</button>
+      </div>
+      <div class="setting-row setting-row-stack">
+        <div class="info">
+          <div class="title">${t('客户端接入与全局 mcp_config.json')} · <span class="local-mcp-global-badge" id="cfg-local-mcp-global-badge">${mcpInfo.globalInstalled ? t('已写入全局配置') : t('未写入全局配置')}</span></div>
+          <div class="desc">${t('仅稀疏增删 mcpServers["antigravity-box-readonly"] 条目，完整保留其他 MCP 服务与未知字段，写入前自动生成可撤回备份')}（<code class="local-mcp-code">${escapeHtml(mcpInfo.globalConfigDisplayPath || '~/.gemini/config/mcp_config.json')}</code>）</div>
+        </div>
+        <div class="webhook-actions-row">
+          <button class="btn small primary" id="cfg-local-mcp-copy">${t('复制配置片段')}</button>
+          <button class="btn small" id="cfg-local-mcp-install">${t('一键写入全局 mcp_config.json')}</button>
+          <button class="btn small" id="cfg-local-mcp-remove" ${mcpInfo.globalInstalled ? '' : 'disabled'}>${t('一键移除')}</button>
+          <span class="muted webhook-status-msg" id="cfg-local-mcp-status">${mcpInfo.lastError ? `<span style="color:var(--bad)">${escapeHtml(mcpInfo.lastError)}</span>` : ''}</span>
+        </div>
       </div>
     </div>`;
 
@@ -1821,6 +1886,106 @@ async function renderSettings() {
   el('cfg-pricing-now').onclick = () => runWithSpinner('cfg-pricing-now', async () => {
     await invoke('pricing_sync_now');
     await refreshUsage();
+  });
+
+  const applyLocalMcpView = (nextMcp) => {
+    if (!nextMcp) return;
+    mcpInfo = nextMcp;
+    const badge = el('cfg-local-mcp-badge');
+    badge.textContent = nextMcp.running ? t('运行中') : t('已关闭');
+    badge.className = `local-mcp-pill ${nextMcp.running ? 'is-running' : 'is-stopped'}`;
+    el('cfg-local-mcp-enabled').checked = nextMcp.enabled === true;
+    el('cfg-local-mcp-port').value = String(nextMcp.port || 17891);
+    el('cfg-local-mcp-endpoint').textContent = nextMcp.endpoint || `http://127.0.0.1:${nextMcp.port || 17891}/mcp`;
+    el('cfg-local-mcp-token').textContent = nextMcp.tokenMasked || t('首次启用或复制配置时自动生成');
+    el('cfg-local-mcp-global-badge').textContent = nextMcp.globalInstalled ? t('已写入全局配置') : t('未写入全局配置');
+    el('cfg-local-mcp-remove').disabled = !nextMcp.globalInstalled;
+  };
+
+  const setLocalMcpStatusMsg = (text, kind = 'muted') => {
+    const box = el('cfg-local-mcp-status');
+    if (!box) return;
+    const color = kind === 'ok' ? 'var(--ok)' : kind === 'bad' ? 'var(--bad)' : 'var(--fg-muted)';
+    box.innerHTML = text ? `<span style="color:${color}">${escapeHtml(text)}</span>` : '';
+  };
+
+  el('cfg-local-mcp-enabled').onchange = async () => {
+    const sw = el('cfg-local-mcp-enabled');
+    const portVal = Number(el('cfg-local-mcp-port').value);
+    sw.disabled = true;
+    try {
+      const res = await invoke('local_mcp_set_enabled', { enabled: sw.checked, port: portVal });
+      applyLocalMcpView(res.mcp);
+      state.config = await invoke('config_get');
+      setLocalMcpStatusMsg(
+        res.mcp?.running ? `${t('本地只读 MCP 服务已启动')} (${res.mcp.endpoint})` : t('本地只读 MCP 服务已关闭'),
+        res.mcp?.running ? 'ok' : 'muted',
+      );
+    } catch (e) {
+      sw.checked = Boolean(mcpInfo.enabled);
+      setLocalMcpStatusMsg(e.message || t('操作失败:'), 'bad');
+    } finally {
+      sw.disabled = false;
+    }
+  };
+
+  el('cfg-local-mcp-port-save').onclick = () => runWithSpinner('cfg-local-mcp-port-save', async () => {
+    const portVal = Number(el('cfg-local-mcp-port').value);
+    try {
+      const res = await invoke('local_mcp_set_enabled', {
+        enabled: el('cfg-local-mcp-enabled').checked,
+        port: portVal,
+      });
+      applyLocalMcpView(res.mcp);
+      state.config = await invoke('config_get');
+      setLocalMcpStatusMsg(`${t('端口已更新为')} ${res.mcp?.port ?? portVal}`, 'ok');
+    } catch (e) {
+      setLocalMcpStatusMsg(e.message || t('保存失败'), 'bad');
+    }
+  });
+
+  el('cfg-local-mcp-rotate').onclick = () => runWithSpinner('cfg-local-mcp-rotate', async () => {
+    try {
+      const res = await invoke('local_mcp_rotate_token');
+      applyLocalMcpView(res.mcp);
+      setLocalMcpStatusMsg(t('Bearer Token 已轮换生效（如已写入外部客户端配置请重新复制或一键更新）'), 'ok');
+    } catch (e) {
+      setLocalMcpStatusMsg(e.message || t('操作失败:'), 'bad');
+    }
+  });
+
+  el('cfg-local-mcp-copy').onclick = () => runWithSpinner('cfg-local-mcp-copy', async () => {
+    try {
+      const res = await invoke('local_mcp_copy_snippet');
+      const updated = await invoke('local_mcp_status').catch(() => null);
+      if (updated?.mcp) applyLocalMcpView(updated.mcp);
+      setLocalMcpStatusMsg(`${t('MCP 配置片段已复制到剪贴板')} (${res.endpoint || ''})`, 'ok');
+    } catch (e) {
+      setLocalMcpStatusMsg(e.message || t('操作失败:'), 'bad');
+    }
+  });
+
+  el('cfg-local-mcp-install').onclick = () => runWithSpinner('cfg-local-mcp-install', async () => {
+    try {
+      const res = await invoke('local_mcp_install_global');
+      applyLocalMcpView(res.mcp);
+      setLocalMcpStatusMsg(`${t('已安全写入全局配置并创建可撤回备份')} (${res.displayPath || ''})`, 'ok');
+    } catch (e) {
+      setLocalMcpStatusMsg(e.message || t('操作失败:'), 'bad');
+    }
+  });
+
+  el('cfg-local-mcp-remove').onclick = () => runWithSpinner('cfg-local-mcp-remove', async () => {
+    try {
+      const res = await invoke('local_mcp_remove_global');
+      applyLocalMcpView(res.mcp);
+      setLocalMcpStatusMsg(
+        res.removed ? `${t('已从全局配置安全移除')} (${res.displayPath || ''})` : t('全局配置中未发现该条目'),
+        res.removed ? 'ok' : 'muted',
+      );
+    } catch (e) {
+      setLocalMcpStatusMsg(e.message || t('操作失败:'), 'bad');
+    }
   });
 }
 

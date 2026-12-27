@@ -7,7 +7,7 @@
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { sanitizeError } from '../core/files.js';
-import { appendQuotaSnapshot, readQuotaHistory } from '../core/quota-history.js';
+import { appendQuotaSnapshot, readQuotaHistory, type QuotaBurnRateEstimate } from '../core/quota-history.js';
 import {
   applicationTarget,
   detectInstalledChannels,
@@ -99,7 +99,29 @@ import type { CredentialProtector } from '../windows/dpapi.js';
 import { inspectProcessProxies } from '../windows/processes.js';
 import type { LaunchOptions } from '../windows/lifecycle.js';
 import type { RemoteSessionState } from '../core/controller.js';
-import { DEFAULT_PROMPT_PICKER_SHORTCUT, getConfigStore, type ConfigStore } from './config-store.js';
+import {
+  DEFAULT_LOCAL_MCP_PORT,
+  DEFAULT_PROMPT_PICKER_SHORTCUT,
+  getConfigStore,
+  type ConfigStore,
+} from './config-store.js';
+import {
+  LOCAL_MCP_BIND_HOST,
+  LOCAL_MCP_READONLY_TOOL_NAMES,
+  LocalMcpHttpServer,
+  buildMaskedMcpClientConfigSnippet,
+  buildMcpClientConfigSnippet,
+  generateLocalMcpToken,
+  inspectGlobalMcpConfigInstallation,
+  installToGlobalMcpConfig,
+  maskLocalMcpToken,
+  protectLocalMcpTokenForStorage,
+  removeFromGlobalMcpConfig,
+  unprotectLocalMcpTokenFromStorage,
+  validateLocalMcpPort,
+  type LocalMcpServerStatus,
+  type QuotaAndUsageSnapshotInput,
+} from '../core/local-mcp-server.js';
 import { redactWindowsPaths } from './security.js';
 import { PromptLibrary } from '../core/prompt-library.js';
 import {
@@ -205,6 +227,7 @@ export class Backend {
   readonly conversationSearchIndex: ConversationSearchIndex;
   readonly insightsCache = new InsightsReportCache();
   readonly promptLibrary: PromptLibrary;
+  readonly localMcpServer: LocalMcpHttpServer;
   private readonly credentialProtector?: CredentialProtector;
   private probeCache: { at: number; value: Awaited<ReturnType<AccountsManager['probeLiveLanguageServer']>> } | null = null;
   private identityProbeCache: { at: number; value: Awaited<ReturnType<AccountsManager['probeLiveLanguageServer']>> } | null = null;
@@ -212,12 +235,16 @@ export class Backend {
   private cachedAppVersion: string | null = null;
   private cachedRefreshIntervalMinutes = 0;
   private cachedWebhookUrlPlain = '';
+  private cachedLocalMcpTokenPlain = '';
+  private cachedLocalMcpEnabled = false;
+  private cachedLocalMcpPort = DEFAULT_LOCAL_MCP_PORT;
   private preferencesInitPromise: Promise<void>;
   private proxyInitPromise: Promise<void>;
   private customizationsWhitelist = new Map<string, InternalWhitelistEntry>();
   private customizationsWorkspaces = new Map<string, InternalWorkspaceRecord>();
   private webhookInitPromise: Promise<void>;
   private lastDoctorReport: DoctorReport | null = null;
+  private localMcpInitPromise: Promise<void>;
 
   /** 由 Electron 壳层注入的回调函数：实时更新统计或 HUD 刷新。 */
   onRuntimePreferencesChanged: (() => void) | null = null;
@@ -265,6 +292,25 @@ export class Backend {
         this.cachedWebhookUrlPlain = checked.ok && checked.normalizedUrl ? checked.normalizedUrl : '';
       } catch {
         this.cachedWebhookUrlPlain = '';
+      }
+    })();
+    this.cachedLocalMcpEnabled = initialPrefs.localMcpEnabled === true;
+    this.cachedLocalMcpPort = typeof initialPrefs.localMcpPort === 'number'
+      ? initialPrefs.localMcpPort
+      : DEFAULT_LOCAL_MCP_PORT;
+    this.localMcpInitPromise = (async () => {
+      try {
+        const stored = typeof initialPrefs.localMcpToken === 'string' ? initialPrefs.localMcpToken.trim() : '';
+        if (!stored) {
+          this.cachedLocalMcpTokenPlain = '';
+          return;
+        }
+        const plain = await unprotectLocalMcpTokenFromStorage(stored, {
+          protector: this.credentialProtector,
+        });
+        this.cachedLocalMcpTokenPlain = plain.length >= 16 ? plain : '';
+      } catch {
+        this.cachedLocalMcpTokenPlain = '';
       }
     })();
 
@@ -323,6 +369,12 @@ export class Backend {
     );
     this.oauthLogin = new GoogleAccountLogin((token, signal) => this.accountsManager.addAccountFromOAuth(token, signal));
     this.conversationSearchIndex = new ConversationSearchIndex(join(this.stateDir, 'conversation-search-fts.sqlite'));
+    this.localMcpServer = new LocalMcpHttpServer({
+      conversationsDir: () => this.getConversationsDir(),
+      searchIndex: this.conversationSearchIndex,
+      getQuotaAndUsageSnapshot: ({ range, insightsPeriod }) =>
+        this.buildZeroPiiQuotaAndUsageSnapshot({ range, insightsPeriod }),
+    });
 
     // 将实测配额观察回写进配额周期快照库（供等效估算与周期基准参考）
     this.accountsManager.setOnLiveQuotaObserved((event) => {
@@ -1084,6 +1136,8 @@ export class Backend {
       webhookHost: webhookConfigured ? extractWebhookHost(this.cachedWebhookUrlPlain) : '',
       webhookConfigured,
       webhookTemplate: typeof configured.webhookTemplate === 'string' ? configured.webhookTemplate : '',
+      localMcpEnabled: configured.localMcpEnabled === true,
+      localMcpPort: typeof configured.localMcpPort === 'number' ? configured.localMcpPort : DEFAULT_LOCAL_MCP_PORT,
       autoSwitch,
       autoRemotePricingSync: pricePrefs?.enabled === true,
       proxy,
@@ -1122,7 +1176,10 @@ export class Backend {
   async savePreferences(patch: Record<string, unknown>) {
     await this.ensurePreferencesReady();
     await this.webhookInitPromise;
+    await this.localMcpInitPromise;
     const normalizedPatch: Record<string, unknown> = { ...patch };
+    // 安全边界：禁止通过通用偏好接口写入或覆写本地 MCP Bearer Token
+    delete normalizedPatch.localMcpToken;
 
     if ('webhookTemplate' in normalizedPatch) {
       const tpl = typeof normalizedPatch.webhookTemplate === 'string' ? normalizedPatch.webhookTemplate : '';
@@ -1692,8 +1749,287 @@ export class Backend {
     });
   }
 
-  /** 应用退出前优雅关闭长驻账本、常驻 PowerShell Worker 和 OAuth 登录回调。 */
+  /** P2-2: 构建严格 Zero-PII 的配额与用量洞察快照（供本地只读 MCP `get_quota_and_usage_summary` 工具调用）。 */
+  private async buildZeroPiiQuotaAndUsageSnapshot(options: {
+    range: string;
+    insightsPeriod: 'week' | 'month' | '90d' | 'year';
+  }): Promise<QuotaAndUsageSnapshotInput> {
+    const [acctListRes, historyRes, insights, todayUsageRes] = await Promise.all([
+      this.accountList({ forceLive: false }).catch(() => null),
+      this.quotaHistory(48).catch(() => ({
+        points: [],
+        emails: [] as string[],
+        burnRates: {} as Record<string, { fiveHour: QuotaBurnRateEstimate | null; weekly: QuotaBurnRateEstimate | null }>,
+      })),
+      this.insightsReport({ period: options.insightsPeriod }),
+      options.range === 'today'
+        ? (this.usageSummary({ period: 'today' }).catch(() => null) as Promise<Record<string, any> | null>)
+        : Promise.resolve(null),
+    ]);
+
+    const accounts = Array.isArray(acctListRes?.accounts)
+      ? (acctListRes.accounts as Array<Record<string, unknown>>)
+      : [];
+    const active =
+      accounts.find((a) => a.id === acctListRes?.activeId) ?? accounts[0] ?? null;
+    const activeEmail = typeof active?.email === 'string' ? active.email : '';
+    const activeBurn = activeEmail ? historyRes.burnRates[activeEmail] : undefined;
+
+    const rawGroups = Array.isArray(active?.quotaGroups)
+      ? (active.quotaGroups as Array<Record<string, unknown>>)
+      : [];
+    const groups = rawGroups.map((g) => ({
+      displayName: typeof g.displayName === 'string' ? g.displayName : 'Quota Pool',
+      family: typeof g.key === 'string' ? g.key : undefined,
+      windows: Array.isArray(g.windows)
+        ? (g.windows as Array<Record<string, unknown>>).map((w) => {
+            const rem = typeof w.remaining === 'number' && Number.isFinite(w.remaining)
+              ? (w.remaining <= 1 ? Math.round(w.remaining * 1000) / 10 : Math.round(w.remaining * 10) / 10)
+              : null;
+            return {
+              period: typeof w.period === 'string' ? w.period : 'window',
+              remainingPct: rem,
+              resetCountdown: typeof w.resetCountdown === 'string' ? w.resetCountdown : '',
+            };
+          })
+        : [],
+    }));
+
+    let todayUsage: QuotaAndUsageSnapshotInput['todayUsage'] = null;
+    if (todayUsageRes) {
+      const s = (todayUsageRes.summary ?? todayUsageRes.selected?.summary ?? null) as Record<string, unknown> | null;
+      if (s) {
+        todayUsage = {
+          totalTokens: Number(s.totalTokens ?? s.total_tokens ?? 0) || 0,
+          requestCount: Number(s.requestCount ?? s.request_count ?? 0) || 0,
+          estimatedUsd: Number(s.estimatedUsd ?? s.estimated_usd ?? 0) || 0,
+          cacheHitRatePct: Number(s.cacheHitRate ?? 0) || 0,
+        };
+      }
+    }
+
+    return {
+      activeConfigured: Boolean(active),
+      savedAccountsCount: accounts.length,
+      subscriptionTier: typeof active?.subscription_tier === 'string' ? active.subscription_tier : 'UNKNOWN',
+      quotaLastUpdated: typeof active?.quota_last_updated === 'number' && active.quota_last_updated > 0
+        ? active.quota_last_updated
+        : null,
+      fiveHourRemainingPct: typeof active?.fiveHourRemaining === 'number' ? active.fiveHourRemaining : null,
+      weeklyRemainingPct: typeof active?.weeklyRemaining === 'number' ? active.weeklyRemaining : null,
+      resetCountdown: typeof active?.resetCountdown === 'string' ? active.resetCountdown : '',
+      groups,
+      burnRate: {
+        fiveHour: activeBurn?.fiveHour ?? null,
+        weekly: activeBurn?.weekly ?? null,
+      },
+      ...(todayUsage ? { todayUsage } : {}),
+      insights,
+    };
+  }
+
+  /** 确保本地只读 MCP 随机高熵 Token 已初始化并通过 DPAPI 落盘保护（绝不打印日志）。 */
+  private async ensureLocalMcpToken(): Promise<string> {
+    await this.ensurePreferencesReady();
+    await this.localMcpInitPromise;
+    if (this.cachedLocalMcpTokenPlain && this.cachedLocalMcpTokenPlain.length >= 16) {
+      return this.cachedLocalMcpTokenPlain;
+    }
+    const prefs = await this.configStore.readRuntimePreferences();
+    if (typeof prefs.localMcpToken === 'string' && prefs.localMcpToken.trim()) {
+      try {
+        const decrypted = await unprotectLocalMcpTokenFromStorage(prefs.localMcpToken.trim(), {
+          protector: this.credentialProtector,
+        });
+        if (decrypted.length >= 16) {
+          this.cachedLocalMcpTokenPlain = decrypted;
+          return decrypted;
+        }
+      } catch {
+        /* 无法解封时自动重新生成高熵令牌 */
+      }
+    }
+    const fresh = generateLocalMcpToken();
+    const protectedToken = await protectLocalMcpTokenForStorage(fresh, {
+      protector: this.credentialProtector,
+    });
+    await this.configStore.updateRuntimePreferences({ localMcpToken: protectedToken });
+    this.cachedLocalMcpTokenPlain = fresh;
+    return fresh;
+  }
+
+  /** 应用冷启动时若用户曾显式启用本地 MCP，则按持久化端口自动恢复监听（默认严格关闭）。 */
+  async syncLocalMcpOnStartup(): Promise<LocalMcpServerStatus> {
+    await this.ensurePreferencesReady();
+    await this.localMcpInitPromise;
+    const prefs = await this.configStore.readRuntimePreferences();
+    this.cachedLocalMcpEnabled = prefs.localMcpEnabled === true;
+    this.cachedLocalMcpPort = typeof prefs.localMcpPort === 'number'
+      ? prefs.localMcpPort
+      : DEFAULT_LOCAL_MCP_PORT;
+    if (this.cachedLocalMcpEnabled && !this.localMcpServer.isRunning) {
+      try {
+        const token = await this.ensureLocalMcpToken();
+        await this.localMcpServer.start({ port: this.cachedLocalMcpPort, token });
+      } catch {
+        // 端口被占用时不阻断主应用启动，状态面板会展示错误信息
+      }
+    }
+    return this.getLocalMcpStatus();
+  }
+
+  /** P2-2: 读取本地只读 MCP 服务状态（仅返回脱敏 Token 掩码，绝不暴露明文 Token）。 */
+  async getLocalMcpStatus(): Promise<LocalMcpServerStatus> {
+    await this.ensurePreferencesReady();
+    await this.localMcpInitPromise;
+    const prefs = await this.configStore.readRuntimePreferences();
+    this.cachedLocalMcpEnabled = prefs.localMcpEnabled === true;
+    this.cachedLocalMcpPort = typeof prefs.localMcpPort === 'number'
+      ? prefs.localMcpPort
+      : DEFAULT_LOCAL_MCP_PORT;
+
+    const activePort = this.localMcpServer.isRunning ? this.localMcpServer.port : this.cachedLocalMcpPort;
+    const globalCheck = await inspectGlobalMcpConfigInstallation({ geminiDir: this.geminiDir }).catch(() => ({
+      installed: false,
+      displayPath: '~/.gemini/config/mcp_config.json',
+      configuredUrl: null,
+    }));
+
+    return {
+      enabled: this.cachedLocalMcpEnabled,
+      running: this.localMcpServer.isRunning,
+      host: LOCAL_MCP_BIND_HOST,
+      port: activePort,
+      endpoint: `http://${LOCAL_MCP_BIND_HOST}:${activePort}/mcp`,
+      tokenConfigured: Boolean(this.cachedLocalMcpTokenPlain),
+      tokenMasked: maskLocalMcpToken(this.cachedLocalMcpTokenPlain),
+      globalInstalled: globalCheck.installed,
+      globalConfigDisplayPath: globalCheck.displayPath,
+      tools: LOCAL_MCP_READONLY_TOOL_NAMES,
+      lastError: this.localMcpServer.error,
+    };
+  }
+
+  /** P2-2: 启停本地只读 MCP Server 或更新监听端口（严格仅绑定 127.0.0.1）。 */
+  async setLocalMcpEnabled(enabled: boolean, portInput?: number): Promise<LocalMcpServerStatus> {
+    await this.ensurePreferencesReady();
+    await this.localMcpInitPromise;
+    const targetPort = portInput !== undefined
+      ? validateLocalMcpPort(portInput)
+      : this.cachedLocalMcpPort;
+
+    if (!enabled) {
+      await this.localMcpServer.stop();
+      this.cachedLocalMcpEnabled = false;
+      this.cachedLocalMcpPort = targetPort;
+      await this.configStore.updateRuntimePreferences({
+        localMcpEnabled: false,
+        localMcpPort: targetPort,
+      });
+      return this.getLocalMcpStatus();
+    }
+
+    const token = await this.ensureLocalMcpToken();
+    const prevPort = this.cachedLocalMcpPort;
+    const wasRunning = this.localMcpServer.isRunning;
+    try {
+      await this.localMcpServer.start({ port: targetPort, token });
+    } catch (err) {
+      if (wasRunning && prevPort !== targetPort) {
+        await this.localMcpServer.start({ port: prevPort, token }).catch(() => {});
+      } else if (!wasRunning) {
+        await this.configStore.updateRuntimePreferences({ localMcpEnabled: false }).catch(() => {});
+      }
+      throw err;
+    }
+
+    this.cachedLocalMcpEnabled = true;
+    this.cachedLocalMcpPort = targetPort;
+    await this.configStore.updateRuntimePreferences({
+      localMcpEnabled: true,
+      localMcpPort: targetPort,
+    });
+    return this.getLocalMcpStatus();
+  }
+
+  /** P2-2: 轮换随机高熵 Bearer Token（DPAPI 加密落盘并即时生效，绝不跨 IPC 暴露明文）。 */
+  async rotateLocalMcpToken(): Promise<{ rotated: true; status: LocalMcpServerStatus }> {
+    await this.ensurePreferencesReady();
+    await this.localMcpInitPromise;
+    const fresh = generateLocalMcpToken();
+    const protectedToken = await protectLocalMcpTokenForStorage(fresh, {
+      protector: this.credentialProtector,
+    });
+    await this.configStore.updateRuntimePreferences({ localMcpToken: protectedToken });
+    this.cachedLocalMcpTokenPlain = fresh;
+    if (this.localMcpServer.isRunning) {
+      this.localMcpServer.setToken(fresh);
+    }
+    return { rotated: true, status: await this.getLocalMcpStatus() };
+  }
+
+  /** P2-2: 生成供主进程直接写入剪贴板的 MCP 客户端配置片段（明文 Token 不回传渲染进程）。 */
+  async buildLocalMcpSnippetForClipboard(): Promise<{
+    snippet: string;
+    maskedSnippet: string;
+    endpoint: string;
+  }> {
+    const token = await this.ensureLocalMcpToken();
+    const port = this.localMcpServer.isRunning ? this.localMcpServer.port : this.cachedLocalMcpPort;
+    return {
+      snippet: buildMcpClientConfigSnippet({ port, token }),
+      maskedSnippet: buildMaskedMcpClientConfigSnippet({ port, token }),
+      endpoint: `http://${LOCAL_MCP_BIND_HOST}:${port}/mcp`,
+    };
+  }
+
+  /** P2-2: 一键稀疏写入全局 mcp_config.json（保留全部其他 MCP 服务与未知字段，先写可撤回备份）。 */
+  async installLocalMcpToGlobalConfig(): Promise<{
+    installed: true;
+    displayPath: string;
+    snapshotId: string;
+    status: LocalMcpServerStatus;
+  }> {
+    const token = await this.ensureLocalMcpToken();
+    const port = this.localMcpServer.isRunning ? this.localMcpServer.port : this.cachedLocalMcpPort;
+    const res = await installToGlobalMcpConfig({
+      geminiDir: this.geminiDir,
+      stateDir: this.stateDir,
+      port,
+      token,
+    });
+    return {
+      installed: true,
+      displayPath: res.displayPath,
+      snapshotId: res.snapshotId,
+      status: await this.getLocalMcpStatus(),
+    };
+  }
+
+  /** P2-2: 一键从全局 mcp_config.json 稀疏移除 antigravity-box-readonly 条目。 */
+  async removeLocalMcpFromGlobalConfig(): Promise<{
+    removed: boolean;
+    existed: boolean;
+    displayPath: string;
+    snapshotId: string | null;
+    status: LocalMcpServerStatus;
+  }> {
+    const res = await removeFromGlobalMcpConfig({
+      geminiDir: this.geminiDir,
+      stateDir: this.stateDir,
+    });
+    return {
+      removed: res.removed,
+      existed: res.existed,
+      displayPath: res.displayPath,
+      snapshotId: res.snapshotId,
+      status: await this.getLocalMcpStatus(),
+    };
+  }
+
+  /** 应用退出前优雅关闭长驻账本、本地只读 MCP 服务、常驻 PowerShell Worker 与 OAuth 登录回调。 */
   async shutdown(): Promise<void> {
+    await this.localMcpServer.stop().catch(() => {});
     this.conversationSearchIndex.close();
     await this.oauthLogin.close().catch(() => {});
     await this.usageManager.shutdown(3000).catch(() => {});

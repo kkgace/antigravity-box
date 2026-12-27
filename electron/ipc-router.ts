@@ -536,8 +536,8 @@ export function createRouter(backend: Backend, hud?: HudService, hooks: RouterHo
     config_get: async () => backend.config(),
     config_set: async (p) => {
       const rawPatch = (p?.patch ?? {}) as Record<string, unknown>;
-      // P1-1 安全边界：严禁通过通用偏好接口从渲染层直接写入 customWorkspaces 路径
-      const { customWorkspaces: _ignoredWorkspaces, ...patch } = rawPatch;
+      // P1-1 / P2-2 安全边界：严禁通过通用偏好接口从渲染层直接写入 customWorkspaces 路径或本地 MCP Token
+      const { customWorkspaces: _ignoredWorkspaces, localMcpToken: _ignoredMcpToken, ...patch } = rawPatch;
       const cfg = await backend.savePreferences(patch);
       if (typeof patch.language === 'string' && hud) {
         await hud.setLanguage(patch.language).catch(() => {});
@@ -576,6 +576,43 @@ export function createRouter(backend: Backend, hud?: HudService, hooks: RouterHo
     customizations_mcp_update: async (p) => handleCustomizationsMcpUpdate(p, backend),
     customizations_mcp_rollback: async (p) => handleCustomizationsMcpRollback(p, backend),
     customizations_open_item: async (p) => handleCustomizationsOpenItem(p, backend, resolveCustomizationsShell()),
+
+    // P2-2 内置纯本地只读 MCP Server（默认关闭、仅 127.0.0.1、DPAPI Token 不跨 IPC 明文暴露）。
+    local_mcp_status: async () => ({ mcp: await backend.getLocalMcpStatus() }),
+    local_mcp_set_enabled: async (p) => ({
+      mcp: await backend.setLocalMcpEnabled(
+        p?.enabled === true,
+        p?.port !== undefined && p?.port !== null && p?.port !== '' ? Number(p.port) : undefined,
+      ),
+    }),
+    local_mcp_rotate_token: async () => {
+      const res = await backend.rotateLocalMcpToken();
+      return { rotated: res.rotated, mcp: res.status };
+    },
+    local_mcp_copy_snippet: async () => {
+      const res = await backend.buildLocalMcpSnippetForClipboard();
+      clipboard.writeText(res.snippet);
+      return { copied: true, endpoint: res.endpoint, maskedSnippet: res.maskedSnippet };
+    },
+    local_mcp_install_global: async () => {
+      const res = await backend.installLocalMcpToGlobalConfig();
+      return {
+        installed: res.installed,
+        displayPath: res.displayPath,
+        snapshotId: res.snapshotId,
+        mcp: res.status,
+      };
+    },
+    local_mcp_remove_global: async () => {
+      const res = await backend.removeLocalMcpFromGlobalConfig();
+      return {
+        removed: res.removed,
+        existed: res.existed,
+        displayPath: res.displayPath,
+        snapshotId: res.snapshotId,
+        mcp: res.status,
+      };
+    },
 
     set_application_channel: async () => ({
       applicationChannel: 'stable',

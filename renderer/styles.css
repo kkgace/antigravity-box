@@ -753,6 +753,55 @@ body.tray-body { background: var(--bg); padding: 14px; overflow-y: auto; display
   font-size: 12px;
 }
 
+/* P2-2 本地只读 MCP 服务设置卡片 */
+.local-mcp-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 4px;
+}
+.local-mcp-card-head h2 {
+  margin: 0;
+}
+.local-mcp-pill {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  white-space: nowrap;
+}
+.local-mcp-pill.is-running {
+  color: var(--ok, #188038);
+  border-color: var(--ok, #188038);
+  background: rgba(24, 128, 56, 0.1);
+}
+.local-mcp-pill.is-stopped {
+  color: var(--fg-muted);
+  background: var(--bg-card-2);
+}
+.local-mcp-inline-ctrl {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.local-mcp-code {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 12px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: var(--bg-card-2);
+  border: 1px solid var(--border);
+  color: var(--fg);
+}
+.local-mcp-global-badge {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--fg-muted);
+}
+
 /* P1-3 个人使用洞察仪表盘与原生 SVG 图表 */
 .insights-head-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .insights-toolbar {

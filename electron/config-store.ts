@@ -14,6 +14,9 @@ import { ensurePrivateDirAcl } from '../windows/dpapi.js';
 import { resolveAllowedUpdateRepo } from './update-core.js';
 
 export const DEFAULT_PROMPT_PICKER_SHORTCUT = 'CommandOrControl+Shift+P';
+export const DEFAULT_LOCAL_MCP_PORT = 17891;
+export const MIN_LOCAL_MCP_PORT = 1024;
+export const MAX_LOCAL_MCP_PORT = 65535;
 
 export interface RuntimePreferencesData {
   language?: string;
@@ -47,6 +50,9 @@ export interface RuntimePreferencesData {
   webhookUrl?: string;
   webhookTemplate?: string;
   promptPickerShortcut?: string;
+  localMcpEnabled?: boolean;
+  localMcpPort?: number;
+  localMcpToken?: string;
 }
 
 export interface ConfigJsonPatch {
@@ -91,6 +97,9 @@ export const ALLOWED_RUNTIME_PREFERENCE_KEYS: ReadonlySet<string> = new Set([
   'webhookUrl',
   'webhookTemplate',
   'promptPickerShortcut',
+  'localMcpEnabled',
+  'localMcpPort',
+  'localMcpToken',
 ]);
 
 export const ALLOWED_CONFIG_JSON_PATCH_KEYS: ReadonlySet<string> = new Set([
@@ -140,6 +149,14 @@ export function sanitizePromptPickerShortcut(raw: unknown): string | undefined {
     return undefined;
   }
   return parts.join('+');
+}
+
+/** 校验本地只读 MCP 端口（严格限定 1024-65535 整数）。 */
+export function sanitizeLocalMcpPort(raw: unknown): number | undefined {
+  const num = typeof raw === 'string' && raw.trim() ? Number(raw.trim()) : raw;
+  if (typeof num !== 'number' || !Number.isInteger(num)) return undefined;
+  if (num < MIN_LOCAL_MCP_PORT || num > MAX_LOCAL_MCP_PORT) return undefined;
+  return num;
 }
 
 /** 严格按白名单与类型清洗 runtime-preferences.json 载荷。 */
@@ -254,6 +271,19 @@ export function sanitizeRuntimePreferencesPatch(
   if (raw.promptPickerShortcut !== undefined) {
     const shortcut = sanitizePromptPickerShortcut(raw.promptPickerShortcut);
     if (shortcut !== undefined) out.promptPickerShortcut = shortcut;
+  }
+  if (typeof raw.localMcpEnabled === 'boolean') {
+    out.localMcpEnabled = raw.localMcpEnabled;
+  }
+  if (raw.localMcpPort !== undefined) {
+    const port = sanitizeLocalMcpPort(raw.localMcpPort);
+    if (port !== undefined) out.localMcpPort = port;
+  }
+  if (typeof raw.localMcpToken === 'string') {
+    const trimmed = raw.localMcpToken.trim();
+    if (trimmed.length <= 4096 && !/[\r\n\0]/.test(trimmed)) {
+      out.localMcpToken = trimmed;
+    }
   }
 
   return out;
