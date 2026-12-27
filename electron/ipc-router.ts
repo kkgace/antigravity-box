@@ -48,9 +48,25 @@ import {
   type PromptDialogHost,
 } from './ipc-prompt-guards.js';
 import { extractPromptVariables } from '../core/prompt-library.js';
+import {
+  createIpcDomainRegistry,
+  type IpcCommandDispatcher,
+  type IpcDomainHandler,
+  type IpcDomainModule,
+  type IpcDomainRegistry,
+} from './ipc-domain-registry.js';
 import { redactWindowsPaths, sanitizeExportPayload } from './security.js';
 
-type Handler = (payload: any) => Promise<Record<string, unknown>>;
+export type { IpcCommandDispatcher, IpcDomainHandler, IpcDomainModule, IpcDomainRegistry };
+
+export interface IpcRouterContext {
+  readonly backend: Backend;
+  readonly hud?: HudService;
+  readonly hooks: RouterHooks;
+  readonly getDialogTarget: () => BrowserWindow | undefined;
+}
+
+export type IpcDomainModuleFactory = (ctx: IpcRouterContext) => IpcDomainModule;
 
 export interface RouterHooks {
   getDialogTarget?: () => BrowserWindow | null;
@@ -68,18 +84,29 @@ export interface RouterHooks {
   openPromptPicker?: (context?: { targetId?: string; paneSlotId?: string }) => void;
   closePromptPicker?: () => void;
   getPromptShortcutStatus?: () => { shortcut: string; enabled: boolean; registered: boolean; error: string | null };
+  /** 可选扩展 IPC 功能域模块（静态模块或基于路由上下文的工厂函数），供 Wave 1/Wave 2 或测试按需挂载。 */
+  domains?: readonly (IpcDomainModule | IpcDomainModuleFactory)[];
 }
+
+/** 内置扩展功能域挂载点：后续 Wave 1 / Wave 2 收口集成时仅需追加独立域工厂。 */
+const BUILTIN_EXTENSION_DOMAINS: readonly IpcDomainModuleFactory[] = [];
 
 function sanitize(error: unknown): string {
   const msg = error instanceof Error ? error.message : String(error);
   return redactWindowsPaths(sanitizeError(msg), '[路径]').slice(0, 200);
 }
 
-export function createRouter(backend: Backend, hud?: HudService, hooks: RouterHooks = {}) {
+export function createRouterRegistry(
+  backend: Backend,
+  hud?: HudService,
+  hooks: RouterHooks = {},
+): IpcDomainRegistry {
   const backupPreviewTokens = new BackupPreviewTokenStore();
+  const resolveDialogTarget = (): BrowserWindow | undefined =>
+    hooks.getDialogTarget?.() ?? BrowserWindow.getFocusedWindow() ?? undefined;
   const resolveBackupDialogs = (): BackupDialogHost => {
     if (hooks.backupDialogs) return hooks.backupDialogs;
-    const target = hooks.getDialogTarget?.() ?? BrowserWindow.getFocusedWindow() ?? undefined;
+    const target = resolveDialogTarget();
     return {
       showSaveDialog: (opts) => target ? dialog.showSaveDialog(target, opts) : dialog.showSaveDialog(opts),
       showOpenDialog: (opts) => target ? dialog.showOpenDialog(target, opts) : dialog.showOpenDialog(opts),
@@ -87,7 +114,7 @@ export function createRouter(backend: Backend, hud?: HudService, hooks: RouterHo
   };
   const resolveCustomizationsDialogs = (): CustomizationsDialogHost => {
     if (hooks.customizationsDialogs) return hooks.customizationsDialogs;
-    const target = hooks.getDialogTarget?.() ?? BrowserWindow.getFocusedWindow() ?? undefined;
+    const target = resolveDialogTarget();
     return {
       showOpenDirectoryDialog: (opts) => {
         const dlgOpts = { title: opts.title, properties: ['openDirectory' as const] };
@@ -103,7 +130,7 @@ export function createRouter(backend: Backend, hud?: HudService, hooks: RouterHo
     };
   };
 
-  const handlers: Record<string, Handler> = {
+  const handlers: Record<string, IpcDomainHandler> = {
     ping: async () => ({ pid: process.pid }),
     status: async () => {
       const base = await backend.status();
@@ -905,14 +932,31 @@ export function createRouter(backend: Backend, hud?: HudService, hooks: RouterHo
     },
   };
 
-  return async function route(command: string, payload: any): Promise<Record<string, unknown>> {
-    const handler = handlers[command];
-    if (!handler) return { ok: false, error: `unknown command: ${command}` };
-    try {
-      const result = await handler(payload ?? {});
-      return { ok: true, ...(result ?? {}) };
-    } catch (error) {
-      return { ok: false, error: sanitize(error) };
-    }
+  const registry = createIpcDomainRegistry();
+  registry.register({
+    domain: 'core',
+    handlers,
+  });
+
+  const routerContext: IpcRouterContext = {
+    backend,
+    hud,
+    hooks,
+    getDialogTarget: resolveDialogTarget,
   };
+  for (const entry of [...BUILTIN_EXTENSION_DOMAINS, ...(hooks.domains ?? [])]) {
+    const mod = typeof entry === 'function' ? entry(routerContext) : entry;
+    registry.register(mod);
+  }
+
+  return registry;
+}
+
+export function createRouter(
+  backend: Backend,
+  hud?: HudService,
+  hooks: RouterHooks = {},
+): IpcCommandDispatcher {
+  const registry = createRouterRegistry(backend, hud, hooks);
+  return registry.createDispatcher({ sanitizeError: sanitize });
 }
