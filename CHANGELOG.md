@@ -2,6 +2,15 @@
 
 All notable changes to **AntigravityBox** are documented in this file.
 
+## [Unreleased]
+
+### 架构精简与模块化重构(M5)
+- **六个巨石文件拆分为门面 + 子模块结构**：参照上游 gravitybox 当前的 mixin 拆分模式（class + 同名 interface 声明合并 + `Object.assign(prototype, ...)`），将 `quota.ts`、`proxy.ts`、`ipc-projections.ts`、`account-switch.ts`、`usage.ts`、`accounts.ts` 按职责逐字节迁移拆分，六个门面文件均降至 900 行以下，新增 `core/{quota,proxy,ipc-projections,account-switch,usage,accounts}/` 共 37 个子模块文件；外部导入路径（`./quota.js` 等）保持不变，不影响任何对外行为。
+- **死代码清理**：静态引用扫描 `core/`、`electron/`、`windows/`、`renderer/`、`runtime/` 全部源文件及测试引用后，确认并删除 5 个零引用文件（共 623 行）：`core/account-state.ts`、`core/background-schedulers.ts`、`core/ipc-idempotency.ts`、`core/ipc/pb-activity.ts`、`core/semver.ts`。
+- **静态验证**：`npx tsc --noEmit -p tsconfig.json` 全项目 0 错误；`quota.ts`/`proxy.ts`（无 Windows 平台层依赖）另行完成运行时动态导入验证，57 个导出符号全部存在。
+- **第三方署名核对**：核对带 `Ported from Enzoo404/gravitybox` 文件头署名的文件清单，确认实际为 6 个文件（`core/platform/{fs,index,ipc,paths,win32-helper}.ts`、`core/quota-equivalence.ts`），均未受本次拆分影响；项目级 MIT 署名义务由根目录 `LICENSE` + `THIRD_PARTY_NOTICES.md` + README 致谢共同覆盖。
+- **待办（阻塞发布）**：真实 Windows 环境下的 `npm run build && npm test && npm run verify` 回归验证尚未执行（本沙盒因 Windows 平台层依赖与只读挂载限制无法完成），详见 PLAN.md M5.1。
+
 ## [0.4.2] - 2026-12-28
 
 ### 发布流水线修复
